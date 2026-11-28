@@ -32,10 +32,12 @@ class MonodomainModel(BaseModel):
     together with the system matrix, i.e. only when the time step changes, and every step
     assembles only :math:`L_0` and adds the product :math:`B v_{n}`. This assumes, like the
     system matrix already does, that the conductivity and the capacitance do not change in
-    time. Set ``rhs_matrix`` to False to assemble the whole right-hand side every step;
+    time; at ``theta`` 0 (explicit diffusion) they enter only :math:`B`, which is then still
+    used. Set ``rhs_matrix`` to False to assemble the whole right-hand side every step;
     this is also done, with a warning, when the right-hand side is not affine in
-    :math:`v_{n}` or :math:`B` depends on data the system matrix does not (e.g. a stimulus
-    linear in :math:`v_{n}` that varies in time).
+    :math:`v_{n}` or :math:`B` depends on data the system matrix does not, other than the
+    conductivity, the capacitance and the time step (e.g. a stimulus linear in :math:`v_{n}`
+    that varies in time).
 
     With the parameter ``lump_mass`` (default False) the mass term uses the lumped mass matrix,
     the diagonal matrix of the consistent one's row sums, as openCARP and CARPentry do by
@@ -158,11 +160,17 @@ class MonodomainModel(BaseModel):
             logger.warning("The right-hand side is not affine in v_; assembling it every step")
             return
         # B is only re-assembled with the system matrix, so it may depend on nothing the
-        # system matrix does not. A stimulus linear in v_ ends up in B, and may depend on
-        # the time or on a field that changes between steps.
+        # system matrix does not, beyond what is assumed constant in time anyway: the
+        # conductivity and the capacitance, and the time step, whose change re-assembles both.
+        # At theta = 0 the diffusion is only in B, so these are not in the system matrix. A
+        # stimulus linear in v_ ends up in B too, and may depend on the time or on a field that
+        # changes between steps.
+        fixed = [a, self.C_m, self._timestep]
+        if isinstance(self._M, Expr):
+            fixed.append(self._M)
         if not (
-            set(extract_coefficients(B)) <= set(extract_coefficients(a))
-            and set(extract_constants(B)) <= set(extract_constants(a))
+            set(extract_coefficients(B)) <= {c for f in fixed for c in extract_coefficients(f)}
+            and set(extract_constants(B)) <= {c for f in fixed for c in extract_constants(f)}
         ):
             logger.warning(
                 "The right-hand side matrix depends on data the system matrix does not; "

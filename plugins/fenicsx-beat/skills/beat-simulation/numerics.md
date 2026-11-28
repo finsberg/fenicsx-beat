@@ -36,7 +36,8 @@ order at the cost of one ODE step per time step.
   only, not with the Irksome PDE) is an option in two cases:
   - **Comparing with openCARP or CARPentry**, which lump by default: like-for-like setups.
   - **Explicit diffusion** (`solver.pde.theta = 0`): the system matrix is then diagonal, so solve it
-    with `solver.petsc_options = { ksp_type = "preonly", pc_type = "jacobi" }`. Explicit diffusion
+    with `solver.petsc_options = { ksp_type = "preonly", pc_type = "jacobi" }`; the PDE step then
+    costs about one matrix-vector product (beat > 0.15). Explicit diffusion
     is only stable for small dt (∝ h²·C_m/M); lumping raises that limit about fivefold (Niederer
     slab, h = 0.2 mm: 0.068 ms lumped, 0.014 ms consistent), so check dt against the mesh.
 

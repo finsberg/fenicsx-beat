@@ -238,7 +238,8 @@ Only the mass term changes; diffusion and stimulus are integrated as before. Wit
 $\theta$-rule ($\theta > 0$) the system matrix keeps the sparsity of the diffusion operator, so
 lumping barely changes the cost per step, and the reason to lump is to reproduce a lumped-mass setup
 like for like. With $\theta = 0$ (explicit diffusion) the system matrix is the lumped mass matrix
-itself, diagonal, so a Jacobi solve (`ksp_type = "preonly"`, `pc_type = "jacobi"`) is exact; and
+itself, diagonal, so a Jacobi solve (`ksp_type = "preonly"`, `pc_type = "jacobi"`) is exact and the
+diffusion step costs about one matrix-vector product; and
 explicit diffusion is only stable for $dt$ below a limit proportional to $h^2 C_m / M$, which on the
 Niederer slab is about five times larger with the lumped than with the consistent mass matrix
 (0.068 ms against 0.014 ms at $h = 0.2$ mm). On coarse meshes lumping is less accurate: in the
