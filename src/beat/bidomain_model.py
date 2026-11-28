@@ -47,6 +47,9 @@ class BidomainModel(BaseModel):
     constrain :math:`u_e` grounds it instead and the multiplier is dropped, since the two
     together would over-determine the problem.
 
+    The parameter ``lump_mass`` (default False) lumps the mass term of the parabolic row, as in
+    :class:`beat.MonodomainModel`; see there for the trade-off.
+
     Parameters
     ----------
     time : dolfinx.fem.Constant
@@ -188,10 +191,10 @@ class BidomainModel(BaseModel):
         # this its right-hand side collapses to a form carrying no test function at all.
         zero = dolfinx.fem.Constant(self._mesh, dolfinx.default_scalar_type(0.0))
 
-        a00 = self.C_m * v * w * self.dx + dt * theta * diffusion(M_i, v, w)
+        a00 = self.C_m * self._mass(v, w) + dt * theta * diffusion(M_i, v, w)
         a01 = dt * theta * diffusion(M_i, u_e, w)
         L0 = (
-            self.C_m * self.v_ * w * self.dx
+            self.C_m * self._mass(self.v_, w)
             - dt * (1.0 - theta) * diffusion(M_i, self.v_, w)
             - dt * (1.0 - theta) * diffusion(M_i, self.ue_, w)
             + dt * self._G_stim(w)

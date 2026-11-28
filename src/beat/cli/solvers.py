@@ -116,6 +116,7 @@ def build_pde(
     kwargs = dict(time=time, mesh=mesh, M=M, I_s=stimuli.stimuli or None, C_m=C_m)
     if solver.pde.type == "theta":
         params["theta"] = solver.pde.theta
+        params["lump_mass"] = solver.pde.lump_mass
         return MonodomainModel(params=params, monitor=monitor or NullMonitor(), **kwargs)
 
     from ..irksome_model import IrksomeMonodomainModel

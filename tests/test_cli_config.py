@@ -519,3 +519,15 @@ def test_merge_half_steps_needs_strang(tmp_path):
     solver = {"dt": "0.1 ms", "end_time": "1 ms", "splitting": "godunov", "merge_half_steps": True}
     with pytest.raises(ValidationError, match="merge_half_steps"):
         Config.model_validate(base(tmp_path, solver=solver))
+
+
+def test_lump_mass_defaults_off_and_parses(tmp_path):
+    assert Config.model_validate(base(tmp_path)).solver.pde.lump_mass is False
+    solver = {"dt": "0.1 ms", "end_time": "1 ms", "pde": {"type": "theta", "lump_mass": True}}
+    assert Config.model_validate(base(tmp_path, solver=solver)).solver.pde.lump_mass is True
+
+
+def test_lump_mass_is_rejected_for_the_irksome_pde(tmp_path):
+    solver = {"dt": "0.1 ms", "end_time": "1 ms", "pde": {"type": "irksome", "lump_mass": True}}
+    with pytest.raises(ValidationError, match="lump_mass is not supported by the irksome PDE"):
+        Config.model_validate(base(tmp_path, solver=solver))

@@ -256,6 +256,8 @@ def physics_hash(conf: Config) -> str:
         data["cell"].pop("stiff_states", None)  # not in beat <= 0.12; hash the old way
     if not data["solver"].get("merge_half_steps"):
         data["solver"].pop("merge_half_steps", None)  # not in beat <= 0.13; hash the old way
+    if not data["solver"]["pde"].get("lump_mass"):
+        data["solver"]["pde"].pop("lump_mass", None)  # not in beat <= 0.15; hash the old way
     if data["geometry"].get("type") != "folder":
         data["geometry"].pop("folder", None)
     blob = json.dumps(data, sort_keys=True).encode()

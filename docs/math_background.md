@@ -231,6 +231,25 @@ $\theta = 1/2$ and one of the `*_2` schemes, and first order otherwise. A conver
 hide this: with strong diffusion the PDE dominates the error, and a first-order cell scheme can
 look second order.
 
+The mass term $\int C_m v w \, dx$ of the diffusion step uses the *consistent* mass matrix by
+default. Setting the PDE model's `params["lump_mass"]` (CLI: `solver.pde.lump_mass = true`) replaces
+it by the *lumped* one, the diagonal matrix of its row sums, as openCARP and CARPentry do by default.
+Only the mass term changes; diffusion and stimulus are integrated as before. With an implicit
+$\theta$-rule ($\theta > 0$) the system matrix keeps the sparsity of the diffusion operator, so
+lumping barely changes the cost per step, and the reason to lump is to reproduce a lumped-mass setup
+like for like. With $\theta = 0$ (explicit diffusion) the system matrix is the lumped mass matrix
+itself, diagonal, so a Jacobi solve (`ksp_type = "preonly"`, `pc_type = "jacobi"`) is exact; and
+explicit diffusion is only stable for $dt$ below a limit proportional to $h^2 C_m / M$, which on the
+Niederer slab is about five times larger with the lumped than with the consistent mass matrix
+(0.068 ms against 0.014 ms at $h = 0.2$ mm). On coarse meshes lumping is less accurate: in the
+N-version benchmark
+{cite}`niederer2011verification` (Section 6) the two codes that did not lump were much closer to the
+converged activation times at coarse resolution, and with lumping "activation times increased
+substantially for coarser resolutions". It is available for P1 Lagrange (row-sum lumping of
+higher-degree elements gives zero or negative diagonal entries), also on curved (higher-order
+geometry) meshes, in `beat.MonodomainModel` and `beat.BidomainModel`; the Irksome PDE backend does
+not support it.
+
 This is exactly what `beat.SplittingSolver` implements: its `splitting` argument selects the
 scheme, and the `pde` and `ode` objects it is constructed from carry out the diffusion and ODE
 steps. The [convergence](../demos/monodomain_convergence.py) demo measures the first-order

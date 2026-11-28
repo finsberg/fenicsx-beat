@@ -179,6 +179,12 @@ M = beat.conductivities.define_conductivity_tensor(
     **conductivities,
 )
 
+# The PDE uses the consistent mass matrix, beat's default. openCARP and CARPentry lump the mass
+# matrix by default (openCARP's `mass_lumping = 1`); add `"lump_mass": True` to `params` below to
+# do the same and compare like for like. Lumping delays activation on coarse meshes {cite}`niederer2011verification` (Section 6): with openCARP 19 on
+# this slab at $dx = 0.5$ mm, $dt = 0.05$ ms, P8 activates at 67 ms with lumping and 38 ms without.
+# See the [mathematical background](../docs/math_background.md) page.
+
 params = {
     "petsc_options": {
         "ksp_type": "cg",

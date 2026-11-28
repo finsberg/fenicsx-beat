@@ -406,3 +406,24 @@ def test_legacy_hint_lines_parse_under_their_tables(tmp_path):
     path.write_text(text)
     conf = load_config(path, environ={})
     assert physics_hash(conf) == physics_hash(old)
+
+
+def test_lump_mass_set_and_irksome_rejection(cfg_file):
+    sets = ["solver.pde.type=theta", "solver.pde.lump_mass=true"]
+    conf = load_config(cfg_file, sets=sets, environ={})
+    assert conf.solver.pde.lump_mass is True
+    with pytest.raises(ConfigError, match="lump_mass"):
+        load_config(
+            cfg_file,
+            sets=["solver.pde.type=irksome", "solver.pde.lump_mass=true"],
+            environ={},
+        )
+
+
+def test_physics_hash_changes_with_lump_mass(cfg_file):
+    theta = ["solver.pde.type=theta"]
+    a = load_config(cfg_file, environ={})
+    b = load_config(cfg_file, environ={}, sets=[*theta, "solver.pde.lump_mass=false"])
+    c = load_config(cfg_file, environ={}, sets=[*theta, "solver.pde.lump_mass=true"])
+    assert physics_hash(a) == physics_hash(b)  # the default hashes as before the option existed
+    assert physics_hash(a) != physics_hash(c)

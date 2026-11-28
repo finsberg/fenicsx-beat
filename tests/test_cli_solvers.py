@@ -81,6 +81,12 @@ def test_petsc_options_reach_the_pde(tmp_path):
     assert pde.parameters["petsc_options"]["pc_type"] == "hypre"
 
 
+@pytest.mark.parametrize("lump_mass", [False, True])
+def test_lump_mass_reaches_the_pde(tmp_path, lump_mass):
+    pde, _ = assemble(tmp_path, solver={"pde": {"type": "theta", "lump_mass": lump_mass}})
+    assert pde.parameters["lump_mass"] is lump_mass
+
+
 def test_missing_irksome_gives_install_hint(tmp_path, monkeypatch):
     import sys
 

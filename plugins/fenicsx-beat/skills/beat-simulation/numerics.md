@@ -14,6 +14,7 @@ Background and evidence: https://finsberg.github.io/fenicsx-beat/docs/math_backg
 | Merged half-steps | `solver.merge_half_steps` defaults to true for Strang | off; `merge_half_steps=True` opts in, then call `solver.synchronize()` before reading or saving the state |
 | PDE time stepping | `solver.pde.theta = 0.5` (Crank–Nicolson) | `theta` 0.5 in the PDE model's parameters |
 | Linear solver | `solver.pde.linear_solver = "direct"` (LU, MUMPS) | direct |
+| Mass matrix | `solver.pde.lump_mass = false` (consistent) | `lump_mass` False in the PDE model's parameters |
 
 Why these defaults: `rush_larsen_2` is second order, costs about what `generalized_rush_larsen` costs,
 was more accurate in beat's single-cell tests at typical time steps (clearly for TP06; similar RMS
@@ -31,6 +32,16 @@ order at the cost of one ODE step per time step.
   (no merging): with merging, the state between synchronizations is half a step off.
 - **Reproducing results from beat 0.13 or earlier** → `cell.scheme = "generalized_rush_larsen"`,
   `solver.splitting = "godunov"` (the old defaults).
+- **Lumped mass matrix** (`solver.pde.lump_mass = true`; Python: `params={"lump_mass": True}`; P1
+  only, not with the Irksome PDE) is an option in two cases:
+  - **Comparing with openCARP or CARPentry**, which lump by default: like-for-like setups.
+  - **Explicit diffusion** (`solver.pde.theta = 0`): the system matrix is then diagonal, so solve it
+    with `solver.petsc_options = { ksp_type = "preonly", pc_type = "jacobi" }`. Explicit diffusion
+    is only stable for small dt (∝ h²·C_m/M); lumping raises that limit about fivefold (Niederer
+    slab, h = 0.2 mm: 0.068 ms lumped, 0.014 ms consistent), so check dt against the mesh.
+
+  Otherwise keep the consistent default: with an implicit PDE step lumping barely changes the cost,
+  and on coarse meshes it delays activation (Niederer et al. 2011, Section 6).
 - **Stiff states** (a few very fast gates) → `cell.scheme = "hybrid_rush_larsen_2"` (second order) with
   `cell.stiff_states`; the first-order `hybrid_rush_larsen` triggers the Strang order warning.
 - **First-order scheme with Strang** → the CLI warns: Strang is only second order with a second-order
