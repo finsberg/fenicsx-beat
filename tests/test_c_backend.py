@@ -821,14 +821,15 @@ def test_openmp_point_loop_runs_in_a_team(cache_dir, missing):
 # A FitzHugh-Nagumo-like cell whose current reads the state ``z`` of a mechanics component
 SPLIT_ODE = """
 states("cell", v=-1.0, w=0.0)
-states("mechanics", z=0.0)
-parameters("cell", a=0.7, b=0.8, tau=12.5, k=0.5, I_stim=0.3)
+states("mechanics", zb=0.0, za=0.0)
+parameters("cell", a=0.7, b=0.8, tau=12.5, k=0.5, k2=0.4, I_stim=0.3)
 parameters("mechanics", kz=0.05, tz=5.0)
 expressions("cell")
-dv_dt = v - v**3 / 3 - w + I_stim + k * z
-dw_dt = (v + a - b * w) / tau
+dv_dt = v - v**3 / 3 - w + I_stim + k * zb
+dw_dt = (v + a - b * w) / tau + k2 * za
 expressions("mechanics")
-dz_dt = kz * v - z / tz
+dzb_dt = kz * v - zb / tz
+dza_dt = kz * w - za / tz
 """
 
 
@@ -850,8 +851,10 @@ def split_model(tmp_path_factory):
 
 def test_from_ode_split_matches_numpy(split_model):
     ep, model, fun = split_model
-    assert fun.num_missing_variables == len(ep.missing_variables) == 1
-    assert fun.missing_index("z") == model["missing"]["z"]
+    assert fun.num_missing_variables == len(ep.missing_variables) == 2
+    # Several variables, so that an order of the C arguments that differs from gotranx's fails
+    for name in ("za", "zb"):
+        assert fun.missing_index(name) == model["missing"][name]
     with pytest.raises(KeyError):
         fun.missing_index("nope")
     n_points = 20
@@ -859,7 +862,8 @@ def test_from_ode_split_matches_numpy(split_model):
     states_np = np.zeros((ep.num_states, n_points))
     states_np.T[:] = model["init_state_values"]()
     states_c = states_np.copy()
-    missing = np.random.default_rng(3).uniform(-1, 1, size=(1, n_points))
+    missing = np.random.default_rng(3).uniform(-1, 1, size=(2, n_points))
+    assert not np.allclose(missing[0], missing[1])
     dt, t = 0.05, 0.0
     for _ in range(200):
         states_np = model["rush_larsen_2"](
@@ -888,10 +892,12 @@ def _split_ode_solver(split_model, fun):
     ep, model, _ = split_model
     mesh = dolfinx.mesh.create_unit_square(comm, 8, 8)
     V = dolfinx.fem.functionspace(mesh, ("P", 1))
-    z = dolfinx.fem.Function(V)
-    z.interpolate(lambda x: np.sin(3 * x[0]) + x[1])
-    missing = np.zeros((1, z.x.array.size))
-    missing[model["missing"]["z"], :] = z.x.array
+    values = {"za": lambda x: np.sin(3 * x[0]) + x[1], "zb": lambda x: np.cos(2 * x[1]) - x[0]}
+    missing = np.zeros((2, V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts))
+    for name, expression in values.items():
+        z = dolfinx.fem.Function(V)
+        z.interpolate(expression)
+        missing[model["missing"][name], :] = z.x.array
     return beat.odesolver.DolfinODESolver(
         v_ode=dolfinx.fem.Function(V),
         v_pde=dolfinx.fem.Function(V),
@@ -901,7 +907,7 @@ def _split_ode_solver(split_model, fun):
         num_states=ep.num_states,
         v_index=model["state_index"]("v"),
         missing_variables=missing,
-        num_missing_variables=1,
+        num_missing_variables=2,
     )
 
 
