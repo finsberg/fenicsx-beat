@@ -4,9 +4,9 @@
 `missing_variables`, for a split model) that acts on a
 `(num_states, num_points)` array. `beat.c_backend` turns the C code that `gotranx` generates for a
 single cell into such a function: it adds a loop over the points, compiles the result, and loads it
-with `ctypes`. The result can be passed as `fun` to `beat.odesolver.DolfinODESolver` and
-`beat.odesolver.DolfinMultiODESolver`. See the [demo](../demos/c_backend.py) for a comparison with
-NumPy and Numba.
+with `ctypes`. The result can be passed as `fun` to `beat.odesolver.DolfinODESolver`, and, for a
+model without missing variables, to `beat.odesolver.DolfinMultiODESolver`, which takes none. See the
+[demo](../demos/c_backend.py) for a comparison with NumPy and Numba.
 
 ## Usage
 
@@ -72,7 +72,14 @@ ode_solver = beat.odesolver.DolfinODESolver(
 
 The rows are in the order of `ep.missing_variables`, the same as the `missing` dict of the numpy
 module that gotranx generates, and `fun.missing_index(name)` gives a row. With compiled C code
-that you already have, pass `num_missing_variables` to `compile_scheme`.
+that you already have, pass `num_missing_variables` to `compile_scheme`. As for `num_states`, the
+generated C code does not know how many it reads: a `num_missing_variables` smaller than what the
+C code reads is not detected, and the C code then reads past the end of the array.
+
+A library knows whether it was built with missing variables, and `CScheme(library_path, scheme,
+...)` refuses it when `num_missing_variables` does not agree (`ValueError`): a library loaded by
+path must be given the count it was built with, and a library built by an older beat, which does
+not say, must be rebuilt.
 
 The function also has `state_index(name)`, `parameter_index(name)`, `init_state_values()` and
 `init_parameter_values()`, which call the functions of the same name in the generated C.

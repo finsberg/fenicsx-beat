@@ -508,6 +508,25 @@ def test_many_states_and_parameters_heap_path(cache_dir):
         np.testing.assert_array_equal(s2, t2)
 
 
+def test_many_states_and_parameters_exceed_the_stack_buffer(cache_dir):
+    # 3 * 400 doubles do not fit in the 4 * BEAT_STACK_SIZE of the stack buffer
+    n = 400
+    kwargs = dict(num_states=n, num_parameters=n, cache_dir=cache_dir)
+    serial = beat.c_backend.compile_scheme(_big_c(n), "big", **kwargs)
+    s1, s2 = _check_big(serial, n, 7)
+    if beat.c_backend.openmp_available():
+        threaded = beat.c_backend.compile_scheme(
+            _big_c(n),
+            "big",
+            openmp=True,
+            num_threads=2,
+            **kwargs,
+        )
+        t1, t2 = _check_big(threaded, n, 7)
+        np.testing.assert_array_equal(s1, t1)
+        np.testing.assert_array_equal(s2, t2)
+
+
 def test_build_library_custom_names_and_description(tmp_path):
     source = "int beat_test_answer(void) { return 42; }\n"
     library = beat.c_backend.build_library(
@@ -700,8 +719,9 @@ def test_missing_index_needs_missing_variables(toy):
         toy.missing_index("x")
 
 
-# Only the number of missing variables exceeds BEAT_STACK_SIZE, so only that buffer is on the heap
-_MANY_MISSING = 300
+# The missing variables alone (2 + 1 + 1100 doubles) do not fit in the 4 * BEAT_STACK_SIZE doubles
+# of the stack buffer, so they are what takes the heap path
+_MANY_MISSING = 1100
 MANY_MISSING_C = f"""
 void many(const double *__restrict states, const double t, const double dt,
           const double *__restrict parameters, double *values,
@@ -939,3 +959,42 @@ def test_from_ode_without_missing_unchanged(tp06):
     assert fun.num_missing_variables == 0
     with pytest.raises(ValueError, match="missing"):
         fun.missing_index("anything")
+
+
+def test_library_with_missing_variables_needs_the_count(toy_missing):
+    # Without the count, the call would pass NULL for the missing variables
+    with pytest.raises(ValueError, match="missing variables"):
+        beat.c_backend.CScheme(toy_missing.library_path, "toy_m")
+
+
+def test_library_without_missing_variables_refuses_a_count(toy):
+    # With a count, the driver would ignore the array that is passed
+    with pytest.raises(ValueError, match="missing variables"):
+        beat.c_backend.CScheme(toy.library_path, "toy", num_missing_variables=2)
+
+
+def test_library_loaded_by_path_with_its_count(toy, toy_missing):
+    beat.c_backend.CScheme(toy.library_path, "toy")
+    loaded = beat.c_backend.CScheme(toy_missing.library_path, "toy_m", num_missing_variables=2)
+    states = random_states(4)
+    missing = np.array([0.3, 0.4])
+    np.testing.assert_array_equal(
+        loaded(states, 0.3, np.array([1.5]), 0.1, missing_variables=missing),
+        toy_missing(states, 0.3, np.array([1.5]), 0.1, missing_variables=missing),
+    )
+
+
+def test_library_from_an_older_beat_is_refused(tmp_path):
+    # The ABI of beat before the missing variables had no beat_takes_missing_variables
+    library = beat.c_backend.build_library(
+        "void beat_scheme_vec(void) {}\n",
+        cc=beat.c_backend.default_compiler(),
+        cflags=("-O2",),
+        cache_dir=tmp_path,
+        comm=MPI.COMM_SELF,
+        library_name="libbeat_old.so",
+        source_name="old.c",
+        description="old library",
+    )
+    with pytest.raises(ValueError, match="older"):
+        beat.c_backend.CScheme(library, "old")

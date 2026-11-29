@@ -5,7 +5,7 @@
  *     void scheme(const double *states, const double t, const double dt,
  *                 const double *parameters, double *values)
  *
- * or, when compiled with -DBEAT_MISSING, the gotranx signature with missing variables
+ * or, when BEAT_MISSING is defined, the gotranx signature with missing variables
  *
  *     void scheme(const double *states, const double t, const double dt,
  *                 const double *parameters, double *values, const double *missing_variables)
@@ -35,7 +35,6 @@ void beat_scheme_vec(int n_states, long n_points, const double *states, double t
 {
 #ifndef BEAT_MISSING
     (void)missing;
-    (void)n_missing;
     (void)missing_stride;
 #endif
 #ifdef BEAT_OPENMP
@@ -94,6 +93,17 @@ void beat_scheme_vec(int n_states, long n_points, const double *states, double t
         }
         free(heap_buffer);
     }
+}
+
+/* Whether beat_scheme_vec passes missing variables to the scheme (BEAT_MISSING). CScheme checks it
+ * against its num_missing_variables, since the ABI does not say what the library was built with */
+int beat_takes_missing_variables(void)
+{
+#ifdef BEAT_MISSING
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /* The number of threads that beat_scheme_vec uses for the given num_threads argument */
