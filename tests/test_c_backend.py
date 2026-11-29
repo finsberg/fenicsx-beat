@@ -549,3 +549,231 @@ def test_default_scheme_is_rush_larsen_2():
         beat.c_backend.from_ode,
     ):
         assert inspect.signature(f).parameters["scheme"].default == "rush_larsen_2"
+
+
+# The same step with two missing variables, which the other half of a split model would supply
+TOY_MISSING_C = r"""
+void toy_m(const double *__restrict states, const double t, const double dt,
+           const double *__restrict parameters, double *values,
+           const double *__restrict missing_variables)
+{
+    values[0] = states[0] + dt * (missing_variables[0] - parameters[0] * states[0]);
+    values[1] = states[1] + dt * missing_variables[1] * t;
+}
+"""
+
+
+def toy_missing_numpy(states, t, parameters, dt, missing):
+    values = np.empty_like(states)
+    values[0] = states[0] + dt * (missing[0] - parameters[0] * states[0])
+    values[1] = states[1] + dt * missing[1] * t
+    return values
+
+
+@pytest.fixture
+def toy_missing(cache_dir):
+    return beat.c_backend.compile_scheme(
+        TOY_MISSING_C,
+        "toy_m",
+        num_states=2,
+        num_parameters=1,
+        num_missing_variables=2,
+        cache_dir=cache_dir,
+    )
+
+
+def test_missing_per_point_matches_numpy(toy_missing):
+    states = random_states(37)
+    missing = random_states(37, seed=5)
+    parameters = np.array([1.5])
+    result = toy_missing(
+        states=states,
+        t=0.3,
+        parameters=parameters,
+        dt=0.1,
+        missing_variables=missing,
+    )
+    expected = toy_missing_numpy(states, 0.3, parameters, 0.1, missing)
+    np.testing.assert_allclose(result, expected, rtol=1e-14)
+
+
+def test_missing_shared_vector_matches_numpy(toy_missing):
+    states = random_states(37)
+    parameters = np.array([1.5])
+    shared = np.array([0.3, -0.2])
+    result = toy_missing(
+        states=states,
+        t=0.3,
+        parameters=parameters,
+        dt=0.1,
+        missing_variables=shared,
+    )
+    expected = toy_missing_numpy(states, 0.3, parameters, 0.1, shared[:, None])
+    np.testing.assert_allclose(result, expected, rtol=1e-14)
+
+
+def test_missing_required(toy_missing):
+    with pytest.raises(ValueError, match="2 missing variables"):
+        toy_missing(states=random_states(4), t=0.0, parameters=np.array([1.5]), dt=0.1)
+
+
+def test_missing_refused_without_them(toy):
+    with pytest.raises(ValueError, match="missing"):
+        toy(
+            states=random_states(4),
+            t=0.0,
+            parameters=np.array([1.0, 1.0]),
+            dt=0.1,
+            missing_variables=np.zeros(2),
+        )
+
+
+@pytest.mark.parametrize(
+    "missing, error",
+    [
+        (np.zeros((3, 37)), "missing"),
+        (np.zeros((2, 36)), "missing"),
+        (np.zeros((2, 37, 1)), "1D or 2D"),
+        (np.asfortranarray(np.zeros((2, 37))), "C-contiguous"),
+        (np.zeros(3), "missing"),
+    ],
+)
+def test_missing_wrong_shape(toy_missing, missing, error):
+    with pytest.raises(ValueError, match=error):
+        toy_missing(
+            states=random_states(37),
+            t=0.0,
+            parameters=np.array([1.5]),
+            dt=0.1,
+            missing_variables=missing,
+        )
+
+
+def test_missing_and_out_aliasing(toy_missing):
+    states = random_states(9)
+    missing = random_states(9, seed=7)
+    parameters = np.array([1.5])
+    expected = toy_missing_numpy(states, 0.2, parameters, 0.1, missing)
+    toy_missing(
+        states=states,
+        t=0.2,
+        parameters=parameters,
+        dt=0.1,
+        out=states,
+        missing_variables=missing,
+    )
+    np.testing.assert_allclose(states, expected, rtol=1e-14)
+
+
+def test_missing_define_is_part_of_the_source():
+    plain = beat.c_backend.full_source(TOY_MISSING_C, "toy_m")
+    with_missing = beat.c_backend.full_source(TOY_MISSING_C, "toy_m", missing=True)
+    assert "#define BEAT_MISSING" in with_missing
+    assert "#define BEAT_MISSING" not in plain
+    assert plain != with_missing
+
+
+def test_missing_count_the_function_does_not_take_is_a_compile_error(cache_dir):
+    with pytest.raises(RuntimeError, match="too many arguments"):
+        beat.c_backend.compile_scheme(
+            TOY_C,
+            "toy",
+            num_states=2,
+            num_parameters=2,
+            num_missing_variables=1,
+            cache_dir=cache_dir,
+        )
+
+
+def test_negative_missing_count_raises(cache_dir):
+    with pytest.raises(ValueError, match="num_missing_variables"):
+        beat.c_backend.compile_scheme(
+            TOY_MISSING_C,
+            "toy_m",
+            num_missing_variables=-1,
+            cache_dir=cache_dir,
+        )
+
+
+def test_missing_index_needs_missing_variables(toy):
+    with pytest.raises(ValueError, match="no missing variables"):
+        toy.missing_index("x")
+
+
+# Only the number of missing variables exceeds BEAT_STACK_SIZE, so only that buffer is on the heap
+_MANY_MISSING = 300
+MANY_MISSING_C = f"""
+void many(const double *__restrict states, const double t, const double dt,
+          const double *__restrict parameters, double *values,
+          const double *__restrict missing_variables)
+{{
+    double total = 0.0;
+    for (int i = 0; i < {_MANY_MISSING}; i++) {{
+        total += missing_variables[i];
+    }}
+    values[0] = states[0] + dt * total;
+    values[1] = states[1] + parameters[0] * missing_variables[{_MANY_MISSING - 1}];
+}}
+"""
+
+
+def _check_many_missing(fun):
+    rng = np.random.default_rng(0)
+    n_points = 7
+    states = np.ascontiguousarray(rng.random((2, n_points)))
+    parameters = np.array([0.7])
+    dt = 0.01
+    per_point = np.ascontiguousarray(rng.random((_MANY_MISSING, n_points)))
+    shared = rng.random(_MANY_MISSING)
+    results = []
+    for missing in (per_point, shared):
+        columns = missing if missing.ndim == 2 else missing[:, None]
+        result = fun(states, 0.0, parameters, dt, missing_variables=missing)
+        expected = np.empty_like(states)
+        expected[0] = states[0] + dt * columns.sum(axis=0)
+        expected[1] = states[1] + parameters[0] * columns[-1]
+        np.testing.assert_allclose(result, expected, rtol=1e-13)
+        results.append(result)
+    return results
+
+
+def test_many_missing_variables_heap_path(cache_dir):
+    kwargs = dict(
+        num_states=2,
+        num_parameters=1,
+        num_missing_variables=_MANY_MISSING,
+        cache_dir=cache_dir,
+    )
+    serial = beat.c_backend.compile_scheme(MANY_MISSING_C, "many", **kwargs)
+    s1, s2 = _check_many_missing(serial)
+    if beat.c_backend.openmp_available():
+        threaded = beat.c_backend.compile_scheme(
+            MANY_MISSING_C,
+            "many",
+            openmp=True,
+            num_threads=2,
+            **kwargs,
+        )
+        t1, t2 = _check_many_missing(threaded)
+        np.testing.assert_array_equal(s1, t1)
+        np.testing.assert_array_equal(s2, t2)
+
+
+@requires_openmp
+def test_openmp_missing_identical_to_serial(toy_missing, cache_dir):
+    threaded = beat.c_backend.compile_scheme(
+        TOY_MISSING_C,
+        "toy_m",
+        num_states=2,
+        num_parameters=1,
+        num_missing_variables=2,
+        openmp=True,
+        num_threads=2,
+        cache_dir=cache_dir,
+    )
+    states = random_states(1000)
+    missing = random_states(1000, seed=3)
+    parameters = np.array([1.5])
+    a = toy_missing(states, 0.3, parameters, 0.1, missing_variables=missing)
+    b = threaded(states, 0.3, parameters, 0.1, missing_variables=missing)
+    np.testing.assert_array_equal(a, b)

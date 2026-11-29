@@ -5,9 +5,16 @@
  *     void scheme(const double *states, const double t, const double dt,
  *                 const double *parameters, double *values)
  *
+ * or, when compiled with -DBEAT_MISSING, the gotranx signature with missing variables
+ *
+ *     void scheme(const double *states, const double t, const double dt,
+ *                 const double *parameters, double *values, const double *missing_variables)
+ *
  * states and out are (n_states, n_points) row-major arrays: state j of point i is at
  * j * n_points + i. params is either one vector shared by all points (params_stride == 0) or a
- * (n_params, n_points) array (params_stride == n_points). out may be the same array as states.
+ * (n_params, n_points) array (params_stride == n_points). The same holds for missing and
+ * missing_stride, which are only used with BEAT_MISSING (otherwise pass NULL, 0, 0). out may be the
+ * same array as states.
  * num_threads is only used when compiled with -DBEAT_OPENMP; 0 means the OpenMP default.
  */
 #include <stdlib.h>
@@ -23,8 +30,8 @@
 #define BEAT_STACK_SIZE 256
 
 void beat_scheme_vec(int n_states, long n_points, const double *states, double t, double dt,
-                     const double *params, int n_params, long params_stride, double *out,
-                     int num_threads)
+                     const double *params, int n_params, long params_stride, const double *missing,
+                     int n_missing, long missing_stride, double *out, int num_threads)
 {
 #ifdef BEAT_OPENMP
     int threads = num_threads > 0 ? num_threads : omp_get_max_threads();
@@ -32,17 +39,27 @@ void beat_scheme_vec(int n_states, long n_points, const double *states, double t
 #else
     (void)num_threads;
 #endif
+#ifndef BEAT_MISSING
+    (void)missing;
+    (void)n_missing;
+    (void)missing_stride;
+#endif
     {
-        double stack_buffer[3 * BEAT_STACK_SIZE];
+        double stack_buffer[4 * BEAT_STACK_SIZE];
         double *heap_buffer = NULL;
         double *buffer = stack_buffer;
-        if (n_states > BEAT_STACK_SIZE || n_params > BEAT_STACK_SIZE) {
-            heap_buffer = malloc(sizeof(double) * (2 * (size_t)n_states + (size_t)n_params));
+        if (n_states > BEAT_STACK_SIZE || n_params > BEAT_STACK_SIZE ||
+            n_missing > BEAT_STACK_SIZE) {
+            heap_buffer = malloc(sizeof(double) *
+                                 (2 * (size_t)n_states + (size_t)n_params + (size_t)n_missing));
             buffer = heap_buffer;
         }
         double *x = buffer;
         double *y = buffer + n_states;
         double *p = buffer + 2 * n_states;
+#ifdef BEAT_MISSING
+        double *m = buffer + 2 * n_states + n_params;
+#endif
 
 #ifdef BEAT_OPENMP
         /* Dynamic, since adaptive schemes make some points much more expensive than others */
@@ -59,7 +76,18 @@ void beat_scheme_vec(int n_states, long n_points, const double *states, double t
                 }
                 point_params = p;
             }
+#ifdef BEAT_MISSING
+            const double *point_missing = missing;
+            if (missing_stride > 0) {
+                for (int k = 0; k < n_missing; k++) {
+                    m[k] = missing[k * missing_stride + i];
+                }
+                point_missing = m;
+            }
+            BEAT_SCHEME(x, t, dt, point_params, y, point_missing);
+#else
             BEAT_SCHEME(x, t, dt, point_params, y);
+#endif
             for (int j = 0; j < n_states; j++) {
                 out[j * n_points + i] = y[j];
             }

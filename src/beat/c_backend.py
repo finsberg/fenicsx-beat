@@ -52,9 +52,13 @@ def default_compiler() -> str:
     return os.environ.get("CC", "cc")
 
 
-def full_source(c_code: str, scheme: str) -> str:
-    """The generated C code followed by the driver that loops over the points"""
-    return f"{c_code}\n\n#define BEAT_SCHEME {scheme}\n{DRIVER_PATH.read_text()}"
+def full_source(c_code: str, scheme: str, missing: bool = False) -> str:
+    """The generated C code followed by the driver that loops over the points
+
+    With ``missing`` the driver passes the missing variables to the scheme (``BEAT_MISSING``).
+    """
+    define_missing = "#define BEAT_MISSING\n" if missing else ""
+    return f"{c_code}\n\n#define BEAT_SCHEME {scheme}\n{define_missing}{DRIVER_PATH.read_text()}"
 
 
 def _run_compiler(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -231,6 +235,10 @@ class CScheme:
         The number of states of the model; if given, ``states`` is checked against it
     num_parameters : int | None, optional
         The number of parameters of the model; if given, ``parameters`` is checked against it
+    num_missing_variables : int, optional
+        The number of missing variables that the scheme takes (those of a split model that the
+        other half supplies), by default 0. ``missing_variables`` must be given exactly when it
+        is positive.
     openmp : bool, optional
         Whether the library was compiled with OpenMP
     num_threads : int | None, optional
@@ -244,6 +252,7 @@ class CScheme:
         *,
         num_states: int | None = None,
         num_parameters: int | None = None,
+        num_missing_variables: int = 0,
         openmp: bool = False,
         num_threads: int | None = None,
     ) -> None:
@@ -251,6 +260,7 @@ class CScheme:
         self.scheme = scheme
         self.num_states = num_states
         self.num_parameters = num_parameters
+        self.num_missing_variables = num_missing_variables
         self.openmp = openmp
         self.num_threads = num_threads
         self._lib = ctypes.CDLL(str(self.library_path))
@@ -262,6 +272,9 @@ class CScheme:
             ctypes.c_void_p,
             ctypes.c_double,
             ctypes.c_double,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_long,
             ctypes.c_void_p,
             ctypes.c_int,
             ctypes.c_long,
@@ -290,6 +303,12 @@ class CScheme:
         """The index of the parameter ``name``"""
         return self._index("parameter_index", name)
 
+    def missing_index(self, name: str) -> int:
+        """The index of the missing variable ``name``, as the scheme reads it"""
+        if self.num_missing_variables == 0:
+            raise ValueError("The scheme has no missing variables")
+        return self._index("missing_index", name)
+
     def _init_values(self, function: str, count: int | None, what: str) -> npt.NDArray[np.float64]:
         if count is None:
             raise ValueError(f"{what} is unknown; pass {what}=... to compile_scheme")
@@ -315,6 +334,7 @@ class CScheme:
         parameters: npt.NDArray[np.float64],
         dt: float,
         out: npt.NDArray[np.float64] | None = None,
+        missing_variables: npt.NDArray[np.float64] | None = None,
     ) -> npt.NDArray[np.float64]:
         states = _check_array("states", states)
         parameters = _check_array("parameters", parameters)
@@ -335,6 +355,35 @@ class CScheme:
             raise ValueError(
                 f"parameters has {parameters.shape[1]} points, but states has {n_points}",
             )
+        missing_ptr = None
+        n_missing = 0
+        missing_stride = 0
+        if missing_variables is None:
+            if self.num_missing_variables > 0:
+                raise ValueError(
+                    f"The scheme has {self.num_missing_variables} missing variables, "
+                    "but missing_variables was not given",
+                )
+        else:
+            if self.num_missing_variables == 0:
+                raise ValueError(
+                    "The scheme has 0 missing variables, but missing_variables was given",
+                )
+            missing_variables = _check_array("missing_variables", missing_variables)
+            n_missing = missing_variables.shape[0]
+            if n_missing != self.num_missing_variables:
+                raise ValueError(
+                    f"missing_variables has {n_missing} missing variables, "
+                    f"but the model has {self.num_missing_variables}",
+                )
+            if missing_variables.ndim == 2:
+                if missing_variables.shape[1] != n_points:
+                    raise ValueError(
+                        f"missing_variables has {missing_variables.shape[1]} points, "
+                        f"but states has {n_points}",
+                    )
+                missing_stride = n_points
+            missing_ptr = missing_variables.ctypes.data
         if out is None:
             out = np.empty_like(states)
         else:
@@ -352,6 +401,9 @@ class CScheme:
             parameters.ctypes.data,
             n_params,
             params_stride,
+            missing_ptr,
+            n_missing,
+            missing_stride,
             out.ctypes.data,
             self.num_threads or 0,
         )
@@ -371,6 +423,7 @@ def compile_scheme(
     *,
     num_states: int | None = None,
     num_parameters: int | None = None,
+    num_missing_variables: int = 0,
     cache_dir: str | Path | None = None,
     cc: str | None = None,
     cflags: Sequence[str] = DEFAULT_CFLAGS,
@@ -394,6 +447,10 @@ def compile_scheme(
     num_parameters : int | None, optional
         The number of parameters, used to check the arrays that the scheme is called with
         (see ``num_states``)
+    num_missing_variables : int, optional
+        The number of missing variables, by default 0. If positive, the C function must take them
+        as its last argument (``const double *missing_variables``), as gotranx generates it for
+        an ODE with missing variables, and the scheme is called with ``missing_variables=...``.
     cache_dir : str | Path | None, optional
         Where to put the library, by default :func:`default_cache_dir`. Must be visible to all ranks
     cc : str | None, optional
@@ -414,6 +471,10 @@ def compile_scheme(
     """
     if isinstance(cflags, str):
         raise TypeError(f"cflags must be a sequence of strings, not a str: {cflags!r}")
+    if num_missing_variables < 0:
+        raise ValueError(
+            f"num_missing_variables must not be negative, got {num_missing_variables}",
+        )
     if num_threads is not None and num_threads < 1:
         raise ValueError(f"num_threads must be at least 1, got {num_threads}")
     if num_threads is not None and not openmp:
@@ -427,7 +488,7 @@ def compile_scheme(
     cache = Path(cache_dir) if cache_dir is not None else default_cache_dir()
     flags = tuple(cflags) + (OPENMP_FLAGS if openmp else ())
     library = build_library(
-        full_source(c_code, scheme),
+        full_source(c_code, scheme, missing=num_missing_variables > 0),
         cc=cc,
         cflags=flags,
         cache_dir=cache.resolve(),
@@ -438,6 +499,7 @@ def compile_scheme(
         scheme,
         num_states=num_states,
         num_parameters=num_parameters,
+        num_missing_variables=num_missing_variables,
         openmp=openmp,
         num_threads=num_threads,
     )

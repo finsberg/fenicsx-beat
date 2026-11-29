@@ -122,7 +122,7 @@ phi_e = record()["P_E"]
 | `ODESystemSolver` | the NumPy stepper inside `DolfinODESolver` | — | — |
 | `IrksomeODESolver`, `IrksomeMultiODESolver` | cell model advanced by an implicit Runge–Kutta method (`irksome` extra) | `BaseDolfinODESolver` / `BaseDolfinMultiODESolver` | [irksome_model_gotranx](../demos/irksome_model_gotranx.py) |
 | `ExternalOperatorODESolver`, `ExternalOperatorMultiODESolver` | cell model evaluated through `dolfinx-external-operator` | `BaseDolfinODESolver` / `BaseDolfinMultiODESolver` | [external_operator_gotranx](../demos/external_operator_gotranx.py) |
-| `CScheme` | a compiled C cell model, usable as `fun` (from `beat.c_backend.compile_scheme` / `from_ode`) | callable `fun` | [c_backend](../demos/c_backend.py) |
+| `CScheme` | a compiled C cell model, usable as `fun`, also with missing variables (from `beat.c_backend.compile_scheme` / `from_ode`) | callable `fun` | [c_backend](../demos/c_backend.py) |
 
 ### Coupling
 
