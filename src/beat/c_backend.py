@@ -526,16 +526,19 @@ def generate_c_code(
     from gotranx.schemes import get_scheme
 
     codegen = CCodeGenerator(ode, format=Format.none)
-    return "\n".join(
-        [
-            codegen.imports(),
-            codegen.parameter_index(),
-            codegen.state_index(),
-            codegen.initial_parameter_values(),
-            codegen.initial_state_values(),
-            codegen.scheme(get_scheme(scheme), **(codegen_kwargs or {})),
-        ],
-    )
+    parts = [
+        codegen.imports(),
+        codegen.parameter_index(),
+        codegen.state_index(),
+    ]
+    if ode.missing_variables:
+        parts.append(codegen.missing_index())
+    parts += [
+        codegen.initial_parameter_values(),
+        codegen.initial_state_values(),
+        codegen.scheme(get_scheme(scheme), **(codegen_kwargs or {})),
+    ]
+    return "\n".join(parts)
 
 
 def from_ode(
@@ -568,6 +571,7 @@ def from_ode(
         scheme,
         num_states=ode.num_states,
         num_parameters=ode.num_parameters,
+        num_missing_variables=len(ode.missing_variables),
         comm=comm,
         **compile_kwargs,
     )

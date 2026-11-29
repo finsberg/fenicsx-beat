@@ -816,3 +816,120 @@ def test_openmp_point_loop_runs_in_a_team(cache_dir, missing):
     kwargs = {"missing_variables": np.zeros(1)} if missing else {}
     result = scheme(np.zeros((1, 1000)), 0.0, np.zeros(1), 0.1, **kwargs)
     np.testing.assert_array_equal(result, 2.0)
+
+
+# A FitzHugh-Nagumo-like cell whose current reads the state ``z`` of a mechanics component
+SPLIT_ODE = """
+states("cell", v=-1.0, w=0.0)
+states("mechanics", z=0.0)
+parameters("cell", a=0.7, b=0.8, tau=12.5, k=0.5, I_stim=0.3)
+parameters("mechanics", kz=0.05, tz=5.0)
+expressions("cell")
+dv_dt = v - v**3 / 3 - w + I_stim + k * z
+dw_dt = (v + a - b * w) / tau
+expressions("mechanics")
+dz_dt = kz * v - z / tz
+"""
+
+
+@pytest.fixture(scope="module")
+def split_model(tmp_path_factory):
+    gotranx = pytest.importorskip("gotranx")
+    path = Path(tmp_path_factory.mktemp("split_ode")) / "split.ode"
+    path.write_text(SPLIT_ODE)
+    ode = gotranx.load_ode(path)
+    mechanics = ode.get_component("mechanics")
+    ep = ode - mechanics
+    code = gotranx.cli.gotran2py.get_code(ep, scheme=[gotranx.schemes.Scheme.rush_larsen_2])
+    namespace: dict = {}
+    exec(compile(code, "split_ep", "exec"), namespace)
+    cache = Path(comm.bcast(str(tmp_path_factory.mktemp("c_cache_split")), root=0))
+    fun = beat.c_backend.from_ode(ep, cache_dir=cache)
+    return ep, namespace, fun
+
+
+def test_from_ode_split_matches_numpy(split_model):
+    ep, model, fun = split_model
+    assert fun.num_missing_variables == len(ep.missing_variables) == 1
+    assert fun.missing_index("z") == model["missing"]["z"]
+    with pytest.raises(KeyError):
+        fun.missing_index("nope")
+    n_points = 20
+    parameters = model["init_parameter_values"]()
+    states_np = np.zeros((ep.num_states, n_points))
+    states_np.T[:] = model["init_state_values"]()
+    states_c = states_np.copy()
+    missing = np.random.default_rng(3).uniform(-1, 1, size=(1, n_points))
+    dt, t = 0.05, 0.0
+    for _ in range(200):
+        states_np = model["rush_larsen_2"](
+            states_np,
+            t,
+            dt,
+            parameters,
+            missing_variables=missing,
+        )
+        states_c = fun(
+            states=states_c,
+            t=t,
+            parameters=parameters,
+            dt=dt,
+            missing_variables=missing,
+        )
+        t += dt
+    np.testing.assert_allclose(states_c, states_np, rtol=1e-12, atol=1e-14)
+
+
+def _split_ode_solver(split_model, fun):
+    import dolfinx
+
+    import beat
+
+    ep, model, _ = split_model
+    mesh = dolfinx.mesh.create_unit_square(comm, 8, 8)
+    V = dolfinx.fem.functionspace(mesh, ("P", 1))
+    z = dolfinx.fem.Function(V)
+    z.interpolate(lambda x: np.sin(3 * x[0]) + x[1])
+    missing = np.zeros((1, z.x.array.size))
+    missing[model["missing"]["z"], :] = z.x.array
+    return beat.odesolver.DolfinODESolver(
+        v_ode=dolfinx.fem.Function(V),
+        v_pde=dolfinx.fem.Function(V),
+        fun=fun,
+        init_states=model["init_state_values"](),
+        parameters=model["init_parameter_values"](),
+        num_states=ep.num_states,
+        v_index=model["state_index"]("v"),
+        missing_variables=missing,
+        num_missing_variables=1,
+    )
+
+
+def test_dolfin_ode_solver_with_c_missing_variables(split_model):
+    ep, model, fun = split_model
+    numpy_solver = _split_ode_solver(split_model, model["rush_larsen_2"])
+    c_solver = _split_ode_solver(split_model, fun)
+    t, dt = 0.0, 0.05
+    for _ in range(50):
+        numpy_solver.step(t, dt)
+        c_solver.step(t, dt)
+        t += dt
+    # Reduce before asserting so that every rank reaches the collective
+    v = numpy_solver.values[0]
+    spread = comm.allreduce(v.max(initial=-np.inf), op=MPI.MAX) - comm.allreduce(
+        v.min(initial=np.inf),
+        op=MPI.MIN,
+    )
+    difference = comm.allreduce(
+        np.max(np.abs(c_solver.values - numpy_solver.values), initial=0.0),
+        op=MPI.MAX,
+    )
+    assert spread > 0.0  # the missing values drive the cells apart
+    assert difference <= 1e-12 * max(1.0, np.abs(numpy_solver.values).max())
+
+
+def test_from_ode_without_missing_unchanged(tp06):
+    ode, model, fun = tp06
+    assert fun.num_missing_variables == 0
+    with pytest.raises(ValueError, match="missing"):
+        fun.missing_index("anything")
