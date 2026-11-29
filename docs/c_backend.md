@@ -76,10 +76,12 @@ that you already have, pass `num_missing_variables` to `compile_scheme`. As for 
 generated C code does not know how many it reads: a `num_missing_variables` smaller than what the
 C code reads is not detected, and the C code then reads past the end of the array.
 
-A library knows whether it was built with missing variables, and `CScheme(library_path, scheme,
-...)` refuses it when `num_missing_variables` does not agree (`ValueError`): a library loaded by
-path must be given the count it was built with, and a library built by an older beat, which does
-not say, must be rebuilt.
+A library knows whether it was built with missing variables, but not how many, and
+`CScheme(library_path, scheme, ...)` refuses it when `num_missing_variables` says otherwise
+(`ValueError`): a library built with missing variables needs a positive `num_missing_variables`,
+and one built without needs 0. The count itself is not checked, so a library loaded by path must
+be given the count it was built with; a smaller one makes the C code read past the end of the
+array. A library built by an older beat, which does not say, must be rebuilt.
 
 The function also has `state_index(name)`, `parameter_index(name)`, `init_state_values()` and
 `init_parameter_values()`, which call the functions of the same name in the generated C.
