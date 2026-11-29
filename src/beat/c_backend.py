@@ -512,6 +512,9 @@ def generate_c_code(
 ) -> str:
     """The C code for one cell, with index and initial value helpers and ``scheme``
 
+    An ODE with missing variables (a split model) gives a scheme that takes them, and a
+    ``missing_index`` helper.
+
     Parameters
     ----------
     ode : gotranx.ode.ODE
@@ -552,7 +555,8 @@ def from_ode(
     """Generate C for a gotranx ODE and compile it with :func:`compile_scheme`
 
     The code is generated on rank 0 only. ``compile_kwargs`` are passed on to
-    :func:`compile_scheme` (``cache_dir``, ``cc``, ``cflags``, ...).
+    :func:`compile_scheme` (``cache_dir``, ``cc``, ``cflags``, ...). An ODE with missing
+    variables (a split model) gives a scheme that takes ``missing_variables``.
 
     Parameters
     ----------
