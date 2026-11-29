@@ -33,16 +33,16 @@ void beat_scheme_vec(int n_states, long n_points, const double *states, double t
                      const double *params, int n_params, long params_stride, const double *missing,
                      int n_missing, long missing_stride, double *out, int num_threads)
 {
+#ifndef BEAT_MISSING
+    (void)missing;
+    (void)n_missing;
+    (void)missing_stride;
+#endif
 #ifdef BEAT_OPENMP
     int threads = num_threads > 0 ? num_threads : omp_get_max_threads();
 #pragma omp parallel num_threads(threads)
 #else
     (void)num_threads;
-#endif
-#ifndef BEAT_MISSING
-    (void)missing;
-    (void)n_missing;
-    (void)missing_stride;
 #endif
     {
         double stack_buffer[4 * BEAT_STACK_SIZE];

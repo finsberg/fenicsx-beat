@@ -777,3 +777,42 @@ def test_openmp_missing_identical_to_serial(toy_missing, cache_dir):
     a = toy_missing(states, 0.3, parameters, 0.1, missing_variables=missing)
     b = threaded(states, 0.3, parameters, 0.1, missing_variables=missing)
     np.testing.assert_array_equal(a, b)
+
+
+# Probes that write the size of the OpenMP team, to pin that the parallel region is the point loop
+TEAM_C = r"""
+#include <omp.h>
+void team(const double *__restrict states, const double t, const double dt,
+          const double *__restrict parameters, double *values)
+{
+    values[0] = omp_get_num_threads();
+}
+"""
+
+TEAM_MISSING_C = r"""
+#include <omp.h>
+void team_m(const double *__restrict states, const double t, const double dt,
+            const double *__restrict parameters, double *values,
+            const double *__restrict missing_variables)
+{
+    values[0] = omp_get_num_threads();
+}
+"""
+
+
+@requires_openmp
+@pytest.mark.parametrize("missing", [False, True])
+def test_openmp_point_loop_runs_in_a_team(cache_dir, missing):
+    scheme = beat.c_backend.compile_scheme(
+        TEAM_MISSING_C if missing else TEAM_C,
+        "team_m" if missing else "team",
+        num_states=1,
+        num_parameters=1,
+        num_missing_variables=1 if missing else 0,
+        openmp=True,
+        num_threads=2,
+        cache_dir=cache_dir,
+    )
+    kwargs = {"missing_variables": np.zeros(1)} if missing else {}
+    result = scheme(np.zeros((1, 1000)), 0.0, np.zeros(1), 0.1, **kwargs)
+    np.testing.assert_array_equal(result, 2.0)
