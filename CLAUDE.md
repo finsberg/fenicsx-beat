@@ -73,7 +73,8 @@ Operator-split PDE/ODE solve per timestep:
 - **C backend** (`c_backend.py`, `c_backend_driver.c`): `compile_scheme`/`from_ode` compile
   gotranx-generated per-cell C plus a point-loop driver (rank 0 compiles into a hash-keyed cache,
   `$BEAT_C_CACHE` or `~/.cache/beat/c_backend`, all ranks load via ctypes) into a drop-in
-  `fun(states, t, parameters, dt)` for `DolfinODESolver` (default scheme `rush_larsen_2`); optional OpenMP. Needs a C compiler at
+  `fun(states, t, parameters, dt)` for `DolfinODESolver` (default scheme `rush_larsen_2`); optional OpenMP. A scheme with missing variables
+  (`num_missing_variables`) is called with `missing_variables=...`, as `DolfinODESolver` does. Needs a C compiler at
   runtime (dolfinx already requires one). Demo: `demos/c_backend.py`.
 - **Eikonal / reaction-eikonal** (`eikonal.py`, `eikonal_kernel.c`, `reaction_eikonal.py`,
   `activation.py`): `solve_eikonal`/`EikonalSolver` (Fast Iterative Method, C kernel built via

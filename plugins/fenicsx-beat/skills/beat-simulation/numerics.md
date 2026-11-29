@@ -88,7 +88,7 @@ order at the cost of one ODE step per time step.
 |---|---|
 | NumPy (gotranx Python code), default | everything; simplest |
 | Numba | single-cell runs (`beat.single_cell` uses it when available) |
-| Compiled C (`beat.c_backend.from_ode`), optional OpenMP | large meshes where the ODE step dominates |
+| Compiled C (`beat.c_backend.from_ode`), optional OpenMP | large meshes where the ODE step dominates; also the half of a split model with missing variables (`from_ode(ep)`, then `DolfinODESolver(missing_variables=..., num_missing_variables=...)`; rows in the order of the gotranx ODE's missing variables, `fun.missing_index(name)` gives a row; not with `DolfinMultiODESolver`) |
 | Irksome (`beat.IrksomeODESolver`, `beat.IrksomeMonodomainModel`) | fully implicit Runge–Kutta, stiff problems, studies of time stepping |
 | dolfinx-external-operator (`beat.ExternalOperatorODESolver`) | the cell step expressed as a UFL external operator |
 

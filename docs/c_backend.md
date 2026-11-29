@@ -1,11 +1,12 @@
 # The C backend for cell models
 
-`beat` advances the cell model with a function `fun(states, t, parameters, dt)` that acts on a
+`beat` advances the cell model with a function `fun(states, t, parameters, dt)` (and
+`missing_variables`, for a split model) that acts on a
 `(num_states, num_points)` array. `beat.c_backend` turns the C code that `gotranx` generates for a
 single cell into such a function: it adds a loop over the points, compiles the result, and loads it
-with `ctypes`. The result can be passed as `fun` to `beat.odesolver.DolfinODESolver` and
-`beat.odesolver.DolfinMultiODESolver`. See the [demo](../demos/c_backend.py) for a comparison with
-NumPy and Numba.
+with `ctypes`. The result can be passed as `fun` to `beat.odesolver.DolfinODESolver`, and, for a
+model without missing variables, to `beat.odesolver.DolfinMultiODESolver`, which takes none. See the
+[demo](../demos/c_backend.py) for a comparison with NumPy and Numba.
 
 ## Usage
 
@@ -44,6 +45,44 @@ Always pass `num_states` and `num_parameters` here. The generated C code does no
 the arrays, so without them nothing is checked and too-small arrays make the C code read out of
 bounds (`compile_scheme` logs a warning). `from_ode` fills them in.
 
+### Split models
+
+A gotranx ODE with missing variables, the half of a split model that reads values from the other
+half (`ep = ode - ode.get_component("mechanics")`), compiles the same way. `from_ode(ep)` gives a
+scheme that takes `missing_variables=`, and `DolfinODESolver(missing_variables=...,
+num_missing_variables=...)` passes it on every step:
+
+```python
+ode = gotranx.load_ode("split_model.ode")
+ep = ode - ode.get_component("mechanics")
+fun = beat.c_backend.from_ode(ep, scheme="rush_larsen_2")
+
+ode_solver = beat.odesolver.DolfinODESolver(
+    v_ode=v_ode,
+    v_pde=pde.state,
+    fun=fun,
+    init_states=fun.init_state_values(),
+    parameters=fun.init_parameter_values(),
+    num_states=ep.num_states,
+    v_index=fun.state_index("v"),
+    missing_variables=missing_variables,  # (num_missing_variables, num_points)
+    num_missing_variables=len(ep.missing_variables),
+)
+```
+
+The rows are in the order of `ep.missing_variables`, the same as the `missing` dict of the numpy
+module that gotranx generates, and `fun.missing_index(name)` gives a row. With compiled C code
+that you already have, pass `num_missing_variables` to `compile_scheme`. As for `num_states`, the
+generated C code does not know how many it reads: a `num_missing_variables` smaller than what the
+C code reads is not detected, and the C code then reads past the end of the array.
+
+A library knows whether it was built with missing variables, but not how many, and
+`CScheme(library_path, scheme, ...)` refuses it when `num_missing_variables` says otherwise
+(`ValueError`): a library built with missing variables needs a positive `num_missing_variables`,
+and one built without needs 0. The count itself is not checked, so a library loaded by path must
+be given the count it was built with; a smaller one makes the C code read past the end of the
+array. A library built by an older beat, which does not say, must be rebuilt.
+
 The function also has `state_index(name)`, `parameter_index(name)`, `init_state_values()` and
 `init_parameter_values()`, which call the functions of the same name in the generated C.
 `init_state_values()` and `init_parameter_values()` need `num_states` and `num_parameters`.
@@ -56,6 +95,7 @@ The function also has `state_index(name)`, `parameter_index(name)`, `init_state_
 | `codegen_kwargs` (`from_ode` only) | `None` | Passed on to `gotranx.codegen.CCodeGenerator.scheme` |
 | `num_states` | `None` (filled in by `from_ode`) | Checked against the arrays; without it there is no bounds check |
 | `num_parameters` | `None` (filled in by `from_ode`) | Checked against the arrays; without it there is no bounds check |
+| `num_missing_variables` | `0` (filled in by `from_ode`) | The number of missing variables. A scheme with missing variables must be called with them, and one without must not (`ValueError`) |
 | `cache_dir` | `$BEAT_C_CACHE`, else `~/.cache/beat/c_backend` | Where the libraries are stored |
 | `cc` | `$CC`, else `cc` | The C compiler |
 | `cflags` | `("-O3", "-march=native")` | The compiler flags |
@@ -63,8 +103,10 @@ The function also has `state_index(name)`, `parameter_index(name)`, `init_state_
 | `num_threads` | `OMP_NUM_THREADS`, else the OpenMP default | The number of threads (with `openmp=True`) |
 | `comm` | `MPI.COMM_WORLD` | Rank 0 compiles, all ranks load |
 
-The `states` and `parameters` must be C-contiguous float64 arrays. `parameters` is either one
-vector for all points or a `(num_parameters, num_points)` array, for parameters that vary in space.
+The `states`, `parameters` and `missing_variables` must be C-contiguous float64 arrays.
+`parameters` is either one vector for all points or a `(num_parameters, num_points)` array, for
+parameters that vary in space, and `missing_variables` is either one vector or a
+`(num_missing_variables, num_points)` array.
 Pass `out=` to write the result into an existing array (it may be `states` itself).
 
 ## Parallel runs and clusters
@@ -78,8 +120,6 @@ Pass `out=` to write the result into an existing array (it may be `states` itsel
   on the compute nodes. Pass `cflags=("-O3",)` for a library that runs anywhere.
 - With `-march=native`, all nodes of a multi-node job must have the same CPU type, since rank 0's
   library is loaded on every node. Otherwise pass portable `cflags=("-O3",)`.
-- `DolfinODESolver(missing_variables=...)` is not supported by the C backend, since the scheme
-  takes no extra arguments.
 - Several jobs can compile the same library into the same cache at the same time.
 
 ## OpenMP
