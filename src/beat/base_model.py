@@ -17,6 +17,7 @@ from typing import (
 
 from petsc4py import PETSc
 
+import basix
 import dolfinx
 import dolfinx.fem.petsc
 import ufl
@@ -60,6 +61,28 @@ def _transform_I_s(
 
     # FIXME: Might need more checks here
     return list(I_s)
+
+
+def _mass_lumping_weight(mesh: dolfinx.mesh.Mesh) -> dolfinx.fem.Function:
+    """Per cell and vertex, the exact integral of the vertex's P1 basis function over the cell
+    divided by its vertex-rule value: the weight that makes the vertex-rule mass matrix the
+    row-sum lumped one on cells whose Jacobian is not constant.
+
+    A discontinuous P1 function holds one value per cell and vertex, and its basis function
+    there is the continuous one restricted to the cell, so both integrals are its assembled
+    load vector, with the default and with the vertex quadrature rule.
+    """
+    Q = dolfinx.fem.functionspace(mesh, ("DG", 1))
+    q = ufl.TestFunction(Q)
+    dx_vertex = ufl.dx(domain=mesh, metadata={"quadrature_rule": "vertex", "quadrature_degree": 1})
+    exact = dolfinx.fem.assemble_vector(dolfinx.fem.form(q * ufl.dx))
+    vertex_rule = dolfinx.fem.assemble_vector(dolfinx.fem.form(q * dx_vertex))
+    weight = dolfinx.fem.Function(Q, name="mass_lumping_weight")
+    # Assembly only visits owned cells; the ghost cells' entries come from their owners
+    owned = Q.dofmap.index_map.size_local * Q.dofmap.index_map_bs
+    weight.x.array[:owned] = exact.array[:owned] / vertex_rule.array[:owned]
+    weight.x.scatter_forward()
+    return weight
 
 
 class BaseModel:
@@ -140,6 +163,7 @@ class BaseModel:
         self._I_s = _transform_I_s(I_s, dZ=self.dx)
 
         self._setup_state_space()
+        self._mass_lumping_weight: dolfinx.fem.Function | None = None
         self.bcs = list(self._bcs_factory(self)) if self._bcs_factory is not None else []
 
         self._timestep = dolfinx.fem.Constant(mesh, self.parameters["default_timestep"])
@@ -214,6 +238,8 @@ class BaseModel:
             "theta": 0.5,
             "degree": 1,
             "family": "Lagrange",
+            # Row-sum lumping of the mass term only; see BaseModel._mass
+            "lump_mass": False,
             "default_timestep": 1.0,
             "jit_options": {},
             "form_compiler_options": {},
@@ -334,6 +360,49 @@ class BaseModel:
 
             with self.monitor.track_time("pde_scatter_forward"):
                 self._scatter_forward()
+
+    def _mass(self, u: Expr, w: ufl.Argument) -> ufl.Form:
+        """The mass term ``u * w * dx``, row-sum lumped if the parameter ``lump_mass`` is set.
+
+        Lumping replaces the consistent mass matrix by the diagonal matrix of its row sums. The
+        mass term is then integrated with the vertex quadrature rule, which gives exactly that
+        on straight simplices. On other cells -- curved (higher-order geometry) or
+        non-affine quadrilaterals and hexahedra -- the Jacobian varies within the cell and the
+        vertex rule alone is off by a relative O(h). There the integrand is weighted, per cell
+        and vertex, by the ratio of the exact integral of that vertex's basis function to its
+        vertex-rule value, so the diagonal is the row sums on any geometry.
+
+        Only P1 Lagrange is supported: row-sum lumping of higher-degree elements gives zero or
+        negative diagonal entries.
+        """
+        if not self.parameters["lump_mass"]:
+            return u * w * self.dx
+
+        element = w.ufl_function_space().ufl_element()
+        if (
+            element.element_family != basix.ElementFamily.P
+            or element.discontinuous
+            or element.degree != 1
+        ):
+            raise ValueError(
+                "lump_mass is only supported for degree 1 (continuous) Lagrange elements, "
+                f"got family={self.parameters['family']!r}, degree={self.parameters['degree']}",
+            )
+
+        metadata = {**self.dx.metadata(), "quadrature_rule": "vertex", "quadrature_degree": 1}
+        dx_vertex = self.dx.reconstruct(metadata=metadata)
+
+        domain = self._mesh.ufl_domain()
+        assert domain is not None
+        affine = (
+            domain.ufl_cell().is_simplex
+            and domain.ufl_coordinate_element().embedded_superdegree == 1
+        )
+        if affine:
+            return u * w * dx_vertex
+        if self._mass_lumping_weight is None:
+            self._mass_lumping_weight = _mass_lumping_weight(self._mesh)
+        return self._mass_lumping_weight * u * w * dx_vertex
 
     def _G_stim(self, w):
         return sum([i.expr * w * i.dz for i in self._I_s])

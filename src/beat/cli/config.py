@@ -460,6 +460,13 @@ class ThetaPDE(_Base):
     type: Literal["theta"] = "theta"
     theta: float = Field(default=0.5, ge=0, le=1, description="PDE theta-scheme parameter")
     linear_solver: Literal["direct", "iterative"] = "direct"
+    lump_mass: bool = Field(
+        default=False,
+        description="Lump the mass matrix (row sums on the diagonal), as openCARP and CARPentry "
+        "do by default, e.g. to compare with them like for like. Applies to the mass term only. "
+        "The default, the consistent mass matrix, is more accurate on coarse meshes: with lumping, "
+        "activation is later there (Niederer et al. 2011, doi:10.1098/rsta.2011.0139, Sec. 6)",
+    )
 
 
 class IrksomePDE(_Base):
@@ -467,6 +474,20 @@ class IrksomePDE(_Base):
     tableau: str = Field(default="RadauIIA", description="Irksome Butcher tableau class name")
     stages: int = Field(default=1, ge=1)
     linear_solver: Literal["direct", "iterative"] = "direct"
+    lump_mass: bool = Field(
+        default=False,
+        description="Not supported by the irksome PDE: only false is accepted. Use type = "
+        "'theta' to lump the mass matrix",
+    )
+
+    @field_validator("lump_mass")
+    @classmethod
+    def _no_lumping(cls, value: bool) -> bool:
+        if value:
+            raise ValueError(
+                "lump_mass is not supported by the irksome PDE; use solver.pde.type = 'theta'",
+            )
+        return value
 
 
 PDEConfig = Annotated[Union[ThetaPDE, IrksomePDE], Field(discriminator="type")]

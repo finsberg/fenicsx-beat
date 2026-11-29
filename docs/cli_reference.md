@@ -271,7 +271,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `end_time` | Quantity (optional) | – | Simulated end time. Give either this or num_beats and BCL |
 | `num_beats` | int (optional) | – | Run length in beats: end time = num_beats x BCL |
 | `BCL` | Quantity (optional) | – | Basic cycle length, only used for the run length (num_beats x BCL). It does not pace anything: set a [[stimulus]] period for that |
-| `pde` | ThetaPDE \| IrksomePDE | `ThetaPDE(type='theta', theta=0.5, linear_solver='direct')` |  |
+| `pde` | ThetaPDE \| IrksomePDE | `ThetaPDE(type='theta', theta=0.5, linear_solver='direct', lump_mass=False)` |  |
 | `ode` | DolfinODE \| IrksomeODE \| ExternalOperatorODE | `DolfinODE(type='dolfin')` |  |
 | `petsc_options` | dict[str, str \| int \| float \| bool] | `{}` |  |
 
@@ -284,6 +284,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `type` | 'theta' | `'theta'` |  |
 | `theta` | float | `0.5` | PDE theta-scheme parameter |
 | `linear_solver` | 'direct' \| 'iterative' | `'direct'` |  |
+| `lump_mass` | bool | `False` | Lump the mass matrix (row sums on the diagonal), as openCARP and CARPentry do by default, e.g. to compare with them like for like. Applies to the mass term only. The default, the consistent mass matrix, is more accurate on coarse meshes: with lumping, activation is later there (Niederer et al. 2011, doi:10.1098/rsta.2011.0139, Sec. 6) |
 
 ### IrksomePDE (`irksome`)
 
@@ -293,6 +294,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `tableau` | str | `'RadauIIA'` | Irksome Butcher tableau class name |
 | `stages` | int | `1` |  |
 | `linear_solver` | 'direct' \| 'iterative' | `'direct'` |  |
+| `lump_mass` | bool | `False` | Not supported by the irksome PDE: only false is accepted. Use type = 'theta' to lump the mass matrix |
 
 ## `[solver.ode]`
 

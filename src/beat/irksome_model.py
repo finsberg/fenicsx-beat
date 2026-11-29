@@ -21,6 +21,8 @@ class IrksomeMonodomainModel(MonodomainModel):
     ``irksome.backends.dolfinx.dirichletbc`` (plain ``dolfinx.fem.dirichletbc`` objects are rejected
     by Irksome). A restart reproduces the run to round-off rather than bit for bit: the stepper
     starts each solve from the previous step's stages, which a checkpoint does not hold.
+
+    The parameter ``lump_mass`` is not supported and raises ``NotImplementedError``.
     """
 
     def __init__(
@@ -57,6 +59,10 @@ class IrksomeMonodomainModel(MonodomainModel):
 
     def _setup_solver(self) -> None:
         """Build the Irksome stepper for ``C_m dv/dt = div(M grad v) + I_stim``."""
+        if self.parameters["lump_mass"]:
+            raise NotImplementedError(
+                "lump_mass is not supported by IrksomeMonodomainModel; use MonodomainModel",
+            )
         irksome = self._irksome
         v = self._state
         w = ufl.TestFunction(self.V)

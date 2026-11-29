@@ -34,6 +34,9 @@ start = "0 ms"
 [solver]
 dt = "0.05 ms"
 end_time = "150 ms"
+# openCARP and CARPentry lump the mass matrix by default (openCARP: mass_lumping = 1). To compare
+# like for like, set this under [solver.pde]: lump_mass = true (with type = "theta"). The default,
+# the consistent mass matrix, is more accurate on coarse meshes (Niederer et al. 2011, Sec. 6).
 
 [output]
 folder = "output"

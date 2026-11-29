@@ -32,10 +32,28 @@ class MonodomainModel(BaseModel):
     together with the system matrix, i.e. only when the time step changes, and every step
     assembles only :math:`L_0` and adds the product :math:`B v_{n}`. This assumes, like the
     system matrix already does, that the conductivity and the capacitance do not change in
-    time. Set ``rhs_matrix`` to False to assemble the whole right-hand side every step;
+    time; at ``theta`` 0 (explicit diffusion) they enter only :math:`B`, which is then still
+    used. Set ``rhs_matrix`` to False to assemble the whole right-hand side every step;
     this is also done, with a warning, when the right-hand side is not affine in
-    :math:`v_{n}` or :math:`B` depends on data the system matrix does not (e.g. a stimulus
-    linear in :math:`v_{n}` that varies in time).
+    :math:`v_{n}` or :math:`B` depends on data the system matrix does not, other than the
+    conductivity, the capacitance and the time step (e.g. a stimulus linear in :math:`v_{n}`
+    that varies in time).
+
+    With the parameter ``lump_mass`` (default False) the mass term uses the lumped mass matrix,
+    the diagonal matrix of the consistent one's row sums, as openCARP and CARPentry do by
+    default; diffusion and stimulus are integrated as before. The mass term is lumped the same
+    way in the system matrix and on the right-hand side, with or without ``rhs_matrix``.
+    With theta > 0 the system matrix keeps the sparsity of the diffusion operator, so lumping
+    barely changes the cost per step; its use there is to reproduce lumped-mass setups like for
+    like. With theta = 0 (explicit diffusion) the system matrix is the lumped mass matrix,
+    diagonal, so a Jacobi solve (``ksp_type`` "preonly", ``pc_type`` "jacobi") is exact, and the
+    time step limit of explicit diffusion is about five times larger than with the consistent
+    mass matrix. The default, the consistent mass matrix, is more accurate on coarse meshes: with
+    lumping, activation is later there (Niederer et al. 2011, "Verification of cardiac tissue
+    electrophysiology simulators using an N-version benchmark", Phil. Trans. R. Soc. A
+    369:4331-4351, doi:10.1098/rsta.2011.0139, Section 6).
+    Only P1 Lagrange is supported, on straight or curved cells; other elements raise a
+    ``ValueError``.
 
     """
 
@@ -118,7 +136,11 @@ class MonodomainModel(BaseModel):
 
         theta_parabolic = ufl.inner(self._M * ufl.grad(v_mid), ufl.grad(w))
 
-        G = (self.C_m * Dt_v_dt * w + dt * theta_parabolic) * self.dx - dt * self._G_stim(w)
+        G = (
+            self.C_m * self._mass(Dt_v_dt, w)
+            + dt * theta_parabolic * self.dx
+            - dt * self._G_stim(w)
+        )
         a, L = ufl.system(G)
 
         return a, L
@@ -138,11 +160,17 @@ class MonodomainModel(BaseModel):
             logger.warning("The right-hand side is not affine in v_; assembling it every step")
             return
         # B is only re-assembled with the system matrix, so it may depend on nothing the
-        # system matrix does not. A stimulus linear in v_ ends up in B, and may depend on
-        # the time or on a field that changes between steps.
+        # system matrix does not, beyond what is assumed constant in time anyway: the
+        # conductivity and the capacitance, and the time step, whose change re-assembles both.
+        # At theta = 0 the diffusion is only in B, so these are not in the system matrix. A
+        # stimulus linear in v_ ends up in B too, and may depend on the time or on a field that
+        # changes between steps.
+        fixed = [a, self.C_m, self._timestep]
+        if isinstance(self._M, Expr):
+            fixed.append(self._M)
         if not (
-            set(extract_coefficients(B)) <= set(extract_coefficients(a))
-            and set(extract_constants(B)) <= set(extract_constants(a))
+            set(extract_coefficients(B)) <= {c for f in fixed for c in extract_coefficients(f)}
+            and set(extract_constants(B)) <= {c for f in fixed for c in extract_constants(f)}
         ):
             logger.warning(
                 "The right-hand side matrix depends on data the system matrix does not; "
