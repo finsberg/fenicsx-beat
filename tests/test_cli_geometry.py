@@ -212,3 +212,15 @@ def test_install_generated_reuses_entry_completed_by_another_job(tmp_path):
     assert json.loads((target / "beat_geometry.json").read_text())["hash"] == "h2"
     assert not tmp.exists()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["abc"]
+
+
+def test_a_folder_without_a_geometry_file_is_refused(tmp_path):
+    """A geometry folder is read through its geometry.h5 (or geometry.bp): one with neither,
+    such as one written by cardiac-geometriesx's save_folder before io4dolfinx files, is
+    refused with the reason."""
+    pytest.importorskip("cardiac_geometries")
+    from beat.cli.geometry import _from_folder
+
+    (tmp_path / "mesh.xdmf").write_text("")
+    with pytest.raises(ConfigError, match="holds no geometry.h5 or geometry.bp"):
+        _from_folder(tmp_path, MPI.COMM_SELF)

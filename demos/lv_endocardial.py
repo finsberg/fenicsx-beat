@@ -44,7 +44,7 @@ mesh_unit = "cm"
 
 geodir = results_folder / "geo"
 comm = MPI.COMM_WORLD
-if not geodir.exists():
+if not (geodir / "geometry.h5").exists():
     comm.barrier()
     cardiac_geometries.mesh.lv_ellipsoid(
         outdir=geodir,
@@ -65,9 +65,9 @@ if not geodir.exists():
     )
     print("Done creating geometry.")
 
-geo = cardiac_geometries.geometry.Geometry.from_folder(
+geo = cardiac_geometries.geometry.Geometry.from_file(
     comm=comm,
-    folder=geodir,
+    path=geodir / "geometry.h5",
 )
 assert geo.ffun is not None, "The geometry is expected to have facet tags"
 

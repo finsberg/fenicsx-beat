@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from mpi4py import MPI
 
 import dolfinx
@@ -26,7 +28,10 @@ def geo(tmp_path_factory):
     comm = MPI.COMM_WORLD
     folder = comm.bcast(str(tmp_path_factory.mktemp("biv")) if comm.rank == 0 else None, root=0)
     cardiac_geometries.mesh.biv_ellipsoid(comm=comm, outdir=folder, char_length=0.5)
-    return cardiac_geometries.geometry.Geometry.from_folder(comm=comm, folder=folder)
+    return cardiac_geometries.geometry.Geometry.from_file(
+        comm=comm,
+        path=Path(folder) / "geometry.h5",
+    )
 
 
 @pytest.fixture(scope="module")
