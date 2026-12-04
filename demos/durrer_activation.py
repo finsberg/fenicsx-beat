@@ -57,7 +57,7 @@ results_folder.mkdir(exist_ok=True)
 # which side is anterior.
 
 geodir = results_folder / "geo"
-if not geodir.exists():
+if not (geodir / "geometry.h5").exists():
     comm.barrier()
     cardiac_geometries.mesh.biv_ellipsoid(
         comm=comm,
@@ -65,7 +65,7 @@ if not geodir.exists():
         char_length=0.3,  # Reduce this value to get a finer mesh
         create_fibers=True,
     )
-geo = cardiac_geometries.geometry.Geometry.from_folder(comm=comm, folder=geodir)
+geo = cardiac_geometries.geometry.Geometry.from_file(comm=comm, path=geodir / "geometry.h5")
 mesh_unit = "cm"
 print(geo.markers)
 

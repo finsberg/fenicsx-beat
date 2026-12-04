@@ -71,9 +71,10 @@ first if you just want to warm that cache (e.g. on a cluster login node, see [Ru
 cluster](cli_cluster.md)); it logs the subfolder it used.
 
 `geometry.type = "folder"` is the other case: point `folder` at a mesh you (or `geox`, or another
-`cardiac-geometriesx`-compatible tool) already generated externally, with a `markers.json` describing
-its facet/cell tags -- `beat` then only *loads* it, via
-`cardiac_geometries.geometry.Geometry.from_folder`.
+`cardiac-geometriesx`-compatible tool) already generated externally -- `beat` then only *loads* it,
+via `cardiac_geometries.geometry.Geometry.from_file`, from the folder's `geometry.h5` (or its
+`geometry.bp`, which `cardiac-geometriesx` wrote by default before 0.24). The file holds the mesh,
+its tags, the names of the tags and the fibres.
 
 The points in `[postprocess.points]` are where `beat post` reports activation times; the
 pseudo-ECG's electrodes go in `[postprocess.ecg.electrodes]` instead (see

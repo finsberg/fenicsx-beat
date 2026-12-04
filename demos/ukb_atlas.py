@@ -41,11 +41,11 @@ results_folder.mkdir(exist_ok=True)
 # Now we create the geometry. If the geometry already exists, we just load it.
 
 geodir = results_folder / "geo"
-if not geodir.is_dir():
+if not (geodir / "geometry.h5").exists():
     cg.mesh.ukb(outdir=geodir, comm=comm, char_length_max=2.0, char_length_min=2.0)
 
 
-geo = cg.geometry.Geometry.from_folder(comm, geodir)
+geo = cg.geometry.Geometry.from_file(comm, geodir / "geometry.h5")
 assert geo.ffun is not None, "The geometry is expected to have facet tags"
 mesh_unit = "mm"
 V = dolfinx.fem.functionspace(geo.mesh, ("P", 1))

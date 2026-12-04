@@ -351,14 +351,14 @@ def main(argv=None) -> int:
 
     # --- Geometry and activation sequence, as in the demo -------------------------------------
     geodir = args.outdir / f"geo_h{args.char_length:g}"
-    if not geodir.exists():
+    if not (geodir / "geometry.h5").exists():
         cardiac_geometries.mesh.biv_ellipsoid(
             comm=comm,
             outdir=geodir,
             char_length=args.char_length,
             create_fibers=True,
         )
-    geo = cardiac_geometries.geometry.Geometry.from_folder(comm=comm, folder=geodir)
+    geo = cardiac_geometries.geometry.Geometry.from_file(comm=comm, path=geodir / "geometry.h5")
     activation = EndocardialActivation.from_geometry(
         geo,
         mesh_unit=mesh_unit,

@@ -28,7 +28,8 @@
 - In Python: `beat.geometry.get_2D_slab_geometry`, `beat.geometry.get_3D_slab_geometry` for
   slabs; for ellipsoids `cardiac_geometries.mesh.lv_ellipsoid(outdir, ...)` /
   `cardiac_geometries.mesh.biv_ellipsoid(outdir, char_length=..., ...)` (then
-  `cardiac_geometries.geometry.Geometry.from_folder(comm, outdir)`), and the atlas via ukb-atlas — see
+  `cardiac_geometries.geometry.Geometry.from_file(comm, outdir / "geometry.h5")`), and the atlas
+  via ukb-atlas — see
   the `lv_endocardial`, `durrer_activation` and `ukb_atlas` demos (and
   [`scripts/durrer_activation_full.py`](https://github.com/finsberg/fenicsx-beat/blob/main/scripts/durrer_activation_full.py)
   for a fine BiV mesh with fibres). Check the keyword arguments with `help(...)`.
@@ -130,10 +131,10 @@ Fibres from LDRB and the endo/mid/epi layers depend on the same markers, so sett
 
 ### 5. Getting it into the CLI
 
-The CLI loads own meshes with `geometry.type = "folder"`: a folder in cardiac-geometriesx's format
-(mesh, tags, a `markers.json` mapping marker names to `[tag, dim]`, optional fibres), read by
-`cardiac_geometries.geometry.Geometry.from_folder`. Build it in Python from the mesh read above:
-construct `cardiac_geometries.geometry.Geometry(mesh=..., markers=..., ffun=..., f0=..., ...)` and
-write it with its `save_folder(folder)` method (check `help(cardiac_geometries.geometry.Geometry)` in
-the installed version), then load it back with `Geometry.from_folder` to confirm before pointing
-`geometry.folder` at it. In the Python route, use the mesh, tags and fibres directly.
+The CLI loads own meshes with `geometry.type = "folder"`: a folder holding a cardiac-geometriesx
+geometry file, `geometry.h5` (mesh, tags, the marker names mapped to `[tag, dim]`, optional fibres,
+all in one file), read by `cardiac_geometries.geometry.Geometry.from_file`. Build it in Python from
+the mesh read above: construct `cardiac_geometries.geometry.Geometry(mesh=..., markers=..., ffun=...,
+f0=..., unit=..., ...)` and write it with its `save(folder / "geometry.h5")` method (check
+`help(cardiac_geometries.geometry.Geometry)` in the installed version; cardiac-geometriesx >= 0.24),
+then load it back with `Geometry.from_file` to confirm before pointing `geometry.folder` at it. In the Python route, use the mesh, tags and fibres directly.

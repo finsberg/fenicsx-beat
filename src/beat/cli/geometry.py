@@ -199,7 +199,11 @@ def _from_folder(folder: Path, comm: MPI.Intracomm) -> CLIGeometry:
 
     if not Path(folder).is_dir():
         raise ConfigError(f"Geometry folder {folder} does not exist")
-    g = cg.geometry.Geometry.from_folder(comm=comm, folder=folder)
+    # geometry.h5, or geometry.bp (cardiac-geometriesx < 0.24 wrote that by default)
+    path = cg.geometry.find_geometry_file(folder)
+    if path is None:
+        raise ConfigError(f"Geometry folder {folder} holds no geometry.h5 or geometry.bp")
+    g = cg.geometry.Geometry.from_file(comm=comm, path=path)
     return CLIGeometry(
         mesh=g.mesh,
         ffun=g.ffun,
