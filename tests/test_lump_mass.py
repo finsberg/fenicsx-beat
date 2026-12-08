@@ -21,6 +21,11 @@ except ImportError:
     irksome = None
 
 
+# Where a model is compared against an LU-solved reference at a tolerance below CG's
+# ksp_rtol, its monodomain is pinned to LU.
+LU = beat.MonodomainModel.default_parameters("direct")["petsc_options"]
+
+
 def box():
     return dolfinx.mesh.create_box(MPI.COMM_WORLD, [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], [3, 3, 3])
 
@@ -143,7 +148,7 @@ def test_default_matches_the_consistent_theta_scheme():
     """With ``lump_mass`` unset the model solves the consistent-mass theta scheme, step for step
     the same as the forms written out by hand."""
     steps, dt, theta, C_m, M = 5, 0.1, 0.5, 1.5, 0.3
-    v_model = run_model({}, steps=steps, dt=dt)
+    v_model = run_model({"petsc_options": LU}, steps=steps, dt=dt)
 
     mesh, time, I_s = stimulated_square()
     V = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
@@ -167,7 +172,10 @@ def test_default_matches_the_consistent_theta_scheme():
         v_old.x.array[:] = v_new.x.array
 
     assert np.allclose(v_model, v_new.x.array, rtol=1e-12, atol=1e-12)
-    assert not np.allclose(v_model, run_model({"lump_mass": True}, steps=steps, dt=dt))
+    assert not np.allclose(
+        v_model,
+        run_model({"lump_mass": True, "petsc_options": LU}, steps=steps, dt=dt),
+    )
 
 
 def test_rhs_matrix_gives_the_same_lumped_solution():
@@ -250,7 +258,8 @@ def test_bidomain_lumped_reduces_to_lumped_monodomain():
     time = dolfinx.fem.Constant(mesh, 0.0)
 
     def make(Model, lump_mass, **conductivity):
-        model = Model(time=time, mesh=mesh, params={"lump_mass": lump_mass}, **conductivity)
+        params = {"lump_mass": lump_mass, "petsc_options": LU}
+        model = Model(time=time, mesh=mesh, params=params, **conductivity)
         model.v_.interpolate(initial_v)
         return model
 

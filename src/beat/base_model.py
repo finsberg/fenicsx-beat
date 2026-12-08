@@ -85,6 +85,46 @@ def _mass_lumping_weight(mesh: dolfinx.mesh.Mesh) -> dolfinx.fem.Function:
     return weight
 
 
+def _has_external_package(name: str) -> bool:
+    """Whether PETSc was built with the external package ``name``."""
+    return bool(PETSc.Sys.hasExternalPackage(name))
+
+
+def _check_hypre(petsc_options: Mapping[str, Any]) -> None:
+    """Refuse hypre options when PETSc has no hypre, at construction rather than at the
+    first solve.
+
+    PETSc builds without hypre exist (complex builds, some conda builds), and
+    :class:`beat.MonodomainModel` asks for hypre's BoomerAMG by default.
+    """
+    if petsc_options.get("pc_type") != "hypre" or _has_external_package("hypre"):
+        return
+    raise RuntimeError(
+        'The PETSc options ask for pc_type = "hypre", but this PETSc was built without '
+        "hypre. Use the direct solver (MUMPS LU) instead: pass "
+        'params={"petsc_options": MonodomainModel.default_parameters("direct")'
+        '["petsc_options"]} to the model, or, on the command line, set '
+        'solver.pde.linear_solver = "direct".',
+    )
+
+
+def _clear_petsc_options(ksp: PETSc.KSP, petsc_options: Mapping[str, Any]) -> None:
+    """Remove ``petsc_options`` from PETSc's global options database under ``ksp``'s prefix.
+
+    dolfinx's ``LinearProblem`` sets its options under a pushed prefix and then deletes them
+    by their short names, which removes nothing (dolfinx 0.11), so they stay in the database.
+    Every model of a class shares one prefix, so a model built later would read the earlier
+    one's options that its own do not set: after the CG default, an LU model would inherit
+    ``ksp_initial_guess_nonzero``, which ``preonly`` refuses at the first solve.
+    """
+    prefix = ksp.getOptionsPrefix() or ""
+    options = PETSc.Options()
+    for key in petsc_options:
+        name = f"{prefix}{key}"
+        if options.hasName(name):
+            options.delValue(name)
+
+
 class BaseModel:
     """
     Base class for models.
@@ -192,6 +232,7 @@ class BaseModel:
         Subclasses whose :meth:`variational_forms` returns something other than a pair of
         scalar forms -- nested lists for a blocked system, say -- override this.
         """
+        _check_hypre(self.parameters["petsc_options"])
         a, L = self.variational_forms(self._timestep)
 
         kwargs: dict[str, Any] = {}
@@ -211,22 +252,36 @@ class BaseModel:
             petsc_options=self.parameters["petsc_options"],
             **kwargs,
         )
+        _clear_petsc_options(self._solver.solver, self.parameters["petsc_options"])
 
     @staticmethod
     def default_parameters(
         solver_type: Literal["iterative", "direct"] = "direct",
     ) -> dict[str, Any]:
+        """The default parameters of the model.
+
+        Parameters
+        ----------
+        solver_type : {"iterative", "direct"}, optional
+            The linear solver in ``petsc_options``, by default "direct".
+            ``"direct"`` is MUMPS LU (``ksp_type`` "preonly", ``pc_type`` "lu"), which
+            applies to any system. ``"iterative"`` is CG preconditioned by hypre's
+            BoomerAMG, with ``ksp_rtol`` 1e-8 and the previous solution as the initial
+            guess (``ksp_initial_guess_nonzero``). It needs a symmetric positive definite
+            system and a PETSc built with hypre; PETSc's default ``ksp_rtol``, 1e-5, is too
+            loose for activation times. :class:`beat.MonodomainModel` defaults to
+            ``"iterative"``; this base class keeps ``"direct"``, so a subclass whose system
+            is not symmetric positive definite is not handed to CG.
+        """
         if solver_type == "iterative":
             petsc_options = {
                 "ksp_type": "cg",
                 "pc_type": "hypre",
-                # "pc_type": "petsc_amg",
                 "pc_hypre_type": "boomeramg",
-                # "ksp_norm_type": "unpreconditioned",
-                # "ksp_atol": 1e-15,
-                # "ksp_rtol": 1e-10,
-                # "ksp_max_it": 10_000,
-                # "ksp_error_if_not_converged": False,
+                # PETSc's default, 1e-5, is too loose: it moves activation times visibly.
+                "ksp_rtol": 1e-8,
+                # Start from the previous potential, which is close to the new one.
+                "ksp_initial_guess_nonzero": True,
             }
         else:
             petsc_options = {

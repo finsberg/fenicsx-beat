@@ -11,7 +11,13 @@ import dolfinx.fem.petsc
 import ufl
 from ufl.core.expr import Expr
 
-from .base_model import BaseModel, _BilinearForm, _LinearForm
+from .base_model import (
+    BaseModel,
+    _BilinearForm,
+    _check_hypre,
+    _clear_petsc_options,
+    _LinearForm,
+)
 from .stimulation import Stimulus
 from .utils import cpp_function_space, real_function_space
 
@@ -129,6 +135,7 @@ class BidomainModel(BaseModel):
         return any(space.contains(cpp_function_space(bc.function_space)) for bc in self.bcs)
 
     def _setup_solver(self) -> None:
+        _check_hypre(self.parameters["petsc_options"])
         self._multiplier = None
         if not self._u_e_is_grounded_by_bc:
             # One global degree of freedom carrying the constant that enforces zero mean.
@@ -154,6 +161,7 @@ class BidomainModel(BaseModel):
             petsc_options=self.parameters["petsc_options"],
             petsc_options_prefix="beat_bidomain_model_",
         )
+        _clear_petsc_options(self._solver.solver, self.parameters["petsc_options"])
 
     def variational_forms(self, dt: Expr | float) -> tuple[_BilinearForm, _LinearForm]:
         """Blocked theta-rule forms for the coupled system.
@@ -301,5 +309,6 @@ class BidomainModel(BaseModel):
             petsc_options=self.parameters["petsc_options"],
             petsc_options_prefix="beat_bidomain_initial_",
         )
+        _clear_petsc_options(problem.solver, self.parameters["petsc_options"])
         problem.solve()
         self.ue_.x.scatter_forward()

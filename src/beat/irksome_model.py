@@ -1,9 +1,10 @@
 import logging
-from typing import Sequence
+from typing import Any, Literal, Sequence
 
 import dolfinx
 import ufl
 
+from .base_model import _check_hypre
 from .monodomain_model import MonodomainModel
 from .stimulation import Stimulus
 
@@ -57,8 +58,20 @@ class IrksomeMonodomainModel(MonodomainModel):
             **kwargs,
         )
 
+    @staticmethod
+    def default_parameters(
+        solver_type: Literal["iterative", "direct"] = "direct",
+    ) -> dict[str, Any]:
+        """The default parameters, by default with MUMPS LU as the linear solver.
+
+        Unlike :class:`beat.MonodomainModel`, the default stays ``"direct"``: a multi-stage
+        Butcher tableau gives a non-symmetric system, which CG does not apply to.
+        """
+        return MonodomainModel.default_parameters(solver_type)
+
     def _setup_solver(self) -> None:
         """Build the Irksome stepper for ``C_m dv/dt = div(M grad v) + I_stim``."""
+        _check_hypre(self.parameters["petsc_options"])
         if self.parameters["lump_mass"]:
             raise NotImplementedError(
                 "lump_mass is not supported by IrksomeMonodomainModel; use MonodomainModel",
