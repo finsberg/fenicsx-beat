@@ -155,9 +155,9 @@ The default `solver.pde.linear_solver = "iterative"` (beat 0.17 and later) solve
 preconditioned conjugate gradients (`ksp_type = "cg"`, `pc_type = "hypre"`,
 `pc_hypre_type = "boomeramg"`), with `ksp_rtol` 1e-8 and the previous step's potential as the
 initial guess (`ksp_initial_guess_nonzero = true`). Algebraic multigrid scales much better across
-MPI ranks and mesh sizes than a direct factorization: with the warm start a step takes about five
-CG iterations, and on a fine biventricular mesh it is faster than LU, with activation times within
-2.7e-4 ms of LU's. PETSc's default `ksp_rtol`, 1e-5, is too loose for activation times; fine-tune
+MPI ranks and mesh sizes than a direct factorization: on a biventricular EP mesh of 207 657
+vertices a step took five CG iterations with the warm start and was faster than LU (43 against
+52 ms), and on one of 28 629 vertices its activation times were within 2.7e-4 ms of LU's. PETSc's default `ksp_rtol`, 1e-5, is too loose for activation times; fine-tune
 further with `--petsc-options`/`solver.petsc_options` if a particular mesh needs it.
 
 On a small mesh, where a factorization is cheap, or to compare with a direct solve, set

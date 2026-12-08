@@ -21,9 +21,10 @@ was more accurate in beat's single-cell tests at typical time steps (clearly for
 error but a smaller maximum error for ToR-ORd), and steps the non-gating states with an
 explicit Runge–Kutta step, which preserves linear invariants of those states. Strang splitting with a
 second-order cell scheme and theta 0.5 is second order in time; merging the half-steps keeps second
-order at the cost of one ODE step per time step. CG + BoomerAMG with a warm start takes about five
-iterations a step, is faster than LU on a large mesh and moved activation times by at most 2.7e-4 ms
-against LU on a fine biventricular mesh; `ksp_rtol` 1e-8 because PETSc's default, 1e-5, is too loose.
+order at the cost of one ODE step per time step. CG + BoomerAMG with a warm start took five
+iterations a step on a biventricular EP mesh of 207 657 vertices and was faster than LU there; on one
+of 28 629 vertices its activation times were within 2.7e-4 ms of LU's. `ksp_rtol` is 1e-8 because
+PETSc's default, 1e-5, is too loose.
 
 ## When to deviate
 

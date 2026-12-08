@@ -12,9 +12,9 @@ releases are not listed.
   BoomerAMG by default, in place of an LU factorization (MUMPS):
   `MonodomainModel.default_parameters()` is now
   `{"ksp_type": "cg", "pc_type": "hypre", "pc_hypre_type": "boomeramg", "ksp_rtol": 1e-8,
-  "ksp_initial_guess_nonzero": True}`. With the warm start a step takes about five CG iterations,
-  faster than LU on a large mesh; activation times moved by at most 2.7e-4 ms on a fine
-  biventricular mesh and 1.1e-6 ms on the test slab. `ksp_rtol` is 1e-8 because PETSc's default,
+  "ksp_initial_guess_nonzero": True}`. On a biventricular EP mesh of 207 657 vertices a step took
+  five CG iterations and was faster than LU (43 against 52 ms); on one of 28 629 vertices
+  activation times moved by at most 2.7e-4 ms, and on the test slab by 1.1e-6 ms. `ksp_rtol` is 1e-8 because PETSc's default,
   1e-5, is too loose for activation times.
 - On the command line, `solver.pde.linear_solver` defaults to `"iterative"` for the theta PDE.
   The Irksome PDE keeps `"direct"`.
@@ -33,8 +33,18 @@ releases are not listed.
 - A `[solver.pde]` table with no `type` is the theta PDE, so
   `--set solver.pde.linear_solver="direct"` works on its own.
 
+- On the command line, `solver.petsc_options` (and `--petsc-options`) that set `ksp_type` no
+  longer inherit the default's `ksp_initial_guess_nonzero`, and those that set `pc_type` no
+  longer inherit `pc_hypre_type` or `pc_factor_mat_solver_type`, unless they set them too. So
+  `{ ksp_type = "preonly", pc_type = "jacobi" }` for explicit diffusion, or
+  `--petsc-options "-ksp_type preonly -pc_type lu"`, work over the iterative default.
+- A linear solve in a PDE model's step that does not converge is logged as a warning, with
+  PETSc's reason and the iteration count.
+
 ### Fixed
 
-- The PETSc options that dolfinx's `LinearProblem` and `NonlinearProblem` leave in PETSc's
-  options database are removed after each problem is built, so they no longer leak into the next
-  problem with the same prefix.
+- Each PDE model (`MonodomainModel`, `BidomainModel` and `IrksomeMonodomainModel`) gives its
+  linear solver a PETSc options prefix of its own, so one model's options cannot reach another
+  model's solver. Before, every model of a class shared one prefix, and the options dolfinx leaves
+  in PETSc's database under it were read by the next model built. Other solvers in beat (the
+  ECG, `utils.expand_layer*`, the Irksome ODE solver) are unchanged.
