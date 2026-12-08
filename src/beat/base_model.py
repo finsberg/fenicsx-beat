@@ -351,9 +351,11 @@ class BaseModel:
     def load_restart_metadata(self, data: Mapping[str, Any]) -> None:
         """Restore what :meth:`restart_metadata` returned, re-assembling the matrix.
 
-        The matrix is assembled from the coefficients' values at the time of the call, so
-        a coefficient that changed during the run (see :meth:`update_matrix`) must hold its
-        value at the checkpoint by then.
+        The matrix is assembled from the coefficients' values at the time of the call. A
+        coefficient that changed during the run (see :meth:`update_matrix`) must therefore be
+        restored to its value at the checkpoint before this is called, i.e. before
+        :meth:`beat.SplittingSolver.load_restart`, which calls it; no :meth:`update_matrix`
+        is needed afterwards, since this method reassembles.
         """
         self._timestep.value = data["timestep"]
         self._assemble_matrix()
@@ -362,7 +364,7 @@ class BaseModel:
         """Reassemble the system matrix now, from the current values of its coefficients.
 
         This is the system matrix and, for :class:`beat.MonodomainModel`, the right-hand-side
-        matrix too, from the current values of the coefficients in the conductivity ``M``
+        matrix too, from the current values of the coefficients in the conductivities
         and the capacitance ``C_m``. The preconditioner is set up again at the next solve.
         Otherwise the matrix is reassembled only at construction, when the time step changes
         and in :meth:`load_restart_metadata`, so a coefficient changed without this call is
@@ -418,8 +420,8 @@ class BaseModel:
         """Perform a single time step.
 
         The system matrix is reassembled only if the time step differs from the last one by
-        more than 1e-12; a coefficient changed since is only seen after
-        :meth:`update_matrix`.
+        more than 1e-12; a coefficient changed in place is only seen at the next change of
+        time step or after :meth:`update_matrix`.
 
         Parameters
         ----------
