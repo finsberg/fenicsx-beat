@@ -163,6 +163,13 @@ class BaseModel:
     petsc_options : dict, optional
         PETSc options, by default None
 
+    Notes
+    -----
+    The system matrix is assembled at construction, when the time step changes, in
+    :meth:`load_restart_metadata` and in :meth:`update_matrix`, and nowhere else. A
+    coefficient of the matrix changed in place (the conductivity, say) is ignored until
+    :meth:`update_matrix` is called.
+
     """
 
     def __init__(
@@ -342,9 +349,28 @@ class BaseModel:
         return {"timestep": float(self._timestep.value)}
 
     def load_restart_metadata(self, data: Mapping[str, Any]) -> None:
-        """Restore what :meth:`restart_metadata` returned, re-assembling the matrix."""
+        """Restore what :meth:`restart_metadata` returned, re-assembling the matrix.
+
+        The matrix is assembled from the coefficients' values at the time of the call, so
+        a coefficient that changed during the run (see :meth:`update_matrix`) must hold its
+        value at the checkpoint by then.
+        """
         self._timestep.value = data["timestep"]
         self._assemble_matrix()
+
+    def update_matrix(self) -> None:
+        """Reassemble the system matrix now, from the current values of its coefficients.
+
+        This is the system matrix and, for :class:`beat.MonodomainModel`, the right-hand-side
+        matrix too, from the current values of the coefficients in the conductivity ``M``
+        and the capacitance ``C_m``. The preconditioner is set up again at the next solve.
+        Otherwise the matrix is reassembled only at construction, when the time step changes
+        and in :meth:`load_restart_metadata`, so a coefficient changed without this call is
+        ignored. :class:`beat.IrksomeMonodomainModel` assembles every step and needs no call.
+        The time is recorded under ``"pde_update_matrices"``, as for a change of time step.
+        """
+        with self.monitor.track_time("pde_update_matrices"):
+            self._assemble_matrix()
 
     def _assemble_matrix(self) -> None:
         """(Re-)assemble the system matrix."""
@@ -390,6 +416,10 @@ class BaseModel:
 
     def step(self, interval):
         """Perform a single time step.
+
+        The system matrix is reassembled only if the time step differs from the last one by
+        more than 1e-12; a coefficient changed since is only seen after
+        :meth:`update_matrix`.
 
         Parameters
         ----------

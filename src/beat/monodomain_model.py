@@ -177,8 +177,8 @@ class MonodomainModel(BaseModel):
             logger.warning("The right-hand side is not affine in v_; assembling it every step")
             return
         # B is only re-assembled with the system matrix, so it may depend on nothing the
-        # system matrix does not, beyond what is assumed constant in time anyway: the
-        # conductivity and the capacitance, and the time step, whose change re-assembles both.
+        # system matrix does not, beyond the conductivity and the capacitance, which only
+        # change through update_matrix(), and the time step, whose change re-assembles both.
         # At theta = 0 the diffusion is only in B, so these are not in the system matrix. A
         # stimulus linear in v_ ends up in B too, and may depend on the time or on a field that
         # changes between steps.
