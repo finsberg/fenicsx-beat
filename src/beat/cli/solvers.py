@@ -104,6 +104,9 @@ def _broadcast_states(states: np.ndarray, num_states: int, num_points: int) -> n
 #: settings belong to those preconditioner types
 _KSP_SPECIFIC = ("ksp_initial_guess_nonzero",)
 _PC_SPECIFIC = ("pc_hypre_type", "pc_factor_mat_solver_type")
+#: Factorizations that get MUMPS unless the user names another solver type: PETSc's own LU
+#: and Cholesky cannot factor a matrix distributed over several ranks
+_FACTORIZATIONS = ("lu", "cholesky")
 
 
 def layer_petsc_options(
@@ -112,21 +115,34 @@ def layer_petsc_options(
 ) -> dict[str, Any]:
     """The user's PETSc options over the linear solver's defaults.
 
-    When the user sets ``ksp_type``, the default's ``ksp_initial_guess_nonzero`` is dropped
-    unless the user sets it too; when the user sets ``pc_type``, the default's
-    ``pc_hypre_type`` and ``pc_factor_mat_solver_type`` are dropped unless the user sets them.
-    Otherwise ``{ksp_type = "preonly", pc_type = "jacobi"}`` over the iterative default would
-    inherit the warm start, which ``preonly`` refuses at the first solve.
+    When the user chooses a ``ksp_type`` other than the default's, the default's
+    ``ksp_initial_guess_nonzero`` is dropped unless the user sets it too; when the user chooses
+    a ``pc_type`` other than the default's, the default's ``pc_hypre_type`` and
+    ``pc_factor_mat_solver_type`` are dropped unless the user sets them. Otherwise
+    ``{ksp_type = "preonly", pc_type = "jacobi"}`` over the iterative default would inherit the
+    warm start, which ``preonly`` refuses at the first solve. Repeating the default's own type
+    (``ksp_type = "cg"`` to change ``ksp_rtol``) keeps everything.
+
+    A ``pc_type`` of ``"lu"`` or ``"cholesky"`` gets ``pc_factor_mat_solver_type = "mumps"``
+    unless the user sets a solver type, as beat's direct default does: PETSc's own
+    factorization cannot factor a matrix distributed over several ranks.
     """
+
+    def chooses_another(key: str) -> bool:
+        return key in user and user[key] != defaults.get(key)
+
     dropped: set[str] = set()
-    if "ksp_type" in user:
+    if chooses_another("ksp_type"):
         dropped.update(_KSP_SPECIFIC)
-    if "pc_type" in user:
+    if chooses_another("pc_type"):
         dropped.update(_PC_SPECIFIC)
-    return {
+    options = {
         **{key: value for key, value in defaults.items() if key not in dropped},
         **user,
     }
+    if options.get("pc_type") in _FACTORIZATIONS:
+        options.setdefault("pc_factor_mat_solver_type", "mumps")
+    return options
 
 
 def build_pde(

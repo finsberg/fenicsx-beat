@@ -33,11 +33,17 @@ releases are not listed.
 - A `[solver.pde]` table with no `type` is the theta PDE, so
   `--set solver.pde.linear_solver="direct"` works on its own.
 
-- On the command line, `solver.petsc_options` (and `--petsc-options`) that set `ksp_type` no
-  longer inherit the default's `ksp_initial_guess_nonzero`, and those that set `pc_type` no
-  longer inherit `pc_hypre_type` or `pc_factor_mat_solver_type`, unless they set them too. So
-  `{ ksp_type = "preonly", pc_type = "jacobi" }` for explicit diffusion, or
-  `--petsc-options "-ksp_type preonly -pc_type lu"`, work over the iterative default.
+- On the command line, `solver.petsc_options` (and `--petsc-options`) that choose a `ksp_type`
+  other than the default's no longer inherit the default's `ksp_initial_guess_nonzero`, and
+  those that choose another `pc_type` no longer inherit `pc_hypre_type` or
+  `pc_factor_mat_solver_type`, unless they set them too. So
+  `{ ksp_type = "preonly", pc_type = "jacobi" }` for explicit diffusion works over the iterative
+  default. Repeating the default's own type keeps them: `ksp_type = "cg"` with another
+  `ksp_rtol` keeps the warm start.
+- On the command line, a `pc_type` of `"lu"` or `"cholesky"` uses MUMPS unless
+  `pc_factor_mat_solver_type` is set, as the direct default does, so
+  `--petsc-options "-ksp_type preonly -pc_type lu"` runs in parallel over the iterative default
+  (PETSc's own LU cannot factor a matrix distributed over several ranks).
 - A linear solve in a PDE model's step that does not converge is logged as a warning, with
   PETSc's reason and the iteration count.
 

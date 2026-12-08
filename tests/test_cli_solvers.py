@@ -187,6 +187,8 @@ def test_petsc_options_choosing_lu_drop_the_iterative_keys(tmp_path):
     assert "ksp_initial_guess_nonzero" not in options
     assert "pc_hypre_type" not in options
     assert (options["ksp_type"], options["pc_type"]) == ("preonly", "lu")
+    # PETSc's own LU cannot factor a matrix distributed over several ranks
+    assert options["pc_factor_mat_solver_type"] == "mumps"
     pde.step((0.0, 0.01))
 
 
@@ -194,5 +196,33 @@ def test_user_options_keep_the_keys_they_set_themselves():
     from beat.cli.solvers import layer_petsc_options
 
     user = {"ksp_type": "gmres", "ksp_initial_guess_nonzero": True, "pc_type": "hypre"}
-    assert layer_petsc_options(ITERATIVE, user) == {**user, "ksp_rtol": 1e-8}
+    # pc_type "hypre" is the default's own, so BoomerAMG is kept
+    expected = {**user, "pc_hypre_type": "boomeramg", "ksp_rtol": 1e-8}
+    assert layer_petsc_options(ITERATIVE, user) == expected
     assert layer_petsc_options(ITERATIVE, {"ksp_rtol": 1e-10}) == {**ITERATIVE, "ksp_rtol": 1e-10}
+
+
+def test_user_options_repeating_the_default_type_keep_its_keys():
+    from beat.cli.solvers import layer_petsc_options
+
+    # ksp_type = "cg" only to change ksp_rtol keeps the warm start
+    user = {"ksp_type": "cg", "ksp_rtol": 1e-10}
+    assert layer_petsc_options(ITERATIVE, user) == {**ITERATIVE, **user}
+    # pc_type = "lu" over the direct default keeps MUMPS
+    assert layer_petsc_options(LU, {"pc_type": "lu"}) == LU
+    assert layer_petsc_options(LU, {"ksp_type": "preonly", "pc_type": "lu"}) == LU
+
+
+def test_user_factorization_gets_mumps_unless_it_names_a_solver_type():
+    from beat.cli.solvers import layer_petsc_options
+
+    for pc_type in ("lu", "cholesky"):
+        options = layer_petsc_options(ITERATIVE, {"ksp_type": "preonly", "pc_type": pc_type})
+        assert options == {
+            "ksp_type": "preonly",
+            "pc_type": pc_type,
+            "pc_factor_mat_solver_type": "mumps",
+            "ksp_rtol": 1e-8,
+        }
+    user = {"pc_type": "lu", "pc_factor_mat_solver_type": "petsc"}
+    assert layer_petsc_options(LU, user)["pc_factor_mat_solver_type"] == "petsc"
