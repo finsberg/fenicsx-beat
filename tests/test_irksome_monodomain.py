@@ -325,3 +325,35 @@ def test_irksome_model_honours_a_bcs_factory():
     pde.step((0.0, 0.1))
     dofs = pde.bcs[0].dof_indices()[0]
     assert np.allclose(pde.state.x.array[dofs], 1.0)
+
+
+def _irksome_model(c_value):
+    """A 1-stage Radau IIA model with conductivity ``c * I``, and its Constant ``c``."""
+    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8)
+    c = dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(c_value))
+    model = IrksomeMonodomainModel(
+        time=dolfinx.fem.Constant(mesh, 0.0),
+        mesh=mesh,
+        M=c * ufl.Identity(2),
+        butcher_tableau=irksome.RadauIIA(1),
+    )
+    model.state.interpolate(lambda x: np.sin(np.pi * x[0]) * np.cos(np.pi * x[1]))
+    return model, c
+
+
+@pytest.mark.parametrize("update", [True, False], ids=["update_matrix", "no_update_matrix"])
+def test_irksome_reads_a_changed_conductivity(update):
+    """Irksome assembles its systems every step, so a changed conductivity takes effect with or
+    without update_matrix(); to round-off, since the stepper starts from the previous stages"""
+    dt = 0.01
+    a, c_a = _irksome_model(1.0)
+    a.step((0.0, dt))
+    c_a.value = 2.0
+    if update:
+        a.update_matrix()
+
+    b, _ = _irksome_model(2.0)
+    b.state.x.array[:] = a.state.x.array
+    a.step((dt, 2 * dt))
+    b.step((dt, 2 * dt))
+    assert np.allclose(a.state.x.array, b.state.x.array, rtol=1e-12, atol=1e-14)
