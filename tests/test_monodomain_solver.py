@@ -664,7 +664,8 @@ def test_a_conductivity_restored_after_load_restart_is_not_used():
 
     run_steps(a, 6, 9)
     run_steps(b, 6, 9)
-    assert not np.array_equal(a.pde.v.x.array, b.pde.v.x.array)
+    local = np.abs(a.pde.v.x.array - b.pde.v.x.array).max(initial=0.0)
+    assert MPI.COMM_WORLD.allreduce(local, op=MPI.MAX) > 1e-6
 
 
 def test_restart_function_names():

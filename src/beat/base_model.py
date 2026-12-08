@@ -165,10 +165,14 @@ class BaseModel:
 
     Notes
     -----
-    The system matrix is assembled at construction, when the time step changes, in
-    :meth:`load_restart_metadata` and in :meth:`update_matrix`, and nowhere else. A
-    coefficient of the matrix changed in place (the conductivity, say) is ignored until
-    :meth:`update_matrix` is called.
+    The system matrix (and :class:`beat.MonodomainModel`'s right-hand-side matrix) is
+    assembled at construction, when the time step changes, in :meth:`load_restart_metadata`
+    and in :meth:`update_matrix`, and nowhere else. A coefficient changed in place (the
+    conductivity, say) does not reach these matrices until then, which keep the old value.
+    The parts assembled every step -- :class:`beat.BidomainModel`'s right-hand side, and
+    :class:`beat.MonodomainModel`'s with ``rhs_matrix`` False -- read the new value at once, so
+    a step in between mixes the two. Call :meth:`update_matrix` as soon as a coefficient
+    changes.
 
     """
 
@@ -365,10 +369,14 @@ class BaseModel:
 
         This is the system matrix and, for :class:`beat.MonodomainModel`, the right-hand-side
         matrix too, from the current values of the coefficients in the conductivities
-        and the capacitance ``C_m``. The preconditioner is set up again at the next solve.
-        Otherwise the matrix is reassembled only at construction, when the time step changes
-        and in :meth:`load_restart_metadata`, so a coefficient changed without this call is
-        ignored. :class:`beat.IrksomeMonodomainModel` assembles every step and needs no call.
+        and the capacitance ``C_m``. The preconditioner is set up again at the next solve
+        (unless ``ksp_reuse_preconditioner`` is set). Otherwise the matrices are reassembled
+        only at construction, when the time step changes and in :meth:`load_restart_metadata`,
+        so without this call they keep a coefficient's old value, while the parts assembled
+        every step (:class:`beat.BidomainModel`'s right-hand side, and
+        :class:`beat.MonodomainModel`'s with ``rhs_matrix`` False) read the new one at once.
+        Call it as soon as a coefficient changes. :class:`beat.IrksomeMonodomainModel`
+        assembles every step and needs no call.
         The time is recorded under ``"pde_update_matrices"``, as for a change of time step.
         """
         with self.monitor.track_time("pde_update_matrices"):
@@ -420,8 +428,10 @@ class BaseModel:
         """Perform a single time step.
 
         The system matrix is reassembled only if the time step differs from the last one by
-        more than 1e-12; a coefficient changed in place is only seen at the next change of
-        time step or after :meth:`update_matrix`.
+        more than 1e-12. A coefficient changed in place reaches the matrices only at the next
+        change of time step or after :meth:`update_matrix`, while the parts assembled every
+        step read it at once (see the class's notes), so call :meth:`update_matrix` as soon as
+        it changes.
 
         Parameters
         ----------
