@@ -15,8 +15,8 @@ from .base_model import (
     BaseModel,
     _BilinearForm,
     _check_hypre,
-    _clear_petsc_options,
     _LinearForm,
+    _options_prefix,
 )
 from .stimulation import Stimulus
 from .utils import cpp_function_space, real_function_space
@@ -159,9 +159,8 @@ class BidomainModel(BaseModel):
             form_compiler_options=self.parameters["form_compiler_options"],
             jit_options=self.parameters["jit_options"],
             petsc_options=self.parameters["petsc_options"],
-            petsc_options_prefix="beat_bidomain_model_",
+            petsc_options_prefix=_options_prefix("beat_bidomain_model"),
         )
-        _clear_petsc_options(self._solver.solver, self.parameters["petsc_options"])
 
     def variational_forms(self, dt: Expr | float) -> tuple[_BilinearForm, _LinearForm]:
         """Blocked theta-rule forms for the coupled system.
@@ -307,8 +306,7 @@ class BidomainModel(BaseModel):
             form_compiler_options=self.parameters["form_compiler_options"],
             jit_options=self.parameters["jit_options"],
             petsc_options=self.parameters["petsc_options"],
-            petsc_options_prefix="beat_bidomain_initial_",
+            petsc_options_prefix=_options_prefix("beat_bidomain_initial"),
         )
-        _clear_petsc_options(problem.solver, self.parameters["petsc_options"])
         problem.solve()
         self.ue_.x.scatter_forward()

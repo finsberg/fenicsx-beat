@@ -2,7 +2,7 @@
 
 import importlib
 import logging
-from typing import Any
+from typing import Any, Mapping
 
 import dolfinx
 import numpy as np
@@ -99,6 +99,36 @@ def _broadcast_states(states: np.ndarray, num_states: int, num_points: int) -> n
     return values
 
 
+#: Default options that belong to the default's own KSP or PC, dropped when the user's options
+#: choose another one: a warm start is refused by ``preonly``, and BoomerAMG's and MUMPS's
+#: settings belong to those preconditioner types
+_KSP_SPECIFIC = ("ksp_initial_guess_nonzero",)
+_PC_SPECIFIC = ("pc_hypre_type", "pc_factor_mat_solver_type")
+
+
+def layer_petsc_options(
+    defaults: Mapping[str, Any],
+    user: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The user's PETSc options over the linear solver's defaults.
+
+    When the user sets ``ksp_type``, the default's ``ksp_initial_guess_nonzero`` is dropped
+    unless the user sets it too; when the user sets ``pc_type``, the default's
+    ``pc_hypre_type`` and ``pc_factor_mat_solver_type`` are dropped unless the user sets them.
+    Otherwise ``{ksp_type = "preonly", pc_type = "jacobi"}`` over the iterative default would
+    inherit the warm start, which ``preonly`` refuses at the first solve.
+    """
+    dropped: set[str] = set()
+    if "ksp_type" in user:
+        dropped.update(_KSP_SPECIFIC)
+    if "pc_type" in user:
+        dropped.update(_PC_SPECIFIC)
+    return {
+        **{key: value for key, value in defaults.items() if key not in dropped},
+        **user,
+    }
+
+
 def build_pde(
     solver: SolverConfig,
     mesh: dolfinx.mesh.Mesh,
@@ -108,10 +138,10 @@ def build_pde(
     C_m: float,
     monitor,
 ) -> BaseModel:
-    petsc = {
-        **BaseModel.default_parameters(solver.pde.linear_solver)["petsc_options"],
-        **solver.petsc_options,
-    }
+    petsc = layer_petsc_options(
+        BaseModel.default_parameters(solver.pde.linear_solver)["petsc_options"],
+        solver.petsc_options,
+    )
     params: dict[str, Any] = {"petsc_options": petsc}
     kwargs = dict(time=time, mesh=mesh, M=M, I_s=stimuli.stimuli or None, C_m=C_m)
     if solver.pde.type == "theta":

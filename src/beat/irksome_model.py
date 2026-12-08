@@ -4,7 +4,7 @@ from typing import Any, Literal, Sequence
 import dolfinx
 import ufl
 
-from .base_model import _check_hypre, _clear_petsc_options
+from .base_model import _check_hypre, _options_prefix
 from .monodomain_model import MonodomainModel
 from .stimulation import Stimulus
 
@@ -90,9 +90,9 @@ class IrksomeMonodomainModel(MonodomainModel):
             bcs=self.bcs,
             solver_parameters=self.parameters["petsc_options"],
             backend="dolfinx",
+            # Irksome's dolfinx NonlinearProblem leaves its options in PETSc's database too
+            options_prefix=_options_prefix("beat_irksome_model"),
         )
-        # Irksome's dolfinx NonlinearProblem leaves its options in the database too.
-        _clear_petsc_options(self.stepper.solver.snes.getKSP(), self.parameters["petsc_options"])
 
     def _assemble_matrix(self) -> None:
         """Nothing to do: Irksome assembles its systems itself in :meth:`step`."""

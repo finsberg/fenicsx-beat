@@ -152,3 +152,47 @@ def test_irksome_pde_gets_the_monitor(tmp_path):
     monitor = beat.PerformanceMonitor(comm=MPI.COMM_WORLD)
     pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=monitor)
     assert pde.monitor is monitor
+
+
+def test_the_explicit_diffusion_recipe_builds_and_steps_with_the_default_solver(tmp_path):
+    # theta 0 with a lumped mass and a Jacobi solve, over the iterative default: the warm
+    # start belongs to CG and must not reach preonly, which refuses it at the first solve
+    pde, _ = assemble(
+        tmp_path,
+        solver={
+            "petsc_options": {"ksp_type": "preonly", "pc_type": "jacobi"},
+            "pde": {"type": "theta", "theta": 0.0, "lump_mass": True},
+        },
+    )
+    assert pde.parameters["petsc_options"] == {
+        "ksp_type": "preonly",
+        "pc_type": "jacobi",
+        "ksp_rtol": 1e-8,
+    }
+    pde.step((0.0, 0.01))
+
+
+def test_petsc_options_choosing_lu_drop_the_iterative_keys(tmp_path):
+    cfg = tmp_path / "config.toml"
+    if MPI.COMM_WORLD.rank == 0:
+        cfg.write_text(toml.dumps(minimal_config_dict(tmp_path)))
+    MPI.COMM_WORLD.barrier()
+    conf = load_config(cfg, petsc_options="-ksp_type preonly -pc_type lu", environ={})
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    time = dolfinx.fem.Constant(geo.mesh, 0.0)
+    M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
+    stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
+    pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
+    options = pde.parameters["petsc_options"]
+    assert "ksp_initial_guess_nonzero" not in options
+    assert "pc_hypre_type" not in options
+    assert (options["ksp_type"], options["pc_type"]) == ("preonly", "lu")
+    pde.step((0.0, 0.01))
+
+
+def test_user_options_keep_the_keys_they_set_themselves():
+    from beat.cli.solvers import layer_petsc_options
+
+    user = {"ksp_type": "gmres", "ksp_initial_guess_nonzero": True, "pc_type": "hypre"}
+    assert layer_petsc_options(ITERATIVE, user) == {**user, "ksp_rtol": 1e-8}
+    assert layer_petsc_options(ITERATIVE, {"ksp_rtol": 1e-10}) == {**ITERATIVE, "ksp_rtol": 1e-10}

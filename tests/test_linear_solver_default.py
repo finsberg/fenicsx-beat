@@ -1,7 +1,8 @@
 """The monodomain model's default linear solver: CG + BoomerAMG with a warm start."""
 
+import logging
+
 from mpi4py import MPI
-from petsc4py import PETSc
 
 import dolfinx
 import numpy as np
@@ -177,43 +178,52 @@ def test_a_petsc_without_hypre_is_refused_at_construction(monkeypatch, kind):
     _build(kind, mesh, {"petsc_options": LU})
 
 
-def test_a_later_model_does_not_inherit_the_options_of_an_earlier_one():
-    # dolfinx's LinearProblem leaves its options in PETSc's database under the prefix every
-    # model of a class shares, so without clean-up an LU model built after a CG one would
-    # inherit the warm start, which ``preonly`` refuses at the first solve.
+def _ksp(model):
+    if isinstance(model, beat.IrksomeMonodomainModel):
+        return model.stepper.solver.snes.getKSP()
+    return model._solver.solver
+
+
+@pytest.mark.parametrize("kind", ["monodomain", "bidomain", "irksome"])
+def test_a_later_model_does_not_inherit_the_options_of_an_earlier_one(kind):
+    # dolfinx's LinearProblem (and Irksome's NonlinearProblem) leaves its options in PETSc's
+    # database under its prefix. Each model has a prefix of its own, so an LU model built after
+    # a CG one does not inherit the warm start, which ``preonly`` refuses at the first solve.
+    if kind == "irksome":
+        _irksome()
     mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
-    beat.MonodomainModel(time=dolfinx.fem.Constant(mesh, 0.0), mesh=mesh, M=1.0)
-    lu = beat.MonodomainModel(
+    cg = _build(kind, mesh, {"petsc_options": CG_AMG})
+    lu = _build(kind, mesh, {"petsc_options": LU})
+    assert _ksp(cg).getInitialGuessNonzero()
+    assert _ksp(cg).getOptionsPrefix() != _ksp(lu).getOptionsPrefix()
+    assert _ksp(lu).getType() == "preonly"
+    assert not _ksp(lu).getInitialGuessNonzero()
+    lu.step((0.0, 0.1))
+
+
+def test_options_read_at_the_first_solve_reach_the_solver():
+    # MUMPS reads its controls when it factorizes, after the model is built.
+    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+    model = beat.MonodomainModel(
         time=dolfinx.fem.Constant(mesh, 0.0),
         mesh=mesh,
         M=1.0,
-        params={"petsc_options": LU},
+        params={"petsc_options": {**LU, "mat_mumps_icntl_14": 77}},
     )
-    assert lu._solver.solver.getType() == "preonly"
-    assert not lu._solver.solver.getInitialGuessNonzero()
-    lu.step((0.0, 0.1))
+    model.step((0.0, 0.1))
+    assert model._solver.solver.getPC().getFactorMatrix().getMumpsIcntl(14) == 77
 
 
-def test_an_irksome_model_does_not_leave_its_options_behind():
-    _irksome()
-    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
-
-    def build(petsc_options):
-        return beat.IrksomeMonodomainModel(
-            time=dolfinx.fem.Constant(mesh, 0.0),
-            mesh=mesh,
-            M=1.0,
-            butcher_tableau=irksome.GaussLegendre(1),
-            params={"petsc_options": petsc_options},
-        )
-
-    cg = build(CG_AMG)
-    prefix = cg.stepper.solver.snes.getKSP().getOptionsPrefix()
-    assert cg.stepper.solver.snes.getKSP().getInitialGuessNonzero()
-    options = PETSc.Options()
-    assert not [key for key in CG_AMG if options.hasName(f"{prefix}{key}")]
-    lu = build(LU)
-    ksp = lu.stepper.solver.snes.getKSP()
-    assert ksp.getType() == "preonly"
-    assert not ksp.getInitialGuessNonzero()
-    lu.step((0.0, 0.1))
+def test_a_linear_solve_that_does_not_converge_is_logged(caplog):
+    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8)
+    model = beat.MonodomainModel(
+        time=dolfinx.fem.Constant(mesh, 0.0),
+        mesh=mesh,
+        M=1.0,
+        params={"petsc_options": {**CG_AMG, "ksp_max_it": 1, "ksp_rtol": 1e-14}},
+    )
+    model.v_.interpolate(lambda x: np.sin(3 * x[0]) * np.cos(5 * x[1]))
+    with caplog.at_level(logging.WARNING, logger="beat.base_model"):
+        model.step((0.0, 0.1))
+    assert "did not converge" in caplog.text
+    assert "DIVERGED_MAX_IT" in caplog.text

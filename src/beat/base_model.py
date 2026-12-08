@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import itertools
 import logging
 from enum import Enum, auto
 from typing import (
@@ -108,22 +109,29 @@ def _check_hypre(petsc_options: Mapping[str, Any]) -> None:
     )
 
 
-def _clear_petsc_options(ksp: PETSc.KSP, petsc_options: Mapping[str, Any]) -> None:
-    """Remove ``petsc_options`` from PETSc's global options database under ``ksp``'s prefix.
+#: Each PDE solver gets its own PETSc options prefix (see :func:`_options_prefix`)
+_prefixes = itertools.count()
 
-    dolfinx's ``LinearProblem`` (and Irksome's dolfinx ``NonlinearProblem``) sets its options
-    under a pushed prefix and then deletes them by their short names, which removes nothing
-    (dolfinx 0.11), so they stay in the database.
-    Every model of a class shares one prefix, so a model built later would read the earlier
-    one's options that its own do not set: after the CG default, an LU model would inherit
-    ``ksp_initial_guess_nonzero``, which ``preonly`` refuses at the first solve.
+
+def _options_prefix(name: str) -> str:
+    """A PETSc options prefix that no other solver in this process uses.
+
+    dolfinx's ``LinearProblem`` (0.11) leaves its options in PETSc's global database under its
+    prefix. With one prefix shared by every model, a model built later would read the options
+    of an earlier one that its own do not set (after the CG default, an LU model would inherit
+    ``ksp_initial_guess_nonzero``, which ``preonly`` refuses). With a prefix per instance, the
+    options stay where they are, so those read only at the first solve (MUMPS's
+    ``mat_mumps_icntl_*``, say) still reach this solver, and no other.
     """
-    prefix = ksp.getOptionsPrefix() or ""
-    options = PETSc.Options()
-    for key in petsc_options:
-        name = f"{prefix}{key}"
-        if options.hasName(name):
-            options.delValue(name)
+    return f"{name}_{next(_prefixes)}_"
+
+
+def _converged_reason(reason: int) -> str:
+    """PETSc's name of a KSP converged reason, e.g. ``DIVERGED_MAX_IT`` for -3."""
+    for name in dir(PETSc.KSP.ConvergedReason):
+        if not name.startswith("_") and getattr(PETSc.KSP.ConvergedReason, name) == reason:
+            return f"{name} ({reason})"
+    return str(reason)
 
 
 class BaseModel:
@@ -238,7 +246,7 @@ class BaseModel:
 
         kwargs: dict[str, Any] = {}
         if _dolfinx_version >= Version("0.10"):
-            kwargs["petsc_options_prefix"] = "beat_base_model_"
+            kwargs["petsc_options_prefix"] = _options_prefix("beat_base_model")
 
         # The forms and state span both the single-field and the blocked shape, which
         # dolfinx's annotations cannot be resolved against statically, and blocked forms may
@@ -253,7 +261,6 @@ class BaseModel:
             petsc_options=self.parameters["petsc_options"],
             **kwargs,
         )
-        _clear_petsc_options(self._solver.solver, self.parameters["petsc_options"])
 
     @staticmethod
     def default_parameters(
@@ -412,7 +419,16 @@ class BaseModel:
                 self._solve_linear_system()
 
             # Record solver metrics
-            self.monitor.record_ksp(self._solver.solver)
+            ksp = self._solver.solver
+            self.monitor.record_ksp(ksp)
+            if ksp.getConvergedReason() < 0:
+                logger.warning(
+                    "The linear solver did not converge in the step to t = %g: reason %s "
+                    "after %d iterations",
+                    t1,
+                    _converged_reason(ksp.getConvergedReason()),
+                    ksp.getIterationNumber(),
+                )
 
             with self.monitor.track_time("pde_scatter_forward"):
                 self._scatter_forward()
