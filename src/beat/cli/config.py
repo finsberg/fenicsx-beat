@@ -11,7 +11,15 @@ from typing import Annotated, Any, ClassVar, Literal, Union
 
 import pint
 from pint import Quantity
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    field_validator,
+    model_validator,
+)
 from pydantic_pint import PydanticPintQuantity, set_registry
 
 from ..units import ureg
@@ -459,7 +467,12 @@ StimulusConfig = Annotated[
 class ThetaPDE(_Base):
     type: Literal["theta"] = "theta"
     theta: float = Field(default=0.5, ge=0, le=1, description="PDE theta-scheme parameter")
-    linear_solver: Literal["direct", "iterative"] = "direct"
+    linear_solver: Literal["direct", "iterative"] = Field(
+        default="iterative",
+        description="'iterative' (the default since beat 0.17): conjugate gradients with an "
+        "algebraic multigrid (BoomerAMG) preconditioner, warm-started from the previous step. "
+        "'direct': an LU factorization (MUMPS), the default of beat <= 0.16",
+    )
     lump_mass: bool = Field(
         default=False,
         description="Lump the mass matrix (row sums on the diagonal), as openCARP and CARPentry "
@@ -490,7 +503,20 @@ class IrksomePDE(_Base):
         return value
 
 
-PDEConfig = Annotated[Union[ThetaPDE, IrksomePDE], Field(discriminator="type")]
+def _pde_type(value: Any) -> str:
+    """The PDE's ``type``, "theta" when a [solver.pde] table leaves it out.
+
+    So that ``--set solver.pde.linear_solver=direct`` alone changes the default (theta) PDE.
+    """
+    if isinstance(value, dict):
+        return value.get("type", "theta")
+    return getattr(value, "type", "theta")
+
+
+PDEConfig = Annotated[
+    Union[Annotated[ThetaPDE, Tag("theta")], Annotated[IrksomePDE, Tag("irksome")]],
+    Discriminator(_pde_type),
+]
 
 
 class DolfinODE(_Base):

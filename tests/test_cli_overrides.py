@@ -276,6 +276,7 @@ def test_env_var_with_a_single_underscore_after_a_section_warns(cfg_file):
 # restart after upgrading, so an equivalent config must hash to exactly these values. If a new
 # config field makes this fail, drop the field from the hash while it has its default value.
 OLD_SCHEME = {"scheme": "generalized_rush_larsen"}  # the beat <= 0.13 default
+OLD_PDE = {"pde": {"linear_solver": "direct"}}  # the beat <= 0.16 default
 LEGACY_PHYSICS_HASH = {
     1.0: "99052ff4f7c6dc60b3348026a218300b95352137add6e02119755abd7cf98aca",
     0.5: "f4562a7fbfa95a2dd9221b57184be240d7e2867f14506a548e3a78d3e27ea410",
@@ -292,7 +293,7 @@ LEGACY_PHYSICS_HASH = {
     ],
 )
 def test_physics_hash_matches_beat_0_12(tmp_path, solver, theta):
-    data = minimal_config_dict(tmp_path, solver=solver, cell=OLD_SCHEME)
+    data = minimal_config_dict(tmp_path, solver={**solver, **OLD_PDE}, cell=OLD_SCHEME)
     assert physics_hash(Config.model_validate(data)) == LEGACY_PHYSICS_HASH[theta]
 
 
@@ -304,10 +305,15 @@ def test_physics_hash_of_merged_strang_differs_from_legacy(tmp_path):
 def test_physics_hash_with_default_stiff_states_matches_beat_0_12(tmp_path):
     data = minimal_config_dict(
         tmp_path,
-        solver={"splitting": "godunov"},
+        solver={"splitting": "godunov", **OLD_PDE},
         cell={**OLD_SCHEME, "stiff_states": []},
     )
     assert physics_hash(Config.model_validate(data)) == LEGACY_PHYSICS_HASH[1.0]
+
+
+def test_physics_hash_of_the_default_solver_differs_from_legacy(tmp_path):
+    data = minimal_config_dict(tmp_path, solver={"splitting": "godunov"}, cell=OLD_SCHEME)
+    assert physics_hash(Config.model_validate(data)) != LEGACY_PHYSICS_HASH[1.0]
 
 
 def test_set_solver_theta_override_maps_to_splitting(tmp_path):
@@ -332,7 +338,7 @@ def _conf(tmp_path, cell=None, solver=None):
     return Config.model_validate(data)
 
 
-_OLD = {"scheme": "generalized_rush_larsen"}, {"splitting": "godunov"}
+_OLD = {"scheme": "generalized_rush_larsen"}, {"splitting": "godunov", **OLD_PDE}
 
 
 def test_legacy_hint_names_both_keys_for_a_default_relying_config(tmp_path):
@@ -363,7 +369,24 @@ def test_no_legacy_hint_when_everything_is_explicit(tmp_path):
     assert legacy_defaults_hint(new, physics_hash(old)) == ""
 
 
-_OLD_STRANG = {"splitting": "strang", "merge_half_steps": False}
+_OLD_STRANG = {"splitting": "strang", "merge_half_steps": False, **OLD_PDE}
+
+
+def test_legacy_hint_names_the_linear_solver_for_a_0_16_run(tmp_path):
+    old = _conf(tmp_path, solver=OLD_PDE)
+    hint = legacy_defaults_hint(_conf(tmp_path), physics_hash(old))
+    assert "beat <= 0.16" in hint
+    assert 'linear_solver = "direct" under [solver.pde]' in hint
+    assert '--set solver.pde.linear_solver="direct"' in hint
+    assert "[cell]" not in hint
+    assert "splitting =" not in hint
+
+
+def test_legacy_hint_names_the_linear_solver_for_a_0_13_run(tmp_path):
+    old = _conf(tmp_path, cell=_OLD[0], solver=_OLD[1])
+    hint = legacy_defaults_hint(_conf(tmp_path), physics_hash(old))
+    assert "beat <= 0.13" in hint
+    assert 'linear_solver = "direct" under [solver.pde]' in hint
 
 
 def test_legacy_hint_names_only_merge_half_steps_for_explicit_strang(tmp_path):
@@ -399,9 +422,11 @@ def test_legacy_hint_lines_parse_under_their_tables(tmp_path):
     # The suggested `key = value` lines, inserted under their [table] in TOML text.
     assert 'scheme = "generalized_rush_larsen" under [cell]' in hint
     assert "merge_half_steps = false under [solver]" in hint
+    assert 'linear_solver = "direct" under [solver.pde]' in hint
     text = toml.dumps(data)
     text = text.replace("[cell]\n", '[cell]\nscheme = "generalized_rush_larsen"\n', 1)
     text = text.replace("[solver]\n", "[solver]\nmerge_half_steps = false\n", 1)
+    text += '\n[solver.pde]\nlinear_solver = "direct"\n'
     path = tmp_path / "legacy.toml"
     path.write_text(text)
     conf = load_config(path, environ={})

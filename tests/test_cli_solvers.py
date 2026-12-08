@@ -2,12 +2,14 @@ from mpi4py import MPI
 
 import dolfinx
 import pytest
+import toml
 from cli_helpers import minimal_config_dict
 
 import beat
 from beat.cli.cellmodel import build_cell_model, build_region_markers
 from beat.cli.config import Config, ConfigError
 from beat.cli.geometry import build_conductivity, build_geometry
+from beat.cli.overrides import load_config
 from beat.cli.solvers import build_ode, build_pde, check_backends_available, ode_space
 from beat.cli.stimulus import build_stimuli
 
@@ -79,6 +81,35 @@ def test_petsc_options_reach_the_pde(tmp_path):
     )
     assert pde.parameters["petsc_options"]["ksp_type"] == "gmres"
     assert pde.parameters["petsc_options"]["pc_type"] == "hypre"
+
+
+ITERATIVE = {
+    "ksp_type": "cg",
+    "pc_type": "hypre",
+    "pc_hypre_type": "boomeramg",
+    "ksp_rtol": 1e-8,
+    "ksp_initial_guess_nonzero": True,
+}
+LU = {"ksp_type": "preonly", "pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
+
+
+def test_build_pde_gets_the_default_options(tmp_path):
+    pde, _ = assemble(tmp_path)
+    assert pde.parameters["petsc_options"] == ITERATIVE
+
+
+def test_set_linear_solver_direct_gives_lu(tmp_path):
+    cfg = tmp_path / "config.toml"
+    if MPI.COMM_WORLD.rank == 0:
+        cfg.write_text(toml.dumps(minimal_config_dict(tmp_path)))
+    MPI.COMM_WORLD.barrier()
+    conf = load_config(cfg, sets=["solver.pde.linear_solver=direct"], environ={})
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    time = dolfinx.fem.Constant(geo.mesh, 0.0)
+    M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
+    stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
+    pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
+    assert pde.parameters["petsc_options"] == LU
 
 
 @pytest.mark.parametrize("lump_mass", [False, True])

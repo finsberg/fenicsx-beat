@@ -7,7 +7,9 @@ from pydantic import ValidationError
 from beat.cli.config import (
     SECOND_ORDER_SCHEMES,
     Config,
+    IrksomePDE,
     SolverConfig,
+    ThetaPDE,
     config_warnings,
     ms,
     splitting_order_warnings,
@@ -531,3 +533,11 @@ def test_lump_mass_is_rejected_for_the_irksome_pde(tmp_path):
     solver = {"dt": "0.1 ms", "end_time": "1 ms", "pde": {"type": "irksome", "lump_mass": True}}
     with pytest.raises(ValidationError, match="lump_mass is not supported by the irksome PDE"):
         Config.model_validate(base(tmp_path, solver=solver))
+
+
+def test_theta_pde_defaults_to_iterative():
+    assert ThetaPDE().linear_solver == "iterative"
+
+
+def test_irksome_pde_stays_direct():
+    assert IrksomePDE().linear_solver == "direct"
