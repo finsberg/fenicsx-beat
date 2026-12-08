@@ -151,8 +151,14 @@ def test_update_matrix_on_the_bidomain_model():
     one_step(b, _v0(b.V))
     b.ue_.x.array[:] = a.ue_.x.array
     v_b = one_step(b, _v0(b.V))
-    assert np.array_equal(v_a, v_b)
-    assert np.array_equal(a.u_e.x.array, b.u_e.x.array)
+    if MPI.COMM_WORLD.size == 1:
+        assert np.array_equal(v_a, v_b)
+        assert np.array_equal(a.u_e.x.array, b.u_e.x.array)
+    else:
+        # The parallel bidomain solve is not bit-reproducible: on 2 ranks two identical
+        # bidomain models differ at ~1e-17 in a few percent of runs (2 of 30 trials).
+        assert np.allclose(v_a, v_b, rtol=0, atol=1e-14)
+        assert np.allclose(a.u_e.x.array, b.u_e.x.array, rtol=0, atol=1e-14)
 
 
 def test_without_update_matrix_the_bidomain_mixes_the_values():
