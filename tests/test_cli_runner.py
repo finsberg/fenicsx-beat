@@ -492,12 +492,12 @@ def test_restart_rejects_changed_merge_half_steps(tmp_path):
 def test_restart_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
     old = {
         "cell": {"scheme": "generalized_rush_larsen"},
-        "solver": {"splitting": "godunov"},
+        "solver": {"splitting": "godunov", "pde": {"linear_solver": "direct"}},
     }
     cfg = write_cfg(tmp_path, **old)
     run(load_config(cfg, environ={}))
     data = minimal_config_dict(tmp_path, **old)
-    del data["cell"]["scheme"], data["solver"]["splitting"]
+    del data["cell"]["scheme"], data["solver"]["splitting"], data["solver"]["pde"]
     if MPI.COMM_WORLD.rank == 0:
         cfg.write_text(toml.dumps(data))
     MPI.COMM_WORLD.barrier()
@@ -505,3 +505,4 @@ def test_restart_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
         run(load_config(cfg, environ={}), restart=True)
     assert 'scheme = "generalized_rush_larsen" under [cell]' in str(e.value)
     assert 'splitting = "godunov" under [solver]' in str(e.value)
+    assert 'linear_solver = "direct" under [solver.pde]' in str(e.value)

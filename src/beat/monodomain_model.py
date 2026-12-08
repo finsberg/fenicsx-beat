@@ -55,6 +55,18 @@ class MonodomainModel(BaseModel):
     Only P1 Lagrange is supported, on straight or curved cells; other elements raise a
     ``ValueError``.
 
+    The linear system is solved by default with CG preconditioned by hypre's BoomerAMG, with
+    ``ksp_rtol`` 1e-8 and the previous potential as the initial guess
+    (``default_parameters("iterative")``); the system matrix is symmetric positive definite.
+    On a biventricular EP mesh of 207 657 vertices this took five iterations per step and was
+    faster than MUMPS LU (43 against 52 ms a step, and 0.78 against 2.78 s when the time
+    step changes), and on one of 28 629 vertices its activation times were within 2.7e-4 ms
+    of LU's. PETSc's default ``ksp_rtol``, 1e-5, is a trap: with a warm start it moved
+    activation times by 0.14 ms there. A PETSc built without hypre is refused at
+    construction; pass
+    ``params={"petsc_options": MonodomainModel.default_parameters("direct")["petsc_options"]}``
+    for MUMPS LU, which was the default before beat 0.17.
+
     """
 
     def __init__(
@@ -74,8 +86,13 @@ class MonodomainModel(BaseModel):
 
     @staticmethod
     def default_parameters(
-        solver_type: Literal["iterative", "direct"] = "direct",
+        solver_type: Literal["iterative", "direct"] = "iterative",
     ) -> dict[str, Any]:
+        """The default parameters, by default with CG + BoomerAMG as the linear solver.
+
+        See :meth:`beat.base_model.BaseModel.default_parameters` for ``solver_type``; pass
+        ``"direct"`` for MUMPS LU.
+        """
         parameters = BaseModel.default_parameters(solver_type)
         parameters["rhs_matrix"] = True
         return parameters

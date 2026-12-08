@@ -11,7 +11,13 @@ import dolfinx.fem.petsc
 import ufl
 from ufl.core.expr import Expr
 
-from .base_model import BaseModel, _BilinearForm, _LinearForm
+from .base_model import (
+    BaseModel,
+    _BilinearForm,
+    _check_hypre,
+    _LinearForm,
+    _options_prefix,
+)
 from .stimulation import Stimulus
 from .utils import cpp_function_space, real_function_space
 
@@ -129,6 +135,7 @@ class BidomainModel(BaseModel):
         return any(space.contains(cpp_function_space(bc.function_space)) for bc in self.bcs)
 
     def _setup_solver(self) -> None:
+        _check_hypre(self.parameters["petsc_options"])
         self._multiplier = None
         if not self._u_e_is_grounded_by_bc:
             # One global degree of freedom carrying the constant that enforces zero mean.
@@ -152,7 +159,7 @@ class BidomainModel(BaseModel):
             form_compiler_options=self.parameters["form_compiler_options"],
             jit_options=self.parameters["jit_options"],
             petsc_options=self.parameters["petsc_options"],
-            petsc_options_prefix="beat_bidomain_model_",
+            petsc_options_prefix=_options_prefix("beat_bidomain_model"),
         )
 
     def variational_forms(self, dt: Expr | float) -> tuple[_BilinearForm, _LinearForm]:
@@ -299,7 +306,7 @@ class BidomainModel(BaseModel):
             form_compiler_options=self.parameters["form_compiler_options"],
             jit_options=self.parameters["jit_options"],
             petsc_options=self.parameters["petsc_options"],
-            petsc_options_prefix="beat_bidomain_initial_",
+            petsc_options_prefix=_options_prefix("beat_bidomain_initial"),
         )
         problem.solve()
         self.ue_.x.scatter_forward()

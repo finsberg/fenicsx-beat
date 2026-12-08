@@ -3,6 +3,7 @@
 Precedence (lowest to highest): TOML file < ``BEAT_*`` env vars < ``--set`` < flags.
 """
 
+import functools
 import hashlib
 import json
 import os
@@ -264,30 +265,68 @@ def physics_hash(conf: Config) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-# Defaults of beat <= 0.13 that beat 0.14 changed: a run started with them (config not setting
-# these keys) no longer matches a default-relying config's physics_hash.
-LEGACY_DEFAULTS: dict[tuple[str, str], str | bool] = {
-    ("cell", "scheme"): "generalized_rush_larsen",
-    ("solver", "splitting"): "godunov",
-    ("solver", "merge_half_steps"): False,  # beat <= 0.13 never merged half-steps
+# Defaults that a later beat changed, keyed by the last release that had them: a run started
+# with them (config not setting these keys) no longer matches a default-relying config's
+# physics_hash. A section may be dotted ("solver.pde"). Each release lists every default that
+# changed since it, so a run of that release is matched by setting them all.
+LEGACY_DEFAULTS: dict[str, dict[tuple[str, str], str | bool]] = {
+    "0.16": {
+        ("solver.pde", "linear_solver"): "direct",
+    },
+    "0.13": {
+        ("cell", "scheme"): "generalized_rush_larsen",
+        ("solver", "splitting"): "godunov",
+        ("solver", "merge_half_steps"): False,  # beat <= 0.13 never merged half-steps
+        ("solver.pde", "linear_solver"): "direct",
+    },
 }
 
 
+def _section(conf: Any, section: str) -> Any:
+    """The (possibly dotted, "solver.pde") section of ``conf``."""
+    return functools.reduce(getattr, section.split("."), conf)
+
+
+def _copy_with(model: Any, path: list[str], update: dict[str, Any]) -> Any:
+    """A copy of ``model`` with ``update`` applied to the section at ``path``, copied down it."""
+    if not path:
+        return model.model_copy(update=update)
+    head, *rest = path
+    return model.model_copy(update={head: _copy_with(getattr(model, head), rest, update)})
+
+
 def legacy_defaults_hint(conf: Config, recorded_hash: str) -> str:
-    """Explain a physics-hash mismatch caused only by beat 0.14's new defaults ("" otherwise)."""
+    """Explain a physics-hash mismatch caused only by a later beat's defaults ("" otherwise).
+
+    Tries the releases of :data:`LEGACY_DEFAULTS` newest first and names the first whose
+    defaults, put in place of the keys ``conf`` leaves unset, give ``recorded_hash``.
+    """
+    for release, defaults in LEGACY_DEFAULTS.items():
+        hint = _release_hint(conf, recorded_hash, release, defaults)
+        if hint:
+            return hint
+    return ""
+
+
+def _release_hint(
+    conf: Config,
+    recorded_hash: str,
+    release: str,
+    defaults: dict[tuple[str, str], str | bool],
+) -> str:
     unset = [
         (section, key)
-        for section, key in LEGACY_DEFAULTS
-        if key not in getattr(conf, section).model_fields_set
+        for section, key in defaults
+        if key not in _section(conf, section).model_fields_set
     ]
     if not unset:
         return ""
     updates: dict[str, dict] = {}
     for section, key in unset:
-        updates.setdefault(section, {})[key] = LEGACY_DEFAULTS[section, key]
-    old = conf.model_copy(
-        update={s: getattr(conf, s).model_copy(update=u) for s, u in updates.items()},
-    )
+        updates.setdefault(section, {})[key] = defaults[section, key]
+    old = conf
+    for section, update in updates.items():
+        old = _copy_with(old, section.split("."), update)
     if physics_hash(old) != recorded_hash:
         return ""
     # merge_half_steps is only worth naming when it differs from what an unset key resolves to
@@ -303,10 +342,10 @@ def legacy_defaults_hint(conf: Config, recorded_hash: str) -> str:
 
     by_section: dict[str, list[str]] = {}
     for s, k in named:
-        by_section.setdefault(s, []).append(f"{k} = {literal(LEGACY_DEFAULTS[s, k])}")
+        by_section.setdefault(s, []).append(f"{k} = {literal(defaults[s, k])}")
     lines = " and ".join(f"{' and '.join(items)} under [{s}]" for s, items in by_section.items())
-    sets = " ".join(f"--set {s}.{k}={literal(LEGACY_DEFAULTS[s, k])}" for s, k in named)
+    sets = " ".join(f"--set {s}.{k}={literal(defaults[s, k])}" for s, k in named)
     return (
-        f" This run was started with the defaults of beat <= 0.13; to continue it, add {lines} "
-        f"to the config (or pass {sets})."
+        f" This run was started with the defaults of beat <= {release}; to continue it, add "
+        f"{lines} to the config (or pass {sets})."
     )

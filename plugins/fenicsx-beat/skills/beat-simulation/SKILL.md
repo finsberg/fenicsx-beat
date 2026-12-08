@@ -43,7 +43,9 @@ beat version   # only if the CLI route is likely; needs the `cli` extra
 - **Version.** This skill describes beat 0.14 or later (defaults `rush_larsen_2` + Strang, merged half-steps
   in the CLI). An editable install can report a stale `beat.__version__`, so check features, not only
   the number: `python -c "import beat, inspect; print(inspect.signature(beat.SplittingSolver))"` must
-  show `splitting` and `merge_half_steps`. If the installed beat is older, say so: recommend
+  show `splitting` and `merge_half_steps`. The PDE's iterative default (CG + BoomerAMG) is beat 0.17
+  or later: `beat.MonodomainModel.default_parameters()["petsc_options"]["ksp_type"]` is `"cg"`
+  there and `"preonly"` (LU) before. If the installed beat is older, say so: recommend
   upgrading, or follow that version's docs and `help()` instead of the defaults described here.
 - Later, once the plan is clear, check the extras it needs (`gotranx` for cell models,
   `cardiac_geometries` for ellipsoids, `ldrb` for BiV/atlas fibres, `ukb` for the UK Biobank atlas,

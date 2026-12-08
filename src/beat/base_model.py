@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import itertools
 import logging
 from enum import Enum, auto
 from typing import (
@@ -83,6 +84,54 @@ def _mass_lumping_weight(mesh: dolfinx.mesh.Mesh) -> dolfinx.fem.Function:
     weight.x.array[:owned] = exact.array[:owned] / vertex_rule.array[:owned]
     weight.x.scatter_forward()
     return weight
+
+
+def _has_external_package(name: str) -> bool:
+    """Whether PETSc was built with the external package ``name``."""
+    return bool(PETSc.Sys.hasExternalPackage(name))
+
+
+def _check_hypre(petsc_options: Mapping[str, Any]) -> None:
+    """Refuse hypre options when PETSc has no hypre, at construction rather than at the
+    first solve.
+
+    PETSc builds without hypre exist (complex builds, some conda builds), and
+    :class:`beat.MonodomainModel` asks for hypre's BoomerAMG by default.
+    """
+    if petsc_options.get("pc_type") != "hypre" or _has_external_package("hypre"):
+        return
+    raise RuntimeError(
+        'The PETSc options ask for pc_type = "hypre", but this PETSc was built without '
+        "hypre. Use the direct solver (MUMPS LU) instead: pass "
+        'params={"petsc_options": MonodomainModel.default_parameters("direct")'
+        '["petsc_options"]} to the model, or, on the command line, set '
+        'solver.pde.linear_solver = "direct".',
+    )
+
+
+#: Each PDE solver gets its own PETSc options prefix (see :func:`_options_prefix`)
+_prefixes = itertools.count()
+
+
+def _options_prefix(name: str) -> str:
+    """A PETSc options prefix that no other solver in this process uses.
+
+    dolfinx's ``LinearProblem`` (0.11) leaves its options in PETSc's global database under its
+    prefix. With one prefix shared by every model, a model built later would read the options
+    of an earlier one that its own do not set (after the CG default, an LU model would inherit
+    ``ksp_initial_guess_nonzero``, which ``preonly`` refuses). With a prefix per instance, the
+    options stay where they are, so those read only at the first solve (MUMPS's
+    ``mat_mumps_icntl_*``, say) still reach this solver, and no other.
+    """
+    return f"{name}_{next(_prefixes)}_"
+
+
+def _converged_reason(reason: int) -> str:
+    """PETSc's name of a KSP converged reason, e.g. ``DIVERGED_MAX_IT`` for -3."""
+    for name in dir(PETSc.KSP.ConvergedReason):
+        if not name.startswith("_") and getattr(PETSc.KSP.ConvergedReason, name) == reason:
+            return f"{name} ({reason})"
+    return str(reason)
 
 
 class BaseModel:
@@ -192,11 +241,12 @@ class BaseModel:
         Subclasses whose :meth:`variational_forms` returns something other than a pair of
         scalar forms -- nested lists for a blocked system, say -- override this.
         """
+        _check_hypre(self.parameters["petsc_options"])
         a, L = self.variational_forms(self._timestep)
 
         kwargs: dict[str, Any] = {}
         if _dolfinx_version >= Version("0.10"):
-            kwargs["petsc_options_prefix"] = "beat_base_model_"
+            kwargs["petsc_options_prefix"] = _options_prefix("beat_base_model")
 
         # The forms and state span both the single-field and the blocked shape, which
         # dolfinx's annotations cannot be resolved against statically, and blocked forms may
@@ -216,17 +266,30 @@ class BaseModel:
     def default_parameters(
         solver_type: Literal["iterative", "direct"] = "direct",
     ) -> dict[str, Any]:
+        """The default parameters of the model.
+
+        Parameters
+        ----------
+        solver_type : {"iterative", "direct"}, optional
+            The linear solver in ``petsc_options``, by default "direct".
+            ``"direct"`` is MUMPS LU (``ksp_type`` "preonly", ``pc_type`` "lu"), which
+            applies to any system. ``"iterative"`` is CG preconditioned by hypre's
+            BoomerAMG, with ``ksp_rtol`` 1e-8 and the previous solution as the initial
+            guess (``ksp_initial_guess_nonzero``). It needs a symmetric positive definite
+            system and a PETSc built with hypre; PETSc's default ``ksp_rtol``, 1e-5, is too
+            loose for activation times. :class:`beat.MonodomainModel` defaults to
+            ``"iterative"``; this base class keeps ``"direct"``, so a subclass whose system
+            is not symmetric positive definite is not handed to CG.
+        """
         if solver_type == "iterative":
             petsc_options = {
                 "ksp_type": "cg",
                 "pc_type": "hypre",
-                # "pc_type": "petsc_amg",
                 "pc_hypre_type": "boomeramg",
-                # "ksp_norm_type": "unpreconditioned",
-                # "ksp_atol": 1e-15,
-                # "ksp_rtol": 1e-10,
-                # "ksp_max_it": 10_000,
-                # "ksp_error_if_not_converged": False,
+                # PETSc's default, 1e-5, is too loose: it moves activation times visibly.
+                "ksp_rtol": 1e-8,
+                # Start from the previous potential, which is close to the new one.
+                "ksp_initial_guess_nonzero": True,
             }
         else:
             petsc_options = {
@@ -356,7 +419,16 @@ class BaseModel:
                 self._solve_linear_system()
 
             # Record solver metrics
-            self.monitor.record_ksp(self._solver.solver)
+            ksp = self._solver.solver
+            self.monitor.record_ksp(ksp)
+            if ksp.getConvergedReason() < 0:
+                logger.warning(
+                    "The linear solver did not converge in the step to t = %g: reason %s "
+                    "after %d iterations",
+                    t1,
+                    _converged_reason(ksp.getConvergedReason()),
+                    ksp.getIterationNumber(),
+                )
 
             with self.monitor.track_time("pde_scatter_forward"):
                 self._scatter_forward()

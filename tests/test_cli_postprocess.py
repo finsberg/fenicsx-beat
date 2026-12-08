@@ -482,14 +482,17 @@ def test_post_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
     from beat.cli.config import ConfigError
 
     tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
-    old = {"cell": {"scheme": "generalized_rush_larsen"}, "solver": {"splitting": "godunov"}}
+    old = {
+        "cell": {"scheme": "generalized_rush_larsen"},
+        "solver": {"splitting": "godunov", "pde": {"linear_solver": "direct"}},
+    }
     path = tmp_path / "config.toml"
     if MPI.COMM_WORLD.rank == 0:
         path.write_text(toml.dumps(minimal_config_dict(tmp_path, **old)))
     MPI.COMM_WORLD.barrier()
     run(load_config(path, environ={}))
     data = minimal_config_dict(tmp_path, **old)
-    del data["cell"]["scheme"], data["solver"]["splitting"]
+    del data["cell"]["scheme"], data["solver"]["splitting"], data["solver"]["pde"]
     if MPI.COMM_WORLD.rank == 0:
         path.write_text(toml.dumps(data))
     MPI.COMM_WORLD.barrier()
@@ -497,3 +500,4 @@ def test_post_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
         run_post(load_config(path, environ={}), MPI.COMM_WORLD)
     assert 'scheme = "generalized_rush_larsen" under [cell]' in str(e.value)
     assert 'splitting = "godunov" under [solver]' in str(e.value)
+    assert 'linear_solver = "direct" under [solver.pde]' in str(e.value)

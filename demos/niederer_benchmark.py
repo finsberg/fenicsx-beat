@@ -1,5 +1,5 @@
 # # Niederer benchmark
-# In this example we will use the same setup as in the Niederer benchmark {cite}`land2015verification`.
+# In this example we will use the same setup as in the Niederer benchmark {cite}`niederer2011verification`.
 # It is a standard convergence/cross-code benchmark for monodomain solvers: a small cuboid slab of
 # tissue with a detailed ionic current model (the ten Tusscher–Panfilov 2006 epicardial model), a
 # conductivity tensor $M$ built from the "Niederer" literature conductivity values, and a stimulus

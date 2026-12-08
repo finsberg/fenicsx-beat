@@ -2,7 +2,7 @@
 
 import importlib
 import logging
-from typing import Any
+from typing import Any, Mapping
 
 import dolfinx
 import numpy as np
@@ -99,6 +99,52 @@ def _broadcast_states(states: np.ndarray, num_states: int, num_points: int) -> n
     return values
 
 
+#: Default options that belong to the default's own KSP or PC, dropped when the user's options
+#: choose another one: a warm start is refused by ``preonly``, and BoomerAMG's and MUMPS's
+#: settings belong to those preconditioner types
+_KSP_SPECIFIC = ("ksp_initial_guess_nonzero",)
+_PC_SPECIFIC = ("pc_hypre_type", "pc_factor_mat_solver_type")
+#: Factorizations that get MUMPS unless the user names another solver type: PETSc's own LU
+#: and Cholesky cannot factor a matrix distributed over several ranks
+_FACTORIZATIONS = ("lu", "cholesky")
+
+
+def layer_petsc_options(
+    defaults: Mapping[str, Any],
+    user: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The user's PETSc options over the linear solver's defaults.
+
+    When the user chooses a ``ksp_type`` other than the default's, the default's
+    ``ksp_initial_guess_nonzero`` is dropped unless the user sets it too; when the user chooses
+    a ``pc_type`` other than the default's, the default's ``pc_hypre_type`` and
+    ``pc_factor_mat_solver_type`` are dropped unless the user sets them. Otherwise
+    ``{ksp_type = "preonly", pc_type = "jacobi"}`` over the iterative default would inherit the
+    warm start, which ``preonly`` refuses at the first solve. Repeating the default's own type
+    (``ksp_type = "cg"`` to change ``ksp_rtol``) keeps everything.
+
+    A ``pc_type`` of ``"lu"`` or ``"cholesky"`` gets ``pc_factor_mat_solver_type = "mumps"``
+    unless the user sets a solver type, as beat's direct default does: PETSc's own
+    factorization cannot factor a matrix distributed over several ranks.
+    """
+
+    def chooses_another(key: str) -> bool:
+        return key in user and user[key] != defaults.get(key)
+
+    dropped: set[str] = set()
+    if chooses_another("ksp_type"):
+        dropped.update(_KSP_SPECIFIC)
+    if chooses_another("pc_type"):
+        dropped.update(_PC_SPECIFIC)
+    options = {
+        **{key: value for key, value in defaults.items() if key not in dropped},
+        **user,
+    }
+    if options.get("pc_type") in _FACTORIZATIONS:
+        options.setdefault("pc_factor_mat_solver_type", "mumps")
+    return options
+
+
 def build_pde(
     solver: SolverConfig,
     mesh: dolfinx.mesh.Mesh,
@@ -108,10 +154,10 @@ def build_pde(
     C_m: float,
     monitor,
 ) -> BaseModel:
-    petsc = {
-        **BaseModel.default_parameters(solver.pde.linear_solver)["petsc_options"],
-        **solver.petsc_options,
-    }
+    petsc = layer_petsc_options(
+        BaseModel.default_parameters(solver.pde.linear_solver)["petsc_options"],
+        solver.petsc_options,
+    )
     params: dict[str, Any] = {"petsc_options": petsc}
     kwargs = dict(time=time, mesh=mesh, M=M, I_s=stimuli.stimuli or None, C_m=C_m)
     if solver.pde.type == "theta":

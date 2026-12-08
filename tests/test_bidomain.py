@@ -24,6 +24,10 @@ ME = (0.3, 1.2)
 # Amplitude of the second spatial mode in v. Both modes are needed for the same reason.
 GAMMA = 0.7
 
+# The monodomain references are compared at tolerances below CG's ksp_rtol, so they use LU, as
+# the bidomain model does.
+LU = beat.MonodomainModel.default_parameters("direct")["petsc_options"]
+
 
 def M_i():
     return ufl.as_matrix([[MI[0], 0.0], [0.0, MI[1]]])
@@ -224,7 +228,7 @@ def test_bidomain_reduces_to_monodomain_under_equal_anisotropy(theta):
         mesh=mesh,
         M=(lam / (1.0 + lam)) * M_i(),
         I_s=I_s,
-        params=dict(theta=theta),
+        params=dict(theta=theta, petsc_options=LU),
     )
 
     def initial_v(x):
@@ -349,7 +353,13 @@ def test_splitting_solver_drives_the_bidomain_model():
     )
     time.value = 0.0
     v_monodomain = solve_with(
-        beat.MonodomainModel(time=time, mesh=mesh, M=(lam / (1.0 + lam)) * M_i(), I_s=I_s),
+        beat.MonodomainModel(
+            time=time,
+            mesh=mesh,
+            M=(lam / (1.0 + lam)) * M_i(),
+            I_s=I_s,
+            params={"petsc_options": LU},
+        ),
     )
 
     scale = l2(v_monodomain, mesh)

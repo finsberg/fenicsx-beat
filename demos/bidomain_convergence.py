@@ -237,7 +237,12 @@ for dt in collapse_dts:
         M=(LAMBDA / (1.0 + LAMBDA)) * M_i(),
         I_s=I_s,
         C_m=C_M,
-        params=dict(theta=0.5),
+        # LU, as the bidomain model uses: the default CG solve stops at ksp_rtol 1e-8, which
+        # would hide rounding error under the solver's tolerance.
+        params=dict(
+            theta=0.5,
+            petsc_options=beat.MonodomainModel.default_parameters("direct")["petsc_options"],
+        ),
     )
     bidomain.solve((0.0, T_TIME), dt=dt)
     time.value = 0.0  # type: ignore[assignment]
