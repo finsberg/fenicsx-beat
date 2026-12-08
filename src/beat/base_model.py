@@ -111,8 +111,9 @@ def _check_hypre(petsc_options: Mapping[str, Any]) -> None:
 def _clear_petsc_options(ksp: PETSc.KSP, petsc_options: Mapping[str, Any]) -> None:
     """Remove ``petsc_options`` from PETSc's global options database under ``ksp``'s prefix.
 
-    dolfinx's ``LinearProblem`` sets its options under a pushed prefix and then deletes them
-    by their short names, which removes nothing (dolfinx 0.11), so they stay in the database.
+    dolfinx's ``LinearProblem`` (and Irksome's dolfinx ``NonlinearProblem``) sets its options
+    under a pushed prefix and then deletes them by their short names, which removes nothing
+    (dolfinx 0.11), so they stay in the database.
     Every model of a class shares one prefix, so a model built later would read the earlier
     one's options that its own do not set: after the CG default, an LU model would inherit
     ``ksp_initial_guess_nonzero``, which ``preonly`` refuses at the first solve.

@@ -1,6 +1,7 @@
 """The monodomain model's default linear solver: CG + BoomerAMG with a warm start."""
 
 from mpi4py import MPI
+from petsc4py import PETSc
 
 import dolfinx
 import numpy as np
@@ -14,6 +15,12 @@ from beat.geometry import get_3D_slab_mesh
 from beat.odesolver import DolfinODESolver
 from beat.stimulation import define_stimulus
 from beat.units import ureg
+
+try:
+    # Irksome must be imported before any UFL form is processed (see tests/test_cli_solvers.py)
+    import irksome
+except ImportError:
+    irksome = None
 
 CG_AMG = {
     "ksp_type": "cg",
@@ -119,7 +126,42 @@ def test_cg_amg_matches_lu_on_a_slab():
     assert difference < 1e-3
 
 
-def test_a_petsc_without_hypre_is_refused_at_construction(monkeypatch):
+def test_a_default_monodomain_model_builds_cg_amg_warm_start():
+    # The options are read by the KSP before beat removes them from PETSc's database.
+    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+    model = beat.MonodomainModel(time=dolfinx.fem.Constant(mesh, 0.0), mesh=mesh, M=1.0)
+    ksp = model._solver.solver
+    assert ksp.getType() == "cg"
+    assert ksp.getPC().getType() == "hypre"
+    assert ksp.getTolerances()[0] == 1e-8
+    assert ksp.getInitialGuessNonzero()
+
+
+def _irksome():
+    if irksome is None:
+        pytest.skip("irksome is not installed")
+    return irksome
+
+
+def _build(kind, mesh, params=None):
+    time = dolfinx.fem.Constant(mesh, 0.0)
+    if kind == "monodomain":
+        return beat.MonodomainModel(time=time, mesh=mesh, M=1.0, params=params)
+    if kind == "bidomain":
+        return beat.BidomainModel(time=time, mesh=mesh, M_i=1.0, M_e=1.0, params=params)
+    return beat.IrksomeMonodomainModel(
+        time=time,
+        mesh=mesh,
+        M=1.0,
+        butcher_tableau=_irksome().GaussLegendre(1),
+        params=params,
+    )
+
+
+@pytest.mark.parametrize("kind", ["monodomain", "bidomain", "irksome"])
+def test_a_petsc_without_hypre_is_refused_at_construction(monkeypatch, kind):
+    if kind == "irksome":
+        _irksome()
     # petsc4py's ``PETSc.Sys`` is an immutable extension type, so the check's own wrapper is
     # replaced instead of ``PETSc.Sys.hasExternalPackage``.
     monkeypatch.setattr(
@@ -128,14 +170,11 @@ def test_a_petsc_without_hypre_is_refused_at_construction(monkeypatch):
         lambda name: name != "hypre",
     )
     mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+    # The monodomain model asks for hypre by default; the others only when told to.
+    hypre = None if kind == "monodomain" else {"petsc_options": CG_AMG}
     with pytest.raises(RuntimeError, match='linear_solver = "direct"'):
-        beat.MonodomainModel(time=dolfinx.fem.Constant(mesh, 0.0), mesh=mesh, M=1.0)
-    beat.MonodomainModel(
-        time=dolfinx.fem.Constant(mesh, 0.0),
-        mesh=mesh,
-        M=1.0,
-        params={"petsc_options": LU},
-    )
+        _build(kind, mesh, hypre)
+    _build(kind, mesh, {"petsc_options": LU})
 
 
 def test_a_later_model_does_not_inherit_the_options_of_an_earlier_one():
@@ -152,4 +191,29 @@ def test_a_later_model_does_not_inherit_the_options_of_an_earlier_one():
     )
     assert lu._solver.solver.getType() == "preonly"
     assert not lu._solver.solver.getInitialGuessNonzero()
+    lu.step((0.0, 0.1))
+
+
+def test_an_irksome_model_does_not_leave_its_options_behind():
+    _irksome()
+    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 2, 2)
+
+    def build(petsc_options):
+        return beat.IrksomeMonodomainModel(
+            time=dolfinx.fem.Constant(mesh, 0.0),
+            mesh=mesh,
+            M=1.0,
+            butcher_tableau=irksome.GaussLegendre(1),
+            params={"petsc_options": petsc_options},
+        )
+
+    cg = build(CG_AMG)
+    prefix = cg.stepper.solver.snes.getKSP().getOptionsPrefix()
+    assert cg.stepper.solver.snes.getKSP().getInitialGuessNonzero()
+    options = PETSc.Options()
+    assert not [key for key in CG_AMG if options.hasName(f"{prefix}{key}")]
+    lu = build(LU)
+    ksp = lu.stepper.solver.snes.getKSP()
+    assert ksp.getType() == "preonly"
+    assert not ksp.getInitialGuessNonzero()
     lu.step((0.0, 0.1))
