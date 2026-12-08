@@ -190,6 +190,19 @@ and, for a 0.13 run that set `splitting = "strang"` explicitly, `merge_half_step
 `[solver]`.
 ```
 
+```{admonition} Changed in 0.17
+:class: warning
+The default PDE solver changed in beat 0.17: `solver.pde.linear_solver = "iterative"` (conjugate
+gradients preconditioned by hypre's BoomerAMG, `ksp_rtol` 1e-8, warm-started from the previous
+step) for the theta PDE, in place of `"direct"` (MUMPS LU). The Irksome PDE keeps `"direct"`.
+`linear_solver` is part of the physics hash, so a run started with beat <= 0.16 that relied on the
+old default cannot be restarted, or post-processed with `beat post`, using a config that relies on
+the new one; beat refuses and names the key to add: `linear_solver = "direct"` under
+`[solver.pde]` (or `--set solver.pde.linear_solver="direct"`). A run started with beat <= 0.13
+needs it beside the keys above. A PETSc built without hypre is refused when the model is built;
+`linear_solver = "direct"` is then the way back.
+```
+
 (overrides)=
 ## Overrides
 

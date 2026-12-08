@@ -151,18 +151,23 @@ need current-working-directory-relative resolution, as in the array-job example 
 
 ## Solver advice for large meshes
 
-The default `solver.pde.linear_solver = "direct"` uses a direct (MUMPS) factorization of the PDE
-system -- fine for the small-to-moderate meshes in the templates, but its memory and time cost
-grows faster than linearly with problem size. For a large mesh (a fine realistic ventricular
-geometry, or a sweep run at production resolution), set:
+The default `solver.pde.linear_solver = "iterative"` (beat 0.17 and later) solves the PDE system by
+preconditioned conjugate gradients (`ksp_type = "cg"`, `pc_type = "hypre"`,
+`pc_hypre_type = "boomeramg"`), with `ksp_rtol` 1e-8 and the previous step's potential as the
+initial guess (`ksp_initial_guess_nonzero = true`). Algebraic multigrid scales much better across
+MPI ranks and mesh sizes than a direct factorization: with the warm start a step takes about five
+CG iterations, and on a fine biventricular mesh it is faster than LU, with activation times within
+2.7e-4 ms of LU's. PETSc's default `ksp_rtol`, 1e-5, is too loose for activation times; fine-tune
+further with `--petsc-options`/`solver.petsc_options` if a particular mesh needs it.
+
+On a small mesh, where a factorization is cheap, or to compare with a direct solve, set
 
 ```toml
 [solver.pde]
-linear_solver = "iterative"
+linear_solver = "direct"
 ```
 
-which switches to a preconditioned conjugate-gradient solve (`ksp_type = "cg"`,
-`pc_type = "hypre"`, `pc_hypre_type = "boomeramg"`) -- algebraic multigrid scales much better across
-MPI ranks and mesh sizes than a direct factorization. Fine-tune further with
-`--petsc-options`/`solver.petsc_options` if the default iterative tolerances need adjusting for a
-particular mesh.
+which uses an LU factorization (MUMPS), the default of beat <= 0.16, whose memory and time cost
+grows faster than linearly with problem size. It is also the way to run on a PETSc built without
+hypre, which beat refuses for `"iterative"`. The Irksome PDE (`solver.pde.type = "irksome"`) keeps
+`"direct"`: a multi-stage tableau gives a non-symmetric system.

@@ -5,7 +5,7 @@ Background and evidence: https://finsberg.github.io/fenicsx-beat/docs/math_backg
 ("Cell schemes and splitting") and the
 [verification demo](https://finsberg.github.io/fenicsx-beat/demos/verification.html).
 
-## Defaults (beat 0.14 and later)
+## Defaults (beat 0.17 and later)
 
 | Setting | CLI | Python |
 |---|---|---|
@@ -13,7 +13,7 @@ Background and evidence: https://finsberg.github.io/fenicsx-beat/docs/math_backg
 | Splitting | `solver.splitting = "strang"` | `beat.SplittingSolver(pde, ode)` is Strang |
 | Merged half-steps | `solver.merge_half_steps` defaults to true for Strang | off; `merge_half_steps=True` opts in, then call `solver.synchronize()` before reading or saving the state |
 | PDE time stepping | `solver.pde.theta = 0.5` (Crank–Nicolson) | `theta` 0.5 in the PDE model's parameters |
-| Linear solver | `solver.pde.linear_solver = "direct"` (LU, MUMPS) | direct |
+| Linear solver | `solver.pde.linear_solver = "iterative"` (CG + BoomerAMG, `ksp_rtol` 1e-8, warm start; the Irksome PDE keeps `"direct"`) | `beat.MonodomainModel` is iterative (`MonodomainModel.default_parameters()`); `BidomainModel` and `IrksomeMonodomainModel` keep LU |
 | Mass matrix | `solver.pde.lump_mass = false` (consistent) | `lump_mass` False in the PDE model's parameters |
 
 Why these defaults: `rush_larsen_2` is second order, costs about what `generalized_rush_larsen` costs,
@@ -21,7 +21,9 @@ was more accurate in beat's single-cell tests at typical time steps (clearly for
 error but a smaller maximum error for ToR-ORd), and steps the non-gating states with an
 explicit Runge–Kutta step, which preserves linear invariants of those states. Strang splitting with a
 second-order cell scheme and theta 0.5 is second order in time; merging the half-steps keeps second
-order at the cost of one ODE step per time step.
+order at the cost of one ODE step per time step. CG + BoomerAMG with a warm start takes about five
+iterations a step, is faster than LU on a large mesh and moved activation times by at most 2.7e-4 ms
+against LU on a fine biventricular mesh; `ksp_rtol` 1e-8 because PETSc's default, 1e-5, is too loose.
 
 ## When to deviate
 
@@ -31,7 +33,10 @@ order at the cost of one ODE step per time step.
 - **Reading $v$ after every step** (activation tracking, probes every step, in Python) → plain Strang
   (no merging): with merging, the state between synchronizations is half a step off.
 - **Reproducing results from beat 0.13 or earlier** → `cell.scheme = "generalized_rush_larsen"`,
-  `solver.splitting = "godunov"` (the old defaults).
+  `solver.splitting = "godunov"` and `solver.pde.linear_solver = "direct"` (the old defaults).
+- **Restarting a run of beat 0.16 or earlier that relied on the default solver** →
+  `solver.pde.linear_solver = "direct"` (`linear_solver` is in the physics hash; beat's refusal
+  names it).
 - **Lumped mass matrix** (`solver.pde.lump_mass = true`; Python: `params={"lump_mass": True}`; P1
   only, not with the Irksome PDE) is an option in two cases:
   - **Comparing with openCARP or CARPentry**, which lump by default: like-for-like setups.
@@ -99,5 +104,9 @@ order at the cost of one ODE step per time step.
 - Generate a gmsh-based geometry once (`beat geometry config.toml`, serially) before a parallel run.
 - `beat post` can run on any number of ranks, independent of the run.
 - `output.performance = true` writes a timing summary (`performance.json`).
-- Large 3D runs: `solver.pde.linear_solver = "iterative"` (CG + algebraic multigrid) scales better
-  than the direct solver.
+- The PDE's default solver, CG + algebraic multigrid (`solver.pde.linear_solver = "iterative"`),
+  scales better than the direct solver and takes about five iterations a step with its warm start.
+  `"direct"` (MUMPS LU; Python: `params={"petsc_options":
+  beat.MonodomainModel.default_parameters("direct")["petsc_options"]}`) suits small meshes, a
+  comparison with a direct solve, and a PETSc built without hypre, which beat refuses for
+  `"iterative"` when the model is built.
