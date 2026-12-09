@@ -551,11 +551,14 @@ def build_restart_solver(
     merge_half_steps=False,
     fun=simple_ode_forward_euler,
     monitor=None,
+    M=1.0,
 ):
+    """A splitting solver on the unit square. ``M`` is the conductivity, or a callable that
+    builds it from the mesh (for a conductivity holding a Constant on that mesh)."""
     mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8, dolfinx.cpp.mesh.CellType.triangle)
     time = dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(0.0))
     x = ufl.SpatialCoordinate(mesh)
-    pde = beat.MonodomainModel(time=time, mesh=mesh, M=1.0)
+    pde = beat.MonodomainModel(time=time, mesh=mesh, M=M(mesh) if callable(M) else M)
 
     V_ode = beat.utils.space_from_string("P_1", mesh, dim=1)
     s = dolfinx.fem.Function(V_ode)
@@ -607,6 +610,62 @@ def test_restart_functions_restore_the_solver_bit_for_bit(splitting):
 
     assert np.array_equal(a.pde.v.x.array, b.pde.v.x.array)
     assert np.array_equal(a.ode.values, b.ode.values)
+
+
+def _restart_solver_with_conductivity(c_value):
+    """A Godunov restart solver with conductivity ``c * I``, and its Constant ``c``."""
+    constants = []
+
+    def M(mesh):
+        constants.append(dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(c_value)))
+        return constants[0] * ufl.Identity(2)
+
+    solver = build_restart_solver("godunov", M=M)
+    return solver, constants[0]
+
+
+def _saved_run_with_a_conductivity_change():
+    """Run 3 steps at c = 1, change c to 2 (with update_matrix), run 3 more, and checkpoint."""
+    a, c_a = _restart_solver_with_conductivity(1.0)
+    run_steps(a, 0, 3)
+    c_a.value = 2.0
+    a.pde.update_matrix()
+    run_steps(a, 3, 6)
+    saved = [(n, f.x.array.copy()) for n, f in a.restart_functions(["v", "s"])]
+    return a, saved, a.restart_metadata()
+
+
+def _read_into(solver, saved):
+    functions = solver.restart_functions(["v", "s"])
+    for (_, f), (_, arr) in zip(functions, saved):
+        f.x.array[:] = arr
+    return functions
+
+
+def test_restart_restores_the_conductivity_before_load_restart():
+    a, saved, metadata = _saved_run_with_a_conductivity_change()
+
+    b, c_b = _restart_solver_with_conductivity(1.0)
+    c_b.value = 2.0  # the checkpoint's value, restored before load_restart
+    b.load_restart(_read_into(b, saved), metadata)
+
+    run_steps(a, 6, 9)
+    run_steps(b, 6, 9)
+    assert np.array_equal(a.pde.v.x.array, b.pde.v.x.array)
+    assert np.array_equal(a.ode.values, b.ode.values)
+
+
+def test_a_conductivity_restored_after_load_restart_is_not_used():
+    a, saved, metadata = _saved_run_with_a_conductivity_change()
+
+    b, c_b = _restart_solver_with_conductivity(1.0)
+    b.load_restart(_read_into(b, saved), metadata)
+    c_b.value = 2.0  # too late: the matrix was assembled at c = 1, and no update_matrix()
+
+    run_steps(a, 6, 9)
+    run_steps(b, 6, 9)
+    local = np.abs(a.pde.v.x.array - b.pde.v.x.array).max(initial=0.0)
+    assert MPI.COMM_WORLD.allreduce(local, op=MPI.MAX) > 1e-6
 
 
 def test_restart_function_names():

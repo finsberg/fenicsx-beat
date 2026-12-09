@@ -6,6 +6,24 @@ releases are not listed.
 
 ## Unreleased
 
+### Added
+
+- `BaseModel.update_matrix()` reassembles a PDE model's system matrix (and
+  `MonodomainModel`'s right-hand-side matrix) from the current values of its coefficients, the
+  conductivities and the capacitance; the preconditioner is set up again at the next solve. It is
+  timed as `pde_update_matrices`, as a change of time step is. Otherwise the matrices are
+  assembled only at construction, when the time step changes and on a restart, while the parts
+  assembled every step (`BidomainModel`'s right-hand side, and `MonodomainModel`'s with
+  `rhs_matrix` False) read a changed coefficient at once, so call it as soon as a coefficient
+  changes. On `BidomainModel` it also solves the old extracellular potential again from the
+  old transmembrane potential before the next step, as before the first one, so that it
+  satisfies the elliptic equation with the new conductivities. On a restart, restore the
+  coefficients to their values at the checkpoint before `SplittingSolver.load_restart`, which
+  reassembles when given the PDE's metadata (`metadata["pde"]`); no call is needed after it
+  (without that metadata, call it after).
+
+## 0.17.0 (2026-12-08)
+
 ### Changed
 
 - `beat.MonodomainModel` solves its PDE by conjugate gradients preconditioned by hypre's

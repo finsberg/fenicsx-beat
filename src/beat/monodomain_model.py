@@ -29,11 +29,11 @@ class MonodomainModel(BaseModel):
     The right-hand side is affine in the previous potential, :math:`L = B v_{n} + L_0`,
     where :math:`B` holds the mass and the explicit part of the diffusion and :math:`L_0`
     the stimulus. With the parameter ``rhs_matrix`` (default True), :math:`B` is assembled
-    together with the system matrix, i.e. only when the time step changes, and every step
-    assembles only :math:`L_0` and adds the product :math:`B v_{n}`. This assumes, like the
-    system matrix already does, that the conductivity and the capacitance do not change in
-    time; at ``theta`` 0 (explicit diffusion) they enter only :math:`B`, which is then still
-    used. Set ``rhs_matrix`` to False to assemble the whole right-hand side every step;
+    together with the system matrix, and every step assembles only :math:`L_0` and adds the
+    product :math:`B v_{n}`. Like the system matrix, :math:`B` therefore sees a change of the
+    conductivity or the capacitance only through :meth:`update_matrix` (or a change of the
+    time step); at ``theta`` 0 (explicit diffusion) they enter only :math:`B`, which is then
+    still used. Set ``rhs_matrix`` to False to assemble the whole right-hand side every step;
     this is also done, with a warning, when the right-hand side is not affine in
     :math:`v_{n}` or :math:`B` depends on data the system matrix does not, other than the
     conductivity, the capacitance and the time step (e.g. a stimulus linear in :math:`v_{n}`
@@ -177,8 +177,8 @@ class MonodomainModel(BaseModel):
             logger.warning("The right-hand side is not affine in v_; assembling it every step")
             return
         # B is only re-assembled with the system matrix, so it may depend on nothing the
-        # system matrix does not, beyond what is assumed constant in time anyway: the
-        # conductivity and the capacitance, and the time step, whose change re-assembles both.
+        # system matrix does not, beyond the conductivity and the capacitance, which only
+        # change through update_matrix(), and the time step, whose change re-assembles both.
         # At theta = 0 the diffusion is only in B, so these are not in the system matrix. A
         # stimulus linear in v_ ends up in B too, and may depend on the time or on a field that
         # changes between steps.

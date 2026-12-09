@@ -105,6 +105,10 @@ class SplittingSolver:
     estimates) sees it lagging its closing half-step, so threshold activation times come out late
     by up to about half a time step; synchronizing every step to avoid this costs as much as plain
     Strang splitting.
+
+    The PDE's matrices are not reassembled when a coefficient such as the conductivity
+    changes in place; call ``solver.pde.update_matrix()`` then (see
+    :meth:`beat.base_model.BaseModel.update_matrix`).
     """
 
     pde: PDEModel | None
@@ -235,6 +239,13 @@ class SplittingSolver:
         Overwrites ``pde.v`` and every ODE state, restores the PDE's metadata if given (as
         returned by :meth:`restart_metadata`), then sets the PDE's previous value, exactly as
         construction does.
+
+        Restoring the metadata reassembles the PDE's matrices from the coefficients' current
+        values, so a coefficient that changed during the run (a conductivity, say) must be
+        restored to its value at the checkpoint before this call; no
+        ``pde.update_matrix()`` is needed after it. Without ``metadata["pde"]`` (with
+        ``metadata=None``, or a checkpoint whose PDE stored no metadata) nothing is
+        reassembled, so call ``pde.update_matrix()`` afterwards.
 
         Without a PDE, ``v`` is one of the ODE states, so the states are authoritative: the
         checkpoint's ``"v"`` is overwritten by the loaded states (``ode.to_dolfin()``).

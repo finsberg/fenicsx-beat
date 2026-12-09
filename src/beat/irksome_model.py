@@ -101,6 +101,11 @@ class IrksomeMonodomainModel(MonodomainModel):
         """Nothing to do: Irksome keeps its own history within ``advance()``."""
 
     def step(self, interval) -> None:
+        """Perform a single time step over ``interval = (t0, t1)``.
+
+        Irksome assembles its systems every step, so a coefficient changed in place is read
+        at once and :meth:`update_matrix` is not needed.
+        """
         t0, t1 = interval
         dt = t1 - t0
         with self.monitor.track_time("pde_total_step"):

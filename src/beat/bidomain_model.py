@@ -260,6 +260,17 @@ class BidomainModel(BaseModel):
         self._solver.solver.solve(self._solver.b, x)
         dolfinx.fem.petsc.assign(x, self._unknowns)  # type: ignore[arg-type]
 
+    def update_matrix(self) -> None:
+        """Reassemble the system matrix, and bring ``ue_`` into agreement with the new values.
+
+        As :meth:`beat.BaseModel.update_matrix`. In addition, the old extracellular potential
+        ``ue_`` satisfies the elliptic equation with the conductivities it was solved for, and
+        the midpoint elliptic row presumes that it satisfies the current one. It is therefore
+        solved again from ``v_`` before the next step, as before the first one.
+        """
+        super().update_matrix()
+        self._previous_u_e_is_stale = True
+
     def step(self, interval) -> None:
         if self._previous_u_e_is_stale:
             self._solve_for_previous_extracellular_potential()
@@ -267,7 +278,8 @@ class BidomainModel(BaseModel):
         super().step(interval)
 
     def _solve_for_previous_extracellular_potential(self) -> None:
-        """Bring ``ue_`` into agreement with ``v_`` before the first step.
+        """Bring ``ue_`` into agreement with ``v_`` before the first step and after
+        :meth:`update_matrix`.
 
         The midpoint elliptic row presumes that the elliptic equation already holds at the
         old time. It cannot be established in ``__init__``, because the initial
