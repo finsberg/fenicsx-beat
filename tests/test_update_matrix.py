@@ -125,18 +125,26 @@ def test_update_matrix_is_timed():
 
 
 def bidomain(c_value):
+    """A bidomain model with ``M_i = c * I`` and a fixed ``M_e = 2 * I``, and its constant ``c``.
+
+    Only ``M_i`` depends on ``c``, so the extracellular potential that goes with a given ``v``
+    changes with it.
+    """
     mesh = _mesh()
     c = dolfinx.fem.Constant(mesh, c_value)
     model = beat.BidomainModel(
         time=dolfinx.fem.Constant(mesh, 0.0),
         mesh=mesh,
         M_i=c * ufl.Identity(2),
-        M_e=2 * c * ufl.Identity(2),
+        M_e=2 * ufl.Identity(2),
     )
     return model, c
 
 
 def test_update_matrix_on_the_bidomain_model():
+    """After the call the step is the first step of the model built at the new value: the
+    matrix is reassembled and the old extracellular potential is solved again from ``v_``
+    with the new conductivities, as that model does before its first step."""
     a, c_a = bidomain(1.0)
     v0 = _v0(a.V)
     one_step(a, v0)
@@ -145,11 +153,6 @@ def test_update_matrix_on_the_bidomain_model():
     v_a = one_step(a, v0)
 
     b, _ = bidomain(2.0)
-    # The first step of each model solves once for the old extracellular potential, outside
-    # the matrix this tests; its zero-mean row does not scale with c, so the two solves differ
-    # at round-off (2.2e-16). Both take that step, and b starts from a's old potential.
-    one_step(b, _v0(b.V))
-    b.ue_.x.array[:] = a.ue_.x.array
     v_b = one_step(b, _v0(b.V))
     if MPI.COMM_WORLD.size == 1:
         assert np.array_equal(v_a, v_b)

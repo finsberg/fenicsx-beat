@@ -243,8 +243,9 @@ class SplittingSolver:
         Restoring the metadata reassembles the PDE's matrices from the coefficients' current
         values, so a coefficient that changed during the run (a conductivity, say) must be
         restored to its value at the checkpoint before this call; no
-        ``pde.update_matrix()`` is needed after it. With ``metadata=None`` (a checkpoint
-        without it) nothing is reassembled, so call ``pde.update_matrix()`` afterwards.
+        ``pde.update_matrix()`` is needed after it. Without ``metadata["pde"]`` (with
+        ``metadata=None``, or a checkpoint whose PDE stored no metadata) nothing is
+        reassembled, so call ``pde.update_matrix()`` afterwards.
 
         Without a PDE, ``v`` is one of the ODE states, so the states are authoritative: the
         checkpoint's ``"v"`` is overwritten by the loaded states (``ode.to_dolfin()``).
