@@ -441,6 +441,19 @@ def test_file_unit_mismatch_warns(shared):
         assert build_geometry(file_conf(shared), comm).unit == "m"
 
 
+def test_file_unit_spelled_otherwise_does_not_warn(shared):
+    """The units are compared, not their spellings: "millimeter" is the file's "mm"."""
+    import warnings
+
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(shared, unit="mm")
+    comm.barrier()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert build_geometry(file_conf(shared, unit="millimeter"), comm).unit == "mm"
+
+
 def test_a_file_config_accepts_a_unit_that_is_not_the_files(shared):
     """The config-time validator must not refuse the config's unit: the file's wins later."""
     from beat.cli.config import FileGeometry

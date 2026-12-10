@@ -19,6 +19,7 @@ import numpy as np
 
 from .. import geometry as beat_geometry
 from ..conductivities import define_conductivity_tensor, get_harmonic_mean_conductivity
+from ..units import ureg
 from .config import (
     GENERATED_GEOMETRY_TYPES,
     ConfigError,
@@ -309,7 +310,7 @@ def _from_file(conf: FileGeometry, comm: MPI.Intracomm, prepare: bool) -> CLIGeo
         if conf.unit is None:
             raise ConfigError(f"Geometry file {path} records no length unit: set geometry.unit")
         unit = conf.unit
-    elif conf.unit is not None and conf.unit != unit:
+    elif conf.unit is not None and ureg.Unit(conf.unit) != ureg.Unit(unit):  # not spellings
         warnings.warn(
             f"geometry.unit = {conf.unit!r} differs from the unit {unit!r} that {path} records; "
             f"using {unit!r}",
