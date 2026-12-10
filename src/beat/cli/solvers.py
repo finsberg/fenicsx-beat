@@ -192,6 +192,10 @@ def build_ode(
 
     if not multi:
         states, params = cell.init_states[0], cell.parameters[0]
+        if params.ndim == 2 and kind != "dolfin":
+            raise ConfigError(
+                f"cell.parameters taken from fields need solver.ode.type = 'dolfin', not {kind!r}",
+            )
         common = dict(
             v_ode=v_ode,
             v_pde=pde.state,

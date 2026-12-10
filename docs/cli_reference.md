@@ -188,10 +188,18 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `scheme` | str | `'rush_larsen_2'` | gotranx scheme that steps the cell model (default rush_larsen_2, second order) |
 | `stiff_states` | list[str] | `[]` | States given the exponential (Rush-Larsen) update; only for the hybrid_* schemes |
 | `v_name` | str | `'v'` | Name of the transmembrane potential state |
-| `parameters` | dict[str, float] | `{}` |  |
+| `parameters` | dict[str, float \| FieldRef] | `{}` | Parameter overrides: a number, or `{field = name}` to take it per node from a P1 field (a categorical field's steady state is paced once per value) |
 | `steady_state` | SteadyStateConfig (optional) | – | If set, pre-pace a single cell to steady state before the tissue run |
 | `layers` | NoLayers \| TransmuralLayers \| CellMarkerLayers | `NoLayers(method='none')` |  |
 | `regions` | dict[str, RegionConfig] | `{}` |  |
+
+### FieldRef
+
+A parameter taken per node from the field of that name (`{field = "celltype"}`).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `field` | str | **required** | Name of the field (a `[fields.<name>]` table or the geometry's) |
 
 ### SteadyStateConfig
 

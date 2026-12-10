@@ -36,7 +36,8 @@ import numpy as np
 from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
 from .cellmodel import CellModel, build_cell_model, build_region_markers, state_index
-from .config import Config, ConfigError, config_warnings, ms
+from .config import Config, ConfigError, FieldRef, config_warnings, ms
+from .fields import lookup_field
 from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
 from .overrides import dump_config, legacy_defaults_hint, physics_hash
@@ -275,7 +276,15 @@ def build_simulation(
     # The geometry first: the cell model's caches go into the output folder, which a run that
     # `--no-prepare` refuses must not create.
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
-    cell = build_cell_model(conf.cell, conf.output.folder, comm)
+    wanted = sorted({v.field for v in conf.cell.parameters.values() if isinstance(v, FieldRef)})
+    fields = {name: lookup_field(name, conf, geo, comm) for name in wanted}
+    cell = build_cell_model(
+        conf.cell,
+        conf.output.folder,
+        comm,
+        fields=fields,
+        V=ode_space(geo.mesh) if fields else None,
+    )
     for name in conf.output.fields:
         state_index(cell, name)
     unit = mesh_unit(conf, geo)

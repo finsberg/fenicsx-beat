@@ -10,6 +10,7 @@ from cli_helpers import minimal_config_dict
 
 from beat.cli.cellmodel import build_cell_model, build_region_markers, state_index
 from beat.cli.config import Config, ConfigError
+from beat.cli.fields import Field
 from beat.cli.geometry import build_geometry
 
 
@@ -256,3 +257,156 @@ def test_codegen_cache_name_without_stiff_states_is_unchanged(tmp_path):
     build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD)
     h = hashlib.sha256(conf.cell.ode_file.read_bytes() + conf.cell.scheme.encode()).hexdigest()[:16]
     assert (tmp_path / "c" / f"cell_model_{h}.py").is_file()
+
+
+# --- parameters from fields ------------------------------------------------------------
+
+
+SS = {"num_beats": 2, "BCL": "2 ms", "dt": "0.1 ms"}
+LEGEND = {"low": 0.0, "high": 1.0}
+
+
+def _fielded(tmp_path, ref="tau_close", **cell):
+    """(conf, geometry, V) of the unit square with ``cell.parameters[ref] = {field = "f"}``."""
+    from beat.cli.solvers import ode_space
+
+    conf = conf_with(tmp_path, parameters={ref: {"field": "f"}}, **cell)
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    return conf, geo, ode_space(geo.mesh)
+
+
+def _field(V, fn, values=None):
+    f = dolfinx.fem.Function(V)
+    f.interpolate(fn)
+    return Field(function=f, values=values, source="config")
+
+
+def test_continuous_field_parameter_is_per_node(tmp_path):
+    conf, geo, V = _fielded(tmp_path)
+    field = _field(V, lambda x: 100.0 + 50.0 * x[0])
+    model = build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD, fields={"f": field}, V=V)
+    idx = model.module["parameter_index"]("tau_close")
+    p = model.parameters[0]
+    assert p.shape == (len(model.module["init_parameter_values"]()), field.function.x.array.size)
+    assert np.allclose(p[idx], field.function.x.array)
+    other = model.module["parameter_index"]("tau_in")
+    assert np.allclose(p[other], 0.3)
+    assert model.init_states[0].shape == (2, field.function.x.array.size)
+
+
+@pytest.mark.skip_in_parallel
+def test_two_valued_field_gives_two_steady_states(tmp_path):
+    conf, geo, V = _fielded(tmp_path, "v_gate", steady_state=SS)
+    field = _field(V, lambda x: np.where(x[0] > 0.5, 1.0, 0.0), LEGEND)
+    model = build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD, fields={"f": field}, V=V)
+    files = sorted(p.name for p in (tmp_path / "c" / "init_states").glob("*.npy"))
+    assert len(files) == 2
+    assert files[0].startswith("high_") and files[1].startswith("low_")
+    low = np.load(next((tmp_path / "c" / "init_states").glob("low_*.npy")))
+    high = np.load(next((tmp_path / "c" / "init_states").glob("high_*.npy")))
+    assert not np.allclose(low, high)
+    x = field.function.x.array
+    s = model.init_states[0]
+    assert np.allclose(s[:, x == 0.0], low[:, None])
+    assert np.allclose(s[:, x == 1.0], high[:, None])
+    idx = model.module["parameter_index"]("v_gate")
+    assert np.allclose(model.parameters[0][idx], x)
+
+
+def test_categories_are_gathered_across_ranks(tmp_path):
+    conf, geo, V = _fielded(tmp_path, "v_gate", steady_state=SS)
+    comm = MPI.COMM_WORLD
+    f = dolfinx.fem.Function(V)
+    n = V.dofmap.index_map.size_local
+    if comm.rank == comm.size - 1:
+        f.x.array[: min(3, n)] = 1.0  # `high` only on the last rank's owned dofs
+    f.x.scatter_forward()
+    field = Field(function=f, values=LEGEND, source="config")
+    model = build_cell_model(conf.cell, tmp_path / "c", comm, fields={"f": field}, V=V)
+    comm.barrier()
+    names = sorted(p.name.split("_")[0] for p in (tmp_path / "c" / "init_states").glob("*.npy"))
+    assert names == ["high", "low"]
+    low = np.load(next((tmp_path / "c" / "init_states").glob("low_*.npy")))
+    high = np.load(next((tmp_path / "c" / "init_states").glob("high_*.npy")))
+    x = f.x.array
+    assert np.allclose(model.init_states[0][:, x == 1.0], high[:, None])
+    assert np.allclose(model.init_states[0][:, x == 0.0], low[:, None])
+
+
+def test_continuous_field_with_steady_state_is_refused(tmp_path):
+    conf, geo, V = _fielded(tmp_path, steady_state=SS)
+    field = _field(V, lambda x: 100.0 + x[0])
+    with pytest.raises(ConfigError, match="'f'"):
+        build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD, fields={"f": field}, V=V)
+
+
+def test_dg0_field_parameter_is_refused(tmp_path):
+    conf, geo, V = _fielded(tmp_path)
+    W = dolfinx.fem.functionspace(geo.mesh, ("DG", 0))
+    f = dolfinx.fem.Function(W)
+    with pytest.raises(ConfigError, match="'f'.*P1|P1.*'f'"):
+        build_cell_model(
+            conf.cell,
+            tmp_path / "c",
+            MPI.COMM_WORLD,
+            fields={"f": Field(function=f, values=None, source="config")},
+            V=V,
+        )
+
+
+def test_field_parameter_needs_its_field(tmp_path):
+    conf, geo, V = _fielded(tmp_path)
+    with pytest.raises(ConfigError, match="'f'"):
+        build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD, fields={}, V=V)
+
+
+def test_field_parameters_with_layers_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="layers"):
+        conf_with(
+            tmp_path,
+            parameters={"tau_close": {"field": "f"}},
+            layers={"method": "transmural"},
+        )
+
+
+def test_plain_parameters_keep_their_physics_hash(tmp_path):
+    """The slab template (plain float parameters) hashes as recorded before FieldRef existed."""
+    from beat.cli import main
+    from beat.cli.overrides import load_config, physics_hash
+
+    comm = MPI.COMM_WORLD
+    cfg = tmp_path / "config.toml"
+    assert main(["init", str(cfg), "--template", "slab"]) == 0  # collective, as `main` is
+    comm.barrier()
+    literal = "5996920b7ebf6b8bc33825f334d2f9e3bac32fe28f52d044bc560e25c6fc46da"
+    assert physics_hash(load_config(cfg, environ={})) == literal
+
+
+def test_a_field_parameter_dumps_as_a_table(tmp_path):
+    conf = conf_with(tmp_path, parameters={"tau_in": {"field": "f"}, "tau_out": 5.0})
+    assert conf.cell.model_dump(mode="json")["parameters"] == {
+        "tau_in": {"field": "f"},
+        "tau_out": 5.0,
+    }
+
+
+def test_the_runner_builds_field_parameters_from_the_geometry_file(tmp_path):
+    from test_cli_fields import _build
+
+    from beat.cli.runner import build_simulation
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    path = _build(tmp_path, "g", value=2.0)
+    data = minimal_config_dict(tmp_path) if comm.rank == 0 else None
+    comm.barrier()
+    data = comm.bcast(data, root=0)
+    data["geometry"] = {"type": "file", "path": str(path)}
+    data["cell"]["parameters"] = {"tau_close": {"field": "celltype"}}
+    data["stimulus"] = [{**data["stimulus"][0], "min": [0.0, 0.0, 0.0], "max": [0.0005] * 3}]
+    data["stimulus"][0]["amplitude"] = "50000 uA/cm**3"
+    conf = Config.model_validate(data)
+    sim = build_simulation(conf, comm)
+    idx = sim.cell.module["parameter_index"]("tau_close")
+    assert np.allclose(sim.ode.parameters[idx], 2.0)
+    assert sim.ode.parameters.ndim == 2

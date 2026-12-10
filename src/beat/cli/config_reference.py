@@ -38,7 +38,7 @@ SECTIONS: list[tuple[str, list[type[BaseModel]]]] = [
     ),
     ("[geometry.fibers]", [c.FromGeometryFibers, c.AxisFibers, c.IsotropicFibers]),
     ("[ep]", [c.EPConfig, c.ConductivityConfig]),
-    ("[cell]", [c.CellConfig, c.SteadyStateConfig, c.RegionConfig]),
+    ("[cell]", [c.CellConfig, c.FieldRef, c.SteadyStateConfig, c.RegionConfig]),
     ("[cell.layers]", [c.NoLayers, c.TransmuralLayers, c.CellMarkerLayers]),
     ("[[stimulus]]", [c.MarkerStimulus, c.BoxStimulus, c.RandomEndocardialStimulus]),
     ("[solver]", [c.SolverConfig]),

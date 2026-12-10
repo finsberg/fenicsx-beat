@@ -327,6 +327,14 @@ class RegionConfig(_Base):
     parameters: dict[str, float] = Field(default_factory=dict)
 
 
+class FieldRef(_Base):
+    """A parameter taken per node from the field of that name (`{field = "celltype"}`)."""
+
+    field: str = Field(
+        description="Name of the field (a `[fields.<name>]` table or the geometry's)",
+    )
+
+
 class CellConfig(_Base):
     ode_file: Path = Field(description="Path to the gotranx .ode cell model")
     scheme: str = Field(
@@ -340,7 +348,11 @@ class CellConfig(_Base):
         "schemes",
     )
     v_name: str = Field(default="v", description="Name of the transmembrane potential state")
-    parameters: dict[str, float] = Field(default_factory=dict)
+    parameters: dict[str, float | FieldRef] = Field(
+        default_factory=dict,
+        description="Parameter overrides: a number, or `{field = name}` to take it per node "
+        "from a P1 field (a categorical field's steady state is paced once per value)",
+    )
     steady_state: SteadyStateConfig | None = Field(
         default=None,
         description="If set, pre-pace a single cell to steady state before the tissue run",
@@ -371,6 +383,16 @@ class CellConfig(_Base):
             raise ValueError(
                 f"cell.stiff_states is only used by the hybrid_* schemes, not cell.scheme = "
                 f"{self.scheme!r}",
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_field_parameters(self) -> "CellConfig":
+        refs = sorted(p for p, v in self.parameters.items() if isinstance(v, FieldRef))
+        if refs and self.layers.method != "none":
+            raise ValueError(
+                f"cell.parameters {refs} are taken from fields, which cannot be combined with "
+                f"cell.layers.method = {self.layers.method!r}",
             )
         return self
 

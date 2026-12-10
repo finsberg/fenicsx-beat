@@ -4,9 +4,11 @@ import hashlib
 import json
 import logging
 import os
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from mpi4py import MPI
 
@@ -14,8 +16,11 @@ import dolfinx
 import numpy as np
 
 from ..utils import expand_layer, expand_layer_biv
-from .config import CellConfig, ConfigError, ms
+from .config import CellConfig, ConfigError, FieldRef, ms
 from .geometry import CLIGeometry, default_endo_markers, get_marker
+
+if TYPE_CHECKING:
+    from .fields import Field
 
 logger = logging.getLogger(__name__)
 
@@ -176,11 +181,118 @@ def _steady_state(
     return np.load(path)
 
 
+def _safe_name(name: str) -> str:
+    """``name`` as part of a file name: letters, digits, ``.``, ``-`` and ``_`` only."""
+    return re.sub(r"[^A-Za-z0-9.\-_]", "_", name)
+
+
+def _field_values_on(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> np.ndarray:
+    """The field's values at every dof of the ODE space ``V`` (ghosts included)."""
+    fs = field.function.function_space
+    element = fs.element.basix_element
+    if element.discontinuous or element.degree != 1 or fs.dofmap.index_map_bs != 1:
+        raise ConfigError(
+            f"field {name!r} is a cell parameter, which needs a scalar P1 field; "
+            f"it is of degree {element.degree}"
+            f"{', discontinuous' if element.discontinuous else ''}",
+        )
+    g = dolfinx.fem.Function(V)
+    g.interpolate(field.function)
+    return np.array(g.x.array, dtype=float)
+
+
+def _per_node(
+    cell: CellConfig,
+    module: dict,
+    fun: Callable,
+    refs: dict[str, str],
+    plain: dict[str, float],
+    cache_dir: Path,
+    comm: MPI.Intracomm,
+    fields: "Mapping[str, Field] | None",
+    V: dolfinx.fem.FunctionSpace | None,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Per-node ``(n, num_points)`` states and parameters (under the key 0, no markers)."""
+    if fields is None or V is None:
+        raise ConfigError(
+            f"cell.parameters {sorted(refs)} take fields: pass the fields and the ODE space",
+        )
+    for p in plain:
+        _index(module, "parameter", p)
+    for p in refs:
+        _index(module, "parameter", p)
+    used: dict[str, np.ndarray] = {}
+    for p, fname in refs.items():
+        if fname not in fields:
+            raise ConfigError(f"cell.parameters.{p} names the field {fname!r}, which is not given")
+        if fname not in used:
+            used[fname] = _field_values_on(fname, fields[fname], V)
+
+    base = module["init_parameter_values"](**plain)
+    imap = V.dofmap.index_map
+    num_points = imap.size_local + imap.num_ghosts
+    parameters = np.tile(np.asarray(base, dtype=float)[:, None], (1, num_points))
+    states0 = np.asarray(module["init_state_values"](), dtype=float)
+    states = np.tile(states0[:, None], (1, num_points))
+
+    categorical = [f for f in used if fields[f].values is not None]
+    for p, fname in refs.items():
+        parameters[_index(module, "parameter", p)] = used[fname]
+
+    if cell.steady_state is None:
+        return {0: states}, {0: parameters}
+
+    continuous = sorted(f for f in used if fields[f].values is None)
+    if continuous:
+        raise ConfigError(
+            f"cell.steady_state is paced once per value of a categorical field; "
+            f"field {continuous[0]!r} is continuous (it has no legend of values)",
+        )
+
+    # Snap each categorical field to its legend value, then find the combinations (collectively:
+    # every rank must pace the same set in the same order).
+    legends = {f: fields[f].values or {} for f in categorical}
+    snapped = np.zeros((num_points, len(categorical)))
+    for k, f in enumerate(categorical):
+        legend = np.array(sorted(legends[f].values()), dtype=float)
+        x = used[f]
+        snapped[:, k] = legend[np.argmin(np.abs(x[:, None] - legend[None, :]), axis=1)]
+    n_owned = V.dofmap.index_map.size_local
+    local = np.unique(snapped[:n_owned], axis=0)
+    gathered = np.concatenate(comm.allgather(local), axis=0)
+    combos = np.unique(gathered, axis=0)
+
+    for row in combos:
+        label = []
+        override = dict(plain)
+        for k, f in enumerate(categorical):
+            legend_names = sorted(n for n, v in legends[f].items() if v == row[k])
+            label.append(_safe_name(legend_names[0]))
+            for p, fname in refs.items():
+                if fname == f:
+                    override[p] = float(row[k])
+        params = module["init_parameter_values"](**override)
+        ss = _steady_state(cell, module, fun, states0, params, "_".join(label), cache_dir, comm)
+        at = np.all(snapped == row[None, :], axis=1)
+        states[:, at] = np.asarray(ss, dtype=float)[:, None]
+    return {0: states}, {0: parameters}
+
+
 def build_cell_model(
     cell: CellConfig,
     cache_dir: Path,
     comm: MPI.Intracomm = MPI.COMM_WORLD,
+    *,
+    fields: "Mapping[str, Field] | None" = None,
+    V: dolfinx.fem.FunctionSpace | None = None,
 ) -> CellModel:
+    """The cell model, with its initial states and parameters.
+
+    Parameters given as ``{field = name}`` are taken per node from ``fields[name]`` on the ODE
+    space ``V`` (a scalar P1 field); the model then holds one entry, key 0, of ``(n, num_points)``
+    arrays. With ``cell.steady_state`` each combination of the categorical fields' values is
+    paced once.
+    """
     module = load_module(cell, cache_dir, comm)
     if cell.scheme not in module:
         raise ConfigError(f"Generated module has no scheme function {cell.scheme!r}")
@@ -190,11 +302,25 @@ def build_cell_model(
         raise ConfigError(f"cell.v_name {cell.v_name!r} is not a state; states: {names}")
 
     region_ids = {name: i for i, name in enumerate(cell.region_names())}
+    refs = {p: v.field for p, v in cell.parameters.items() if isinstance(v, FieldRef)}
+    plain = {p: v for p, v in cell.parameters.items() if not isinstance(v, FieldRef)}
     init_states: dict[int, np.ndarray] = {}
     parameters: dict[int, np.ndarray] = {}
-    for name, rid in region_ids.items():
+    if refs:
+        init_states, parameters = _per_node(
+            cell,
+            module,
+            fun,
+            refs,
+            plain,
+            cache_dir,
+            comm,
+            fields,
+            V,
+        )
+    for name, rid in region_ids.items() if not refs else ():
         overrides = {
-            **cell.parameters,
+            **plain,
             **(cell.regions[name].parameters if name in cell.regions else {}),
         }
         for p in overrides:
