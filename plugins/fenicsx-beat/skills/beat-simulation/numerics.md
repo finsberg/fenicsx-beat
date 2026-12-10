@@ -51,6 +51,9 @@ PETSc's default, 1e-5, is too loose.
   and on coarse meshes it delays activation (Niederer et al. 2011, Section 6).
 - **Stiff states** (a few very fast gates) → `cell.scheme = "hybrid_rush_larsen_2"` (second order) with
   `cell.stiff_states`; the first-order `hybrid_rush_larsen` triggers the Strang order warning.
+- **Cell step cost** → `solver.ode.backend = "c"` steps the cell model with beat's compiled C code
+  (needs a C compiler; agrees with numpy to round-off, not physics), and `solver.ode.threads` > 1
+  adds OpenMP threads (needs `backend = "c"`; same result for any count). Not with `cell.stiff_states`.
 - **First-order scheme with Strang** → the CLI warns: Strang is only second order with a second-order
   cell scheme and theta 0.5.
 

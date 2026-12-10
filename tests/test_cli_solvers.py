@@ -226,3 +226,94 @@ def test_user_factorization_gets_mumps_unless_it_names_a_solver_type():
         }
     user = {"pc_type": "lu", "pc_factor_mat_solver_type": "petsc"}
     assert layer_petsc_options(LU, user)["pc_factor_mat_solver_type"] == "petsc"
+
+
+# --- the compiled C cell step -------------------------------------------------------------
+
+import shutil  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+import beat.c_backend  # noqa: E402
+
+requires_cc = pytest.mark.skipif(
+    shutil.which(beat.c_backend.default_compiler()) is None,
+    reason="no C compiler",
+)
+requires_openmp = pytest.mark.skipif(
+    shutil.which(beat.c_backend.default_compiler()) is None
+    or not beat.c_backend.openmp_available(),
+    reason="the C compiler does not support -fopenmp",
+)
+
+
+def _ode_run(tmp_path, backend, threads=1, scheme="rush_larsen_2", steps=20):
+    _, ode = assemble(
+        tmp_path / backend,
+        solver={"ode": {"type": "dolfin", "backend": backend, "threads": threads}},
+        cell={"scheme": scheme},
+    )
+    ode.v_ode.x.array[:] = np.linspace(-80.0, 20.0, ode.v_ode.x.array.size)
+    ode.pde_to_ode()
+    for i in range(steps):
+        ode.step(i * 0.1, 0.1)
+    return np.array(ode.full_values), ode
+
+
+@requires_cc
+def test_c_step_matches_numpy(tmp_path):
+    ref, _ = _ode_run(tmp_path, "numpy")
+    got, ode = _ode_run(tmp_path, "c")
+    assert type(ode._ode.fun).__name__ == "CScheme"
+    np.testing.assert_allclose(got, ref, rtol=1e-12)
+
+
+@requires_openmp
+def test_c_step_is_bit_for_bit_across_threads(tmp_path):
+    one, _ = _ode_run(tmp_path / "one", "c", threads=1)
+    two, _ = _ode_run(tmp_path / "two", "c", threads=2)
+    assert np.array_equal(one, two)
+
+
+def test_threads_need_the_c_backend_and_openmp(tmp_path, monkeypatch):
+    data = minimal_config_dict(tmp_path)
+    data["solver"]["ode"] = {"type": "dolfin", "backend": "numpy", "threads": 2}
+    with pytest.raises(ValueError, match="threads"):
+        Config.model_validate(data)
+    data["solver"]["ode"]["backend"] = "c"
+    conf = Config.model_validate(data)
+    monkeypatch.setattr(beat.c_backend, "openmp_available", lambda *a, **k: False)
+    monkeypatch.setattr(shutil, "which", lambda *a, **k: "/usr/bin/cc")
+
+    def no_geometry(*a, **k):
+        raise AssertionError("a geometry was built")
+
+    monkeypatch.setattr("beat.cli.runner.build_geometry", no_geometry)
+    with pytest.raises(ConfigError, match="threads"):
+        check_backends_available(conf.solver)
+
+
+def test_c_backend_without_a_compiler_is_refused(tmp_path, monkeypatch):
+    data = minimal_config_dict(tmp_path)
+    data["solver"]["ode"] = {"type": "dolfin", "backend": "c"}
+    conf = Config.model_validate(data)
+    monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+    with pytest.raises(ConfigError, match="backend = 'c'"):
+        check_backends_available(conf.solver)
+
+
+def test_c_backend_is_not_physics(tmp_path):
+    from beat.cli.overrides import physics_hash
+
+    base = Config.model_validate(minimal_config_dict(tmp_path))
+    data = minimal_config_dict(tmp_path)
+    data["solver"]["ode"] = {"type": "dolfin", "backend": "c", "threads": 2}
+    assert physics_hash(Config.model_validate(data)) == physics_hash(base)
+
+
+def test_c_backend_with_stiff_states_is_refused(tmp_path):
+    data = minimal_config_dict(tmp_path)
+    data["solver"]["ode"] = {"type": "dolfin", "backend": "c"}
+    data["cell"].update({"scheme": "hybrid_rush_larsen_2", "stiff_states": ["v"]})
+    with pytest.raises(ValueError, match="stiff_states"):
+        Config.model_validate(data)

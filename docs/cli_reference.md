@@ -297,7 +297,7 @@ A parameter taken per node from the field of that name (`{field = "celltype"}`).
 | `num_beats` | int (optional) | – | Run length in beats: end time = num_beats x BCL |
 | `BCL` | Quantity (optional) | – | Basic cycle length, only used for the run length (num_beats x BCL). It does not pace anything: set a [[stimulus]] period for that |
 | `pde` | ThetaPDE \| IrksomePDE | `ThetaPDE(type='theta', theta=0.5, linear_solver='iterative', lump_mass=False)` |  |
-| `ode` | DolfinODE \| IrksomeODE \| ExternalOperatorODE | `DolfinODE(type='dolfin')` |  |
+| `ode` | DolfinODE \| IrksomeODE \| ExternalOperatorODE | `DolfinODE(type='dolfin', backend='numpy', threads=1)` |  |
 | `petsc_options` | dict[str, str \| int \| float \| bool] | `{}` |  |
 
 ## `[solver.pde]`
@@ -328,6 +328,8 @@ A parameter taken per node from the field of that name (`{field = "celltype"}`).
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `type` | 'dolfin' | `'dolfin'` |  |
+| `backend` | 'numpy' \| 'c' | `'numpy'` | How the cell model is stepped: 'numpy' (the generated Python module) or 'c' (beat's compiled C step, needs a C compiler; not physics: the result agrees to round-off) |
+| `threads` | int | `1` | OpenMP threads of the C step (needs backend = 'c' and OpenMP); the result does not depend on the thread count |
 
 ### IrksomeODE (`irksome`)
 

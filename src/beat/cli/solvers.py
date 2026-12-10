@@ -2,6 +2,7 @@
 
 import importlib
 import logging
+import shutil
 from typing import Any, Mapping
 
 import dolfinx
@@ -11,8 +12,8 @@ from ..base_model import BaseModel
 from ..monodomain_model import MonodomainModel
 from ..odesolver import BaseDolfinODESolver, DolfinMultiODESolver, DolfinODESolver
 from ..telemetry import NullMonitor
-from .cellmodel import CellModel
-from .config import ConfigError, IrksomeODE, SolverConfig
+from .cellmodel import CellModel, c_step
+from .config import ConfigError, DolfinODE, IrksomeODE, SolverConfig
 from .stimulus import StimulusSet
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,20 @@ def check_backends_available(solver: SolverConfig) -> None:
         _require("irksome")
     if solver.ode.type == "external_operator":
         _require("dolfinx_external_operator")
+    if solver.ode.type == "dolfin" and solver.ode.backend == "c":
+        from .. import c_backend
+
+        compiler = c_backend.default_compiler()
+        if shutil.which(compiler) is None:
+            raise ConfigError(
+                f"solver.ode.backend = 'c' needs a C compiler, and {compiler!r} was not found: "
+                "install one, set $CC, or use backend = 'numpy'",
+            )
+        if solver.ode.threads > 1 and not c_backend.openmp_available(compiler):
+            raise ConfigError(
+                f"solver.ode.threads = {solver.ode.threads} needs OpenMP, which {compiler!r} "
+                "cannot build: use threads = 1",
+            )
 
 
 def _tableau(tableau: str, stages: int):
@@ -189,6 +204,9 @@ def build_ode(
     multi = markers is not None
     monitor = monitor or NullMonitor()
     kind = solver.ode.type
+    fun = cell.fun
+    if isinstance(solver.ode, DolfinODE) and solver.ode.backend == "c":
+        fun = c_step(cell, solver.ode.threads, pde.mesh.comm)
 
     if not multi:
         states, params = cell.init_states[0], cell.parameters[0]
@@ -202,7 +220,7 @@ def build_ode(
         )
         if kind == "dolfin":
             # DolfinODESolver broadcasts a per-state (num_states,) array itself.
-            return DolfinODESolver(fun=cell.fun, init_states=states, **common)
+            return DolfinODESolver(fun=fun, init_states=states, **common)
 
         # IrksomeODESolver/ExternalOperatorODESolver index init_states[i, :] directly and do
         # not broadcast a per-state scalar array themselves (unlike DolfinODESolver and the
@@ -235,7 +253,7 @@ def build_ode(
         monitor=monitor,
     )
     if kind == "dolfin":
-        return DolfinMultiODESolver(fun={i: cell.fun for i in ids}, **common)
+        return DolfinMultiODESolver(fun={i: fun for i in ids}, **common)
     if kind == "irksome":
         from ..irksome_odesolver import IrksomeMultiODESolver
 

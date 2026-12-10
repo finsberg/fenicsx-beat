@@ -582,6 +582,24 @@ PDEConfig = Annotated[
 
 class DolfinODE(_Base):
     type: Literal["dolfin"] = "dolfin"
+    backend: Literal["numpy", "c"] = Field(
+        default="numpy",
+        description="How the cell model is stepped: 'numpy' (the generated Python module) or "
+        "'c' (beat's compiled C step, needs a C compiler; not physics: the result agrees to "
+        "round-off)",
+    )
+    threads: int = Field(
+        default=1,
+        ge=1,
+        description="OpenMP threads of the C step (needs backend = 'c' and OpenMP); the result "
+        "does not depend on the thread count",
+    )
+
+    @model_validator(mode="after")
+    def _check_threads(self) -> "DolfinODE":
+        if self.threads > 1 and self.backend != "c":
+            raise ValueError(f"threads = {self.threads} needs backend = 'c', not {self.backend!r}")
+        return self
 
 
 class IrksomeODE(_Base):
@@ -815,6 +833,23 @@ class Config(_Base):
             raise ValueError(
                 f"cell.parameters {refs} are taken from fields, which needs "
                 f"solver.ode.type = 'dolfin', not {self.solver.ode.type!r}",
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_c_backend(self) -> "Config":
+        ode = self.solver.ode
+        if not (isinstance(ode, DolfinODE) and ode.backend == "c"):
+            return self
+        if self.cell.stiff_states:
+            raise ValueError(
+                "solver.ode.backend = 'c' does not support cell.stiff_states; "
+                "use backend = 'numpy'",
+            )
+        if not _is_gotranx_scheme(self.cell.scheme):
+            raise ValueError(
+                f"solver.ode.backend = 'c' needs a gotranx scheme, not "
+                f"cell.scheme = {self.cell.scheme!r}",
             )
         return self
 

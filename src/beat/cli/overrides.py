@@ -300,6 +300,9 @@ def physics_hash(conf: Config) -> str:
         data["solver"].pop("merge_half_steps", None)  # not in beat <= 0.13; hash the old way
     if not data["solver"]["pde"].get("lump_mass"):
         data["solver"]["pde"].pop("lump_mass", None)  # not in beat <= 0.15; hash the old way
+    # How the cell model is stepped is not physics (the result agrees to round-off)
+    for key in ("backend", "threads"):
+        data["solver"]["ode"].pop(key, None)
     if data["geometry"].get("type") != "folder":
         data["geometry"].pop("folder", None)
     if conf.geometry.type == "file":

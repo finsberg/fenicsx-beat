@@ -42,6 +42,8 @@ class CellModel:
     backend needs, as opposed to ``fun``'s discrete-time stepping scheme -- can regenerate from
     it without threading ``CellConfig``/``cache_dir`` through every solver-builder signature.
     """
+    scheme: str = ""
+    """``cell.scheme``, the scheme ``fun`` is; ``c_step`` compiles the same one."""
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -345,7 +347,31 @@ def build_cell_model(
         parameters=parameters,
         region_ids=region_ids,
         ode_file=cell.ode_file,
+        scheme=cell.scheme,
     )
+
+
+def c_step(cell: CellModel, threads: int, comm: MPI.Intracomm = MPI.COMM_WORLD) -> Callable:
+    """beat's compiled C step of the cell model's scheme, built when called.
+
+    The code is generated and compiled on rank 0 only, and cached by ``beat.c_backend``. It takes
+    the same arguments as ``cell.fun`` (2-D per-node parameters included).
+    """
+    import gotranx
+
+    from .. import c_backend
+
+    ode = gotranx.load_ode(cell.ode_file)
+    try:
+        return c_backend.from_ode(
+            ode,
+            scheme=cell.scheme,
+            openmp=threads > 1,
+            num_threads=threads if threads > 1 else None,
+            comm=comm,
+        )
+    except (RuntimeError, ValueError, KeyError) as e:
+        raise ConfigError(f"solver.ode.backend = 'c' could not build the cell step: {e}") from e
 
 
 def build_region_markers(
