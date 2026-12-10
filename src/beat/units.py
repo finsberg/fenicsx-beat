@@ -1,6 +1,6 @@
 import pint
 
-ureg: pint.UnitRegistry = pint.get_application_registry()  # type: ignore[assignment]
+ureg: pint.UnitRegistry = pint.get_application_registry()
 
 
 def to_quantity(value: float | pint.Quantity, unit: str) -> pint.Quantity:
