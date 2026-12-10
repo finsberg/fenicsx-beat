@@ -278,6 +278,7 @@ def _ode_run(tmp_path, backend, threads=1, scheme="rush_larsen_2", steps=20, cel
     for i in range(steps):
         ode.step(i * 0.1, 0.1)
     values = np.array(ode.full_values)
+    assert np.isfinite(values).all(), "the states blew up"
     assert not np.allclose(values, start), "the states did not move"
     return values, ode
 
@@ -315,6 +316,7 @@ def test_c_step_matches_numpy_in_every_region(tmp_path):
     ref, _ = _ode_run(tmp_path, "numpy", cell=layers)
     got, ode = _ode_run(tmp_path, "c", cell=layers)
     assert isinstance(ode, beat.odesolver.DolfinMultiODESolver)
+    assert all(type(f).__name__ == "CScheme" for f in ode.fun.values())
     np.testing.assert_allclose(got, ref, rtol=1e-12)
 
 
