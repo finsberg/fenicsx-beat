@@ -278,7 +278,8 @@ def _per_node(
         override = dict(plain)
         for k, f in enumerate(categorical):
             legend_names = sorted(n for n, v in legends[f].items() if v == row[k])
-            label.append(_safe_name(legend_names[0]))
+            # <field>-<legend name>: a category never shares a stem with a region's cache
+            label.append(f"{_safe_name(f)}-{_safe_name(legend_names[0])}")
             for p, fname in refs.items():
                 if fname == f:
                     override[p] = float(row[k])

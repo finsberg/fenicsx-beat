@@ -300,9 +300,9 @@ def test_two_valued_field_gives_two_steady_states(tmp_path):
     model = build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD, fields={"f": field}, V=V)
     files = sorted(p.name for p in (tmp_path / "c" / "init_states").glob("*.npy"))
     assert len(files) == 2
-    assert files[0].startswith("high_") and files[1].startswith("low_")
-    low = np.load(next((tmp_path / "c" / "init_states").glob("low_*.npy")))
-    high = np.load(next((tmp_path / "c" / "init_states").glob("high_*.npy")))
+    assert files[0].startswith("f-high_") and files[1].startswith("f-low_")
+    low = np.load(next((tmp_path / "c" / "init_states").glob("f-low_*.npy")))
+    high = np.load(next((tmp_path / "c" / "init_states").glob("f-high_*.npy")))
     assert not np.allclose(low, high)
     x = field.function.x.array
     s = model.init_states[0]
@@ -324,9 +324,9 @@ def test_categories_are_gathered_across_ranks(tmp_path):
     model = build_cell_model(conf.cell, tmp_path / "c", comm, fields={"f": field}, V=V)
     comm.barrier()
     names = sorted(p.name.split("_")[0] for p in (tmp_path / "c" / "init_states").glob("*.npy"))
-    assert names == ["high", "low"]
-    low = np.load(next((tmp_path / "c" / "init_states").glob("low_*.npy")))
-    high = np.load(next((tmp_path / "c" / "init_states").glob("high_*.npy")))
+    assert names == ["f-high", "f-low"]
+    low = np.load(next((tmp_path / "c" / "init_states").glob("f-low_*.npy")))
+    high = np.load(next((tmp_path / "c" / "init_states").glob("f-high_*.npy")))
     x = f.x.array
     assert np.allclose(model.init_states[0][:, x == 1.0], high[:, None])
     assert np.allclose(model.init_states[0][:, x == 0.0], low[:, None])

@@ -115,8 +115,9 @@ G_Kr = { field = "celltype" }
 
 A cell parameter given as `{field = "<name>"}` is taken per node from a P1 field, in the
 parameter's own unit. A field with a `values` legend is categorical: a value outside the legend
-refuses the run, and `cell.steady_state` paces one cell per category, each cached on its own under
-`init_states/`. A continuous field (no legend) cannot be combined with `steady_state`. Per-node
+refuses the run, and `cell.steady_state` paces one cell per category, each cached on its own as
+`init_states/<field>-<legend name>_<hash>.npy` (with two categorical fields,
+`<field>-<name>_<field>-<name>_<hash>.npy`). A continuous field (no legend) cannot be combined with `steady_state`. Per-node
 parameters need the dolfin ODE solver and cannot be combined with `cell.layers`.
 
 ## Commands
@@ -327,7 +328,7 @@ output/
   run.json                 # versions, n_ranks, start/end wall time, status: running/finished/failed; the calibrated conductivities (S/m) under "conductivity", which `beat post` reads
   output.log               # log file (output_all_cpus.log too when running on >1 rank)
   cell_model_<hash>.py      # gotranx-generated code for cell.ode_file (hash: file contents + scheme + stiff_states); kept by --overwrite
-  init_states/<region>_<hash>.npy   # cached single-cell steady state (only if cell.steady_state is set); kept by --overwrite
+  init_states/<region>_<hash>.npy   # cached single-cell steady state (only if cell.steady_state is set; <field>-<legend name> in place of <region> for a categorical field); kept by --overwrite
   calibration/<hash>.json   # cached calibrated conductivities (only with ep.conductivity.calibrate); kept by --overwrite
   results.h5               # io4dolfinx: v (+ output.fields), every output.save_every
   restart.h5                # io4dolfinx: v and every ODE state, every output.checkpoint_every and at the end
