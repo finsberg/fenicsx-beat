@@ -278,12 +278,13 @@ def build_simulation(
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
     wanted = sorted({v.field for v in conf.cell.parameters.values() if isinstance(v, FieldRef)})
     fields = {name: lookup_field(name, conf, geo, comm) for name in wanted}
+    V_ode = ode_space(geo.mesh)
     cell = build_cell_model(
         conf.cell,
         conf.output.folder,
         comm,
         fields=fields,
-        V=ode_space(geo.mesh) if fields else None,
+        V=V_ode if fields else None,
     )
     for name in conf.output.fields:
         state_index(cell, name)
@@ -293,7 +294,6 @@ def build_simulation(
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
     pde: Any = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
-    V_ode = ode_space(geo.mesh)
     markers = build_region_markers(conf.cell, geo, V_ode)
     ode = build_ode(conf.solver, cell, markers, pde, time, monitor=monitor)
     # SolverConfig's validator always resolves merge_half_steps to a bool

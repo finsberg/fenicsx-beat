@@ -809,6 +809,16 @@ class Config(_Base):
     )
 
     @model_validator(mode="after")
+    def _check_field_parameters_backend(self) -> "Config":
+        refs = sorted(p for p, v in self.cell.parameters.items() if isinstance(v, FieldRef))
+        if refs and self.solver.ode.type != "dolfin":
+            raise ValueError(
+                f"cell.parameters {refs} are taken from fields, which needs "
+                f"solver.ode.type = 'dolfin', not {self.solver.ode.type!r}",
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_times(self) -> "Config":
         if self.output.save_every < self.solver.dt:
             raise ValueError("output.save_every must be >= solver.dt")

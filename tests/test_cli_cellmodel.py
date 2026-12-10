@@ -294,7 +294,6 @@ def test_continuous_field_parameter_is_per_node(tmp_path):
     assert model.init_states[0].shape == (2, field.function.x.array.size)
 
 
-@pytest.mark.skip_in_parallel
 def test_two_valued_field_gives_two_steady_states(tmp_path):
     conf, geo, V = _fielded(tmp_path, "v_gate", steady_state=SS)
     field = _field(V, lambda x: np.where(x[0] > 0.5, 1.0, 0.0), LEGEND)
@@ -410,3 +409,11 @@ def test_the_runner_builds_field_parameters_from_the_geometry_file(tmp_path):
     idx = sim.cell.module["parameter_index"]("tau_close")
     assert np.allclose(sim.ode.parameters[idx], 2.0)
     assert sim.ode.parameters.ndim == 2
+
+
+def test_field_parameters_need_the_dolfin_ode_solver(tmp_path):
+    data = minimal_config_dict(tmp_path)
+    data["cell"]["parameters"] = {"tau_close": {"field": "f"}}
+    data["solver"]["ode"] = {"type": "irksome"}
+    with pytest.raises(ValueError, match="dolfin"):
+        Config.model_validate(data)

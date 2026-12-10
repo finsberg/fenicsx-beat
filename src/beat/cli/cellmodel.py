@@ -191,10 +191,12 @@ def _field_values_on(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) ->
     fs = field.function.function_space
     element = fs.element.basix_element
     if element.discontinuous or element.degree != 1 or fs.dofmap.index_map_bs != 1:
+        bs = fs.dofmap.index_map_bs
+        shape = f"a vector (block size {bs})" if bs != 1 else "scalar"
+        kind = "discontinuous" if element.discontinuous else "continuous"
         raise ConfigError(
             f"field {name!r} is a cell parameter, which needs a scalar P1 field; "
-            f"it is of degree {element.degree}"
-            f"{', discontinuous' if element.discontinuous else ''}",
+            f"it is {shape}, {kind}, of degree {element.degree}",
         )
     g = dolfinx.fem.Function(V)
     g.interpolate(field.function)
@@ -236,6 +238,10 @@ def _per_node(
     states = np.tile(states0[:, None], (1, num_points))
 
     categorical = [f for f in used if fields[f].values is not None]
+    # A categorical field is its legend value exactly, the value that is paced.
+    for f in categorical:
+        legend = np.array(sorted((fields[f].values or {}).values()), dtype=float)
+        used[f] = legend[np.argmin(np.abs(used[f][:, None] - legend[None, :]), axis=1)]
     for p, fname in refs.items():
         parameters[_index(module, "parameter", p)] = used[fname]
 
@@ -249,14 +255,11 @@ def _per_node(
             f"field {continuous[0]!r} is continuous (it has no legend of values)",
         )
 
-    # Snap each categorical field to its legend value, then find the combinations (collectively:
-    # every rank must pace the same set in the same order).
+    # Find the combinations (collectively: every rank must pace the same set in the same order).
     legends = {f: fields[f].values or {} for f in categorical}
     snapped = np.zeros((num_points, len(categorical)))
     for k, f in enumerate(categorical):
-        legend = np.array(sorted(legends[f].values()), dtype=float)
-        x = used[f]
-        snapped[:, k] = legend[np.argmin(np.abs(x[:, None] - legend[None, :]), axis=1)]
+        snapped[:, k] = used[f]
     n_owned = V.dofmap.index_map.size_local
     local = np.unique(snapped[:n_owned], axis=0)
     gathered = np.concatenate(comm.allgather(local), axis=0)
@@ -318,19 +321,20 @@ def build_cell_model(
             fields,
             V,
         )
-    for name, rid in region_ids.items() if not refs else ():
-        overrides = {
-            **plain,
-            **(cell.regions[name].parameters if name in cell.regions else {}),
-        }
-        for p in overrides:
-            _index(module, "parameter", p)  # raises ConfigError for unknown names
-        params = module["init_parameter_values"](**overrides)
-        states = module["init_state_values"]()
-        if cell.steady_state is not None:
-            states = _steady_state(cell, module, fun, states, params, name, cache_dir, comm)
-        init_states[rid] = states
-        parameters[rid] = params
+    else:
+        for name, rid in region_ids.items():
+            overrides = {
+                **plain,
+                **(cell.regions[name].parameters if name in cell.regions else {}),
+            }
+            for p in overrides:
+                _index(module, "parameter", p)  # raises ConfigError for unknown names
+            params = module["init_parameter_values"](**overrides)
+            states = module["init_state_values"]()
+            if cell.steady_state is not None:
+                states = _steady_state(cell, module, fun, states, params, name, cache_dir, comm)
+            init_states[rid] = states
+            parameters[rid] = params
 
     return CellModel(
         module=module,
