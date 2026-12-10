@@ -4,7 +4,7 @@ Notable changes to fenicsx-beat. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). It starts after 0.16.1; earlier
 releases are not listed.
 
-## Unreleased
+## 0.17.1 (2026-12-09)
 
 ### Added
 
