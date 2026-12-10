@@ -137,7 +137,7 @@ by every subcommand, either before or after the subcommand name: `beat -v run co
 | Command | Behaviour |
 |---|---|
 | `beat init [config.toml] [--template NAME] [--force]` | Write a starter config from a template (default: `slab`); `--force` overwrites existing files. |
-| `beat validate-config config.toml` | Parse + validate + print the resolved config. Builds nothing (no mesh, no MPI-collective work). |
+| `beat validate-config config.toml` | Parse + validate + print the resolved config, and check that its input files exist (`cell.ode_file`, a file geometry's `path` or `recipe`, each `[fields.*]` `file`, `postprocess.ecg.file`). Builds nothing (no mesh, no MPI-collective work). |
 | `beat geometry config.toml` | Generate (or load) the geometry and stop. For a generated type the mesh is cached in `geometry.folder/<hash>/` and reused across the other commands and reruns. |
 | `beat run config.toml [--restart] [--overwrite] [--no-prepare] [--output-folder P] [--petsc-options "..."]` | Run the simulation. |
 | `beat post config.toml [--output-folder P]` | Activation times, the pseudo-ECG (with `[postprocess.ecg]`, see [Pseudo-ECG](#pseudo-ecg)), VTX conversion and visualizations from `results.h5`. |

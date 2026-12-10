@@ -1,4 +1,5 @@
 import logging
+import re
 import signal
 from contextlib import contextmanager
 
@@ -303,3 +304,38 @@ def test_post_does_not_build(tmp_path):
     with pytest.raises(ConfigError, match=r"slab\.h5.*slab\.toml.*beat geometry"):
         run_post(conf, comm)
     assert not conf.geometry.path.exists()
+
+
+# --- validate-config refuses missing input files ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sets, match",
+    [
+        (['geometry={type="file", path="none.h5"}'], r"none\.h5.*sets no recipe"),
+        (
+            ['geometry={type="file", path="none.h5", recipe="none.toml"}'],
+            r"none\.h5.*none\.toml",
+        ),
+        (
+            ['fields.f={file="none.h5", name="f", element="P_1", unit=""}'],
+            r"fields\.f\.file.*none\.h5",
+        ),
+        (['postprocess.ecg={file="none.csv"}'], r"postprocess\.ecg\.file.*none\.csv"),
+    ],
+)
+def test_validate_config_refuses_missing_input_files(cfg, caplog, sets, match):
+    argv = ["validate-config", str(cfg)]
+    for s in sets:
+        argv += ["--set", s]
+    assert main(argv) == 1
+    assert re.search(match, caplog.text)
+
+
+def test_validate_config_accepts_a_recipe_without_its_file(cfg, tmp_path):
+    """A missing geometry file is fine when its recipe exists: `beat geometry` builds it."""
+    if MPI.COMM_WORLD.rank == 0:
+        (tmp_path / "slab.toml").write_text("[generator]\n")
+    MPI.COMM_WORLD.barrier()
+    argv = ["validate-config", str(cfg), "--set"]
+    assert main([*argv, 'geometry={type="file", path="slab.h5", recipe="slab.toml"}']) == 0

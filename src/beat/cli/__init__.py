@@ -9,11 +9,14 @@ import logging
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from mpi4py import MPI
 
 from .log import setup_logging
+
+if TYPE_CHECKING:
+    from .config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -208,9 +211,8 @@ def _dispatch(args: dict, comm) -> None:
         petsc_options=args.get("petsc_options"),
     )
     if command == "validate-config":
-        # Cheap existence check (no dolfinx/codegen); `run` checks it again in load_module.
-        if not conf.cell.ode_file.is_file():
-            raise ConfigError(f"cell.ode_file {conf.cell.ode_file} does not exist")
+        # Cheap existence checks (no dolfinx/codegen); `run` and `post` check them again.
+        _check_paths_exist(conf)
         from .config import config_warnings
 
         for warning in config_warnings(conf):
@@ -253,6 +255,34 @@ def _dispatch(args: dict, comm) -> None:
         run_post(conf, comm=comm)
     else:  # pragma: no cover - argparse restricts choices
         raise ConfigError(f"Unknown command {command}")
+
+
+def _check_paths_exist(conf: "Config") -> None:
+    """Refuse (``ConfigError``) a config whose input files are missing: the cell model, a
+    `type = "file"` geometry's file or recipe (one of them), each `[fields.*]` file and
+    `postprocess.ecg.file`."""
+    from .config import ConfigError
+
+    if not conf.cell.ode_file.is_file():
+        raise ConfigError(f"cell.ode_file {conf.cell.ode_file} does not exist")
+    geometry = conf.geometry
+    if geometry.type == "file" and not geometry.path.is_file():
+        if geometry.recipe is None:
+            raise ConfigError(
+                f"Geometry file {geometry.path} does not exist, and [geometry] sets no recipe to "
+                "build it from: make the file, or set `recipe` and run `beat geometry`",
+            )
+        if not geometry.recipe.is_file():
+            raise ConfigError(
+                f"Neither geometry.path {geometry.path} nor geometry.recipe {geometry.recipe} "
+                "exists",
+            )
+    for name, field in conf.fields.items():
+        if not field.file.is_file():
+            raise ConfigError(f"fields.{name}.file {field.file} does not exist")
+    ecg = conf.postprocess.ecg
+    if ecg is not None and ecg.file is not None and not ecg.file.is_file():
+        raise ConfigError(f"postprocess.ecg.file {ecg.file} does not exist")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
