@@ -572,7 +572,6 @@ def test_electrodes_from_a_csv_without_header_with_names(finished, tmp_path):
 @pytest.mark.postprocess
 def test_electrodes_from_the_geometry_file(tmp_path):
     import cardiac_geometries as cg
-    import toml
     from test_cli_geometry import file_cfg, write_recipe
 
     comm = MPI.COMM_WORLD
@@ -599,7 +598,8 @@ def test_electrodes_from_the_geometry_file(tmp_path):
     header, rows = _post_ecg(conf)  # no electrodes in the config: the geometry file's
     assert header == ["time", "E1", "E2", "RL"]
     np.testing.assert_allclose(rows, inline, rtol=1e-12)
-    del toml
+    with pytest.warns(UserWarning, match="ignored"):
+        _post_ecg(conf, unit="mm")
 
 
 @pytest.mark.postprocess
@@ -628,3 +628,27 @@ def test_the_electrodes_file_is_resolved_against_the_config(tmp_path):
     MPI.COMM_WORLD.barrier()
     conf = load_config(path, environ={})
     assert conf.postprocess.ecg.file == (tmp_path / "el.csv").resolve()
+
+
+@pytest.mark.postprocess
+def test_a_nonzero_z_on_a_2d_mesh_is_refused(finished, tmp_path):
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    file = _write_csv_file(tmp_path / "el.csv", {"E1": [2.0, 0.5, 1.0]})
+    finished.postprocess.ecg = ECGConfig(file=file)
+    with pytest.raises(ConfigError, match="2-D mesh takes z = 0"):
+        run_post(finished, MPI.COMM_WORLD)
+
+
+@pytest.mark.postprocess
+def test_electrodes_file_errors_are_config_errors(finished, tmp_path):
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    bad = tmp_path / "bad.csv"
+    if MPI.COMM_WORLD.rank == 0:
+        bad.write_text("a,b,c\nE1,1,2\n")
+    MPI.COMM_WORLD.barrier()
+    finished.postprocess.ecg = ECGConfig(file=bad)
+    with pytest.raises(ConfigError, match="postprocess.ecg.file"):
+        run_post(finished, MPI.COMM_WORLD)
+    finished.postprocess.ecg = ECGConfig(file=tmp_path / "missing.csv")
+    with pytest.raises(ConfigError, match="postprocess.ecg.file"):
+        run_post(finished, MPI.COMM_WORLD)

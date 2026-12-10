@@ -9,6 +9,7 @@ writes everything this module produces into ``<output.folder>/post/``, so that a
 import csv
 import json
 import logging
+import warnings
 from pathlib import Path
 from typing import Any, Callable
 
@@ -222,6 +223,13 @@ def _electrodes(
     else:
         found = geo.electrodes
         scale = 1.0
+        if ecg.unit is not None and found:
+            warnings.warn(
+                f"postprocess.ecg.unit = {ecg.unit!r} is ignored: the geometry file's "
+                f"electrodes are in the geometry's unit ({unit!r})",
+                UserWarning,
+                stacklevel=2,
+            )
         where = "the geometry file's electrodes"
         if not found:
             raise ConfigError(
@@ -235,7 +243,7 @@ def _electrodes(
             if np.any(p[gdim:] != 0.0):
                 raise ConfigError(
                     f"{where}: the mesh is {gdim}-dimensional, but {name} has the coordinates "
-                    f"{list(pos)}",
+                    f"{list(pos)} (a 2-D mesh takes z = 0)",
                 )
             p = p[:gdim]
         out[name] = p

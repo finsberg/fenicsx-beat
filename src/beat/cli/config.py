@@ -905,6 +905,21 @@ class Config(_Base):
     )
 
     @model_validator(mode="after")
+    def _check_ecg_electrodes(self) -> "Config":
+        ecg = self.postprocess.ecg
+        if (
+            ecg is not None
+            and ecg.electrodes is None
+            and ecg.file is None
+            and self.geometry.type != "file"
+        ):
+            raise ValueError(
+                "postprocess.ecg has no electrodes: give postprocess.ecg.electrodes or "
+                "postprocess.ecg.file (this geometry has no file with electrodes of its own)",
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_field_parameters_backend(self) -> "Config":
         refs = sorted(p for p, v in self.cell.parameters.items() if isinstance(v, FieldRef))
         if refs and self.solver.ode.type != "dolfin":

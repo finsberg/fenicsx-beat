@@ -244,6 +244,7 @@ def _load_with_postprocess(tmp_path, postprocess, sets=()):
 @pytest.mark.parametrize(
     "ecg, match",
     [
+        ({}, "electrodes.*file"),
         ({"electrodes": {}}, "electrodes"),
         ({"electrodes": {"E": [1.0]}}, "electrodes"),
         ({"electrodes": {"E": [1.0, 2.0]}, "unit": "ms"}, "unit"),
