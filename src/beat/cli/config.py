@@ -769,15 +769,31 @@ class OutputConfig(_Base):
 
 
 class ECGConfig(_Base):
-    electrodes: dict[str, list[float]] = Field(
+    electrodes: dict[str, list[float]] | None = Field(
+        default=None,
         min_length=1,
         description="Electrode name -> position (2 or 3 numbers), in `unit`. Lead systems "
-        "look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6)",
+        "look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6). Give exactly one of "
+        "`electrodes` and `file`; with neither, the geometry file's electrodes are used",
+    )
+    file: Path | None = Field(
+        default=None,
+        description="A CSV file of electrodes (`name,x,y,z` header, or no header with `names`), "
+        "three coordinates each in `unit`, relative to the config",
+    )
+    names: list[str] | None = Field(
+        default=None,
+        description="The electrode names of a header-less `file`, one per row",
     )
     unit: str | None = Field(
         default=None,
-        description="Length unit of the electrode positions; default the mesh unit (the file's "
-        'for type = "file", else geometry.unit)',
+        description="Length unit of the electrode positions (of `electrodes` or `file`); "
+        'default the mesh unit (the file\'s for type = "file", else geometry.unit)',
+    )
+    conductivity: Literal["run", "identity"] = Field(
+        default="run",
+        description="The conductivity of the recovery: run = the run's (its fibres and "
+        "conductivities), identity = the unit tensor with C_m = 1 (a scaled potential)",
     )
     leads: Literal["none", "twelve-lead"] = Field(
         default="none",
@@ -806,13 +822,23 @@ class ECGConfig(_Base):
 
     @field_validator("electrodes")
     @classmethod
-    def _positions(cls, v: dict[str, list[float]]) -> dict[str, list[float]]:
+    def _positions(cls, v: dict[str, list[float]] | None) -> dict[str, list[float]] | None:
+        if v is None:
+            return v
         for name, pos in v.items():
             if len(pos) not in (2, 3):
                 raise ValueError(
                     f"postprocess.ecg.electrodes.{name} must have 2 or 3 numbers, got {len(pos)}",
                 )
         return v
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "ECGConfig":
+        if self.electrodes is not None and self.file is not None:
+            raise ValueError("postprocess.ecg: give either electrodes or file, not both")
+        if self.names is not None and self.file is None:
+            raise ValueError("postprocess.ecg.names only goes with postprocess.ecg.file")
+        return self
 
     @model_validator(mode="after")
     def _position_needs_leads(self) -> "ECGConfig":

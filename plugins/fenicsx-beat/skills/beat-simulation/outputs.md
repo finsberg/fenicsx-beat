@@ -25,6 +25,12 @@ mesh unit: the file's for `type = "file"`, else `geometry.unit`) and must lie ou
 [`scripts/electrodes_to_toml.py`](https://github.com/finsberg/fenicsx-beat/blob/main/scripts/electrodes_to_toml.py)
 converts it to the `[postprocess.ecg.electrodes]` table.
 
+The electrodes come from exactly one of the inline `[postprocess.ecg.electrodes]` table, a
+`postprocess.ecg.file` (CSV with a `name,x,y,z` header, or header-less with
+`postprocess.ecg.names`; three coordinates in `postprocess.ecg.unit`), or, with neither, the
+geometry file's own electrodes. `postprocess.ecg.conductivity = "identity"` recovers with the unit
+tensor and `C_m = 1` (a scaled potential) instead of the run's conductivity (`"run"`, the default).
+
 ## How often to save
 
 Ask, and explain the trade-off:

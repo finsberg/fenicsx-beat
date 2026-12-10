@@ -188,6 +188,8 @@ def load_config(
             conf.geometry.recipe = _resolve(base, conf.geometry.recipe)
     for field in conf.fields.values():
         field.file = _resolve(base, field.file)
+    if conf.postprocess.ecg is not None and conf.postprocess.ecg.file is not None:
+        conf.postprocess.ecg.file = _resolve(base, conf.postprocess.ecg.file)
     conf.output.folder = _resolve(base, conf.output.folder)
     if output_folder is not None:
         conf.output.folder = Path(output_folder).resolve()

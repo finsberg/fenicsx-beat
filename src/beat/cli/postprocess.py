@@ -140,17 +140,8 @@ def _ecg_setup(
     if ecg is None:
         return None
     unit = mesh_unit(conf, geo)
-    scale = float(ureg.Quantity(1, ecg.unit or unit).to(unit).magnitude)
     gdim = geo.mesh.geometry.dim
-    wrong = [name for name, pos in ecg.electrodes.items() if len(pos) != gdim]
-    if wrong:
-        raise ConfigError(
-            f"postprocess.ecg.electrodes: the mesh is {gdim}-dimensional, but "
-            + ", ".join(f"{name} has {len(ecg.electrodes[name])} coordinates" for name in wrong),
-        )
-    electrodes = {
-        name: np.asarray(pos, dtype=float) * scale for name, pos in ecg.electrodes.items()
-    }
+    electrodes = _electrodes(conf, ecg, geo, unit, gdim)
 
     system: LeadSystem | None = None
     points: dict[str, np.ndarray] = electrodes
@@ -174,18 +165,81 @@ def _ecg_setup(
             "the mesh; the potential there is a near-field value, not a body-surface one.",
         )
 
-    recovery = ECGRecovery(
-        v=v,
-        sigma_b=ecg.sigma_b,
-        C_m=conf.ep.C_m.to(f"uF/{unit}**2").magnitude,
-        M=build_conductivity(
-            conf.ep,
-            geo,
-            conf.geometry.fibers,
-            _run_conductivities(conf, geo.mesh.comm),
-        ),
-    )
+    if ecg.conductivity == "identity":
+        recovery = ECGRecovery(v=v, sigma_b=ecg.sigma_b, C_m=1, M=1)
+    else:
+        recovery = ECGRecovery(
+            v=v,
+            sigma_b=ecg.sigma_b,
+            C_m=conf.ep.C_m.to(f"uF/{unit}**2").magnitude,
+            M=build_conductivity(
+                conf.ep,
+                geo,
+                conf.geometry.fibers,
+                _run_conductivities(conf, geo.mesh.comm),
+            ),
+        )
     return ElectrodePotentials(recovery, points), system, list(electrodes)
+
+
+def _electrodes(
+    conf: Config,
+    ecg: Any,
+    geo: CLIGeometry,
+    unit: str,
+    gdim: int,
+) -> dict[str, np.ndarray]:
+    """The electrodes in the mesh unit, from the inline table, ``file`` or the geometry file.
+
+    The file and geometry forms have three coordinates each (cardiac-geometriesx's rules); on a
+    2-D mesh the third must be 0 and is dropped.
+    """
+    if ecg.electrodes is not None:
+        wrong = [name for name, pos in ecg.electrodes.items() if len(pos) != gdim]
+        if wrong:
+            raise ConfigError(
+                f"postprocess.ecg.electrodes: the mesh is {gdim}-dimensional, but "
+                + ", ".join(
+                    f"{name} has {len(ecg.electrodes[name])} coordinates" for name in wrong
+                ),
+            )
+        scale = float(ureg.Quantity(1, ecg.unit or unit).to(unit).magnitude)
+        return {name: np.asarray(p, dtype=float) * scale for name, p in ecg.electrodes.items()}
+
+    if ecg.file is not None:
+        from cardiac_geometries.electrodes import read_electrodes
+
+        source = ecg.unit or unit
+        spec: dict[str, Any] = {"file": str(ecg.file)}
+        if ecg.names is not None:
+            spec["names"] = ecg.names
+        try:
+            found = read_electrodes(spec, ecg.file.parent, source)
+        except ValueError as e:
+            raise ConfigError(f"postprocess.ecg.file: {e}") from e
+        scale = float(ureg.Quantity(1, source).to(unit).magnitude)
+        where = "postprocess.ecg.file"
+    else:
+        found = geo.electrodes
+        scale = 1.0
+        where = "the geometry file's electrodes"
+        if not found:
+            raise ConfigError(
+                "postprocess.ecg has no electrodes: give them in postprocess.ecg.electrodes, "
+                "in a postprocess.ecg.file, or in the geometry file (which has none)",
+            )
+    out: dict[str, np.ndarray] = {}
+    for name, pos in found.items():
+        p = np.asarray(pos, dtype=float) * scale
+        if gdim < len(p):
+            if np.any(p[gdim:] != 0.0):
+                raise ConfigError(
+                    f"{where}: the mesh is {gdim}-dimensional, but {name} has the coordinates "
+                    f"{list(pos)}",
+                )
+            p = p[:gdim]
+        out[name] = p
+    return out
 
 
 def _inside_mesh(mesh: dolfinx.mesh.Mesh, points: dict[str, np.ndarray]) -> list[str]:

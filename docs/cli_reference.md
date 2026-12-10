@@ -410,8 +410,11 @@ inside it.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `electrodes` | dict[str, list[float]] | **required** | Electrode name -> position (2 or 3 numbers), in `unit`. Lead systems look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6) |
-| `unit` | str (optional) | – | Length unit of the electrode positions; default the mesh unit (the file's for type = "file", else geometry.unit) |
+| `electrodes` | dict[str, list[float]] (optional) | – | Electrode name -> position (2 or 3 numbers), in `unit`. Lead systems look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6). Give exactly one of `electrodes` and `file`; with neither, the geometry file's electrodes are used |
+| `file` | path (optional) | – | A CSV file of electrodes (`name,x,y,z` header, or no header with `names`), three coordinates each in `unit`, relative to the config |
+| `names` | list[str] (optional) | – | The electrode names of a header-less `file`, one per row |
+| `unit` | str (optional) | – | Length unit of the electrode positions (of `electrodes` or `file`); default the mesh unit (the file's for type = "file", else geometry.unit) |
+| `conductivity` | 'run' \| 'identity' | `'run'` | The conductivity of the recovery: run = the run's (its fibres and conductivities), identity = the unit tensor with C_m = 1 (a scaled potential) |
 | `leads` | 'none' \| 'twelve-lead' | `'none'` | Derived lead system written to ecg_leads.csv: none or twelve-lead |
 | `reference` | 'potential' \| 'position' | `'potential'` | How the leads' reference points are formed: potential = Wilson terminal from the potentials, position = potentials evaluated at the derived points (needs leads = twelve-lead) |
 | `sigma_b` | float | `1.0` | Bath conductivity |
