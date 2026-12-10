@@ -32,7 +32,11 @@ releases are not listed.
   to the wanted conduction velocities with `calibrate_conductivities` on a slab of cubes of the
   mesh's mean edge length. The result is cached in `<output.folder>/calibration/<hash>.json`
   (kept by `--overwrite`) and recorded in `run.json` in S/m, from which `beat post` reads it (it
-  never calibrates). It is refused beside `preset` or `sigma_*`.
+  never calibrates). It is refused beside `preset` or `sigma_*`. The slab shares the run's `dx`,
+  `dt`, `C_m`, `chi`, cell model and scheme, and is otherwise beat's default (3-D, Strang, theta =
+  0.5, consistent mass); a run that differs there gets a warning naming each difference.
+- `beat validate-config` also refuses a missing geometry file (unless its recipe exists), fields
+  file or ECG electrode file.
 - `[postprocess.ecg]` takes `conductivity = "run"` (default) or `"identity"` (the unit tensor, a
   scaled potential), and its electrodes from the inline table, from a `file` (CSV, with optional
   `names`; its `unit`, by default the mesh unit, must be m, cm or mm) or from the geometry's own
