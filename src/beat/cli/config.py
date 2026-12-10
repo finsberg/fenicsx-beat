@@ -906,16 +906,19 @@ class Config(_Base):
 
     @model_validator(mode="after")
     def _check_ecg_electrodes(self) -> "Config":
+        # A "file" or "folder" geometry is a cardiac-geometriesx geometry, which may carry
+        # electrodes: whether it does is only known when it is read (`beat post` refuses then).
         ecg = self.postprocess.ecg
         if (
             ecg is not None
             and ecg.electrodes is None
             and ecg.file is None
-            and self.geometry.type != "file"
+            and self.geometry.type not in ("file", "folder")
         ):
             raise ValueError(
                 "postprocess.ecg has no electrodes: give postprocess.ecg.electrodes or "
-                "postprocess.ecg.file (this geometry has no file with electrodes of its own)",
+                f"postprocess.ecg.file (geometry type {self.geometry.type!r} supplies no "
+                "electrodes)",
             )
         return self
 

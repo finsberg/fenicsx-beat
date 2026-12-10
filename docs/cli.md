@@ -391,8 +391,10 @@ V1 = [-3.0, 4.0, -9.0]
 
 Instead of the inline table, the electrodes can come from a CSV `file` (a `name,x,y,z` header, or
 no header with `names = [...]`, positions in `unit`, one of `m`, `cm` and `mm`) or, with neither, from
-the geometry file's own electrodes (`geometry.type = "file"`). Give at most one of the table and the
-file; a config with no electrodes anywhere is refused. A 2-D mesh takes electrodes from a file or the
+the geometry's own electrodes (`geometry.type = "file"` or `"folder"`, a cardiac-geometriesx
+geometry). Give at most one of the table and the file. A config with neither is refused when it is
+loaded unless its geometry is a file or a folder, and by `beat post` when that geometry has no
+electrodes either. A 2-D mesh takes electrodes from a file or the
 geometry file with `z = 0`. `conductivity = "run"` (the default) recovers with the run's
 conductivity tensor (the calibrated one, with `ep.conductivity.calibrate`), and `"identity"` with
 the unit tensor and `C_m = 1`, a scaled potential. The electrodes' unit defaults to the mesh unit.

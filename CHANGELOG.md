@@ -35,7 +35,8 @@ releases are not listed.
   never calibrates). It is refused beside `preset` or `sigma_*`.
 - `[postprocess.ecg]` takes `conductivity = "run"` (default) or `"identity"` (the unit tensor, a
   scaled potential), and its electrodes from the inline table, from a `file` (CSV, with optional
-  `names` and a `unit` of m, cm or mm) or from the geometry file's own electrodes. A 2-D mesh takes
+  `names` and a `unit` of m, cm or mm) or from the geometry's own electrodes (a `file` or
+  `folder` geometry). A 2-D mesh takes
   electrodes from a file or the geometry with z = 0. A config with electrodes nowhere is refused.
 
 ### Changed
