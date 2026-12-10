@@ -20,8 +20,8 @@ In Python, electrodes are a mapping name → position: `beat.ecg.twelve_lead().p
 gives the points for `beat.ecg.ElectrodePotentials(recovery, points)`; read the user's CSV into that
 dict (check the column order and unit with the user).
 
-Electrode positions are in the mesh's coordinate system (`postprocess.ecg.unit`, default
-`geometry.unit`) and must lie outside the heart. For an Alya-order electrode CSV,
+Electrode positions are in the mesh's coordinate system (`postprocess.ecg.unit`, default the
+mesh unit: the file's for `type = "file"`, else `geometry.unit`) and must lie outside the heart. For an Alya-order electrode CSV,
 [`scripts/electrodes_to_toml.py`](https://github.com/finsberg/fenicsx-beat/blob/main/scripts/electrodes_to_toml.py)
 converts it to the `[postprocess.ecg.electrodes]` table.
 

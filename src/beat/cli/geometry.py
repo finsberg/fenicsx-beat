@@ -267,8 +267,8 @@ def _prepare_file(conf: FileGeometry, comm: MPI.Intracomm, prepare: bool) -> Pat
     if conf.recipe is None:
         if not comm.bcast(path.is_file() if comm.rank == 0 else None, root=0):
             raise ConfigError(
-                f"Geometry file {path} does not exist and sets no recipe to build it from: "
-                "make the file, or set `recipe` and run `beat geometry`",
+                f"Geometry file {path} does not exist, and [geometry] sets no recipe to build it "
+                "from: make the file, or set `recipe` and run `beat geometry`",
             )
         return path
     try:
@@ -297,7 +297,13 @@ def _from_file(conf: FileGeometry, comm: MPI.Intracomm, prepare: bool) -> CLIGeo
     import cardiac_geometries as cg
 
     path = _prepare_file(conf, comm, prepare)
-    g = cg.geometry.Geometry.from_file(comm=comm, path=path)
+    try:
+        g = cg.geometry.Geometry.from_file(comm=comm, path=path)
+    except Exception as e:
+        raise ConfigError(
+            f"Geometry file {path} cannot be read as a geometry ({e!r}): make the file, or set "
+            "`recipe` and run `beat geometry`",
+        ) from e
     unit = g.unit
     if unit is None:
         if conf.unit is None:

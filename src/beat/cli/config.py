@@ -487,7 +487,12 @@ class RandomEndocardialStimulus(_StimulusBase):
         default_factory=lambda: (_q("0 ms"), _q("4 ms")),
     )
     seed: int = 0
-    tol: float = Field(default=1.0, gt=0, description="Radius around each point (geometry.unit)")
+    tol: float = Field(
+        default=1.0,
+        gt=0,
+        description='Radius around each point (the mesh unit: the file\'s for type = "file", '
+        "else geometry.unit)",
+    )
 
 
 StimulusConfig = Annotated[
@@ -679,7 +684,8 @@ class ECGConfig(_Base):
     )
     unit: str | None = Field(
         default=None,
-        description="Length unit of the electrode positions; default geometry.unit",
+        description="Length unit of the electrode positions; default the mesh unit (the file's "
+        'for type = "file", else geometry.unit)',
     )
     leads: Literal["none", "twelve-lead"] = Field(
         default="none",

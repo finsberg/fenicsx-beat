@@ -421,7 +421,7 @@ def test_the_refusal_texts_are_neutral_for_every_command(shared):
     assert "is missing or out of date with its recipe" in str(e.value)
     with pytest.raises(ConfigError, match=r"make the file, or set `recipe` and run") as e:
         build_geometry(FileGeometry(path=shared / "none.h5"), comm)
-    assert "does not exist and sets no recipe to build it from" in str(e.value)
+    assert "does not exist, and [geometry] sets no recipe to build it from" in str(e.value)
     assert "`beat geometry`" in str(e.value)
 
 
@@ -510,3 +510,14 @@ def test_the_ecg_scale_uses_the_files_unit(shared, monkeypatch):
     monkeypatch.setattr(post, "ElectrodePotentials", spy)
     post._ecg_setup(conf, sim.geo, sim.pde.state)
     assert np.allclose(seen["points"]["A"], [0.001, 0.0, 0.0])  # 1 mm in the file's metres
+
+
+def test_a_file_that_is_not_a_geometry_is_a_config_error(shared):
+    from beat.cli.config import FileGeometry
+
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        (shared / "bad.h5").write_text("not a geometry")
+    comm.barrier()
+    with pytest.raises(ConfigError, match=r"bad\.h5.*beat geometry"):
+        build_geometry(FileGeometry(path=shared / "bad.h5"), comm)
