@@ -79,12 +79,12 @@ cli = [
     "pydantic>=2",
     "pydantic-pint",
     "toml",
-    "cardiac-geometriesx>=0.24.0",
+    "cardiac-geometriesx>=0.25.0",
     "gotranx>=2.10.0",
     "io4dolfinx[h5py]",
 ]
 demos = [
-   "cardiac-geometriesx>=0.24.0",
+   "cardiac-geometriesx>=0.25.0",
    "fenicsx-ldrb>=0.2.0",
    "gotranx>=2.10.0",
    "ukb-atlas>=2.0",

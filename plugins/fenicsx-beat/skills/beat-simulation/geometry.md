@@ -12,7 +12,11 @@
 | `biv_ellipsoid` | idealized bi-ventricle | cardiac-geometriesx (gmsh) + fenicsx-ldrb fibres | `char_length`, fibre angles |
 | `ukb` | UK Biobank atlas heart | ukb-atlas + cardiac-geometriesx (downloads the atlas once) | `mode`, `std`, `case`, `char_length_max`/`char_length_min` |
 | `folder` | a mesh already on disk in cardiac-geometriesx's folder format | — | `folder` |
+| `file` | one cardiac-geometriesx geometry file, optionally built from a recipe | cardiac-geometriesx (`recipe`) | `path`, `recipe` |
 
+- `type = "file"`: with a `recipe`, `beat geometry` and `beat run` build the file when it is missing or
+  stale; `beat run --no-prepare` and `beat post` refuse a stale one instead. The file's own unit wins
+  over `geometry.unit` (a differing one only warns).
 - `geometry.unit` is the length unit of the mesh coordinates (e.g. `"mm"`, `"cm"`); everything else
   (conductivities, $\chi$, stimulus boxes, electrode positions) is interpreted against it. Match it to
   the generator's numbers: `biv_ellipsoid` dimensions are in cm (set `geometry.unit = "cm"`);

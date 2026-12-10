@@ -452,3 +452,92 @@ def test_physics_hash_changes_with_lump_mass(cfg_file):
     c = load_config(cfg_file, environ={}, sets=[*theta, "solver.pde.lump_mass=true"])
     assert physics_hash(a) == physics_hash(b)  # the default hashes as before the option existed
     assert physics_hash(a) != physics_hash(c)
+
+
+# --- [geometry] type = "file" -----------------------------------------------------------------
+
+
+def _slab_recipe(folder, dx=0.0005):
+    (folder / "slab.toml").write_text(
+        f'[generator]\ntype = "slab"\nlx = 0.002\nly = 0.001\nlz = 0.0005\ndx = {dx}\nunit = "m"\n',
+    )
+
+
+def _file_conf(tmp_path, **geometry):
+    geometry = {"type": "file", "path": "slab.h5", **geometry}
+    ode = tmp_path / "ms.ode"
+    ode.write_text(MITCHELL_SCHAEFFER_ODE)
+    data = {
+        "geometry": geometry,
+        "cell": {"ode_file": str(ode), "v_name": "v"},
+        "solver": {"dt": "0.1 ms", "end_time": "0.3 ms"},
+        "output": {"folder": str(tmp_path / "output"), "save_every": "0.1 ms"},
+    }
+    path = tmp_path / "config.toml"
+    path.write_text(toml.dumps(data))
+    return load_config(path, environ={})
+
+
+def test_file_geometry_paths_resolve_against_the_config(tmp_path):
+    (tmp_path / "sub").mkdir()
+    conf = _file_conf(tmp_path / "sub", path="../slab.h5", recipe="slab.toml")
+    assert conf.geometry.path == (tmp_path / "slab.h5").resolve()
+    assert conf.geometry.recipe == (tmp_path / "sub" / "slab.toml").resolve()
+    assert _file_conf(tmp_path / "sub", path="a.h5").geometry.recipe is None
+
+
+def test_physics_hash_of_a_file_follows_its_recipe(tmp_path):
+    from mpi4py import MPI
+
+    import cardiac_geometries as cg
+
+    comm = MPI.COMM_SELF
+    _slab_recipe(tmp_path)
+    conf = _file_conf(tmp_path, recipe="slab.toml")
+    first = physics_hash(conf)
+    cg.build(conf.geometry.recipe, conf.geometry.path, comm)
+    assert physics_hash(conf) == first  # the hash is of the recipe, not of the built file
+    assert physics_hash(_file_conf(tmp_path, path="other.h5", recipe="slab.toml")) == first
+    _slab_recipe(tmp_path, dx=0.00025)
+    assert physics_hash(_file_conf(tmp_path, recipe="slab.toml")) != first
+
+
+def test_physics_hash_of_a_file_without_recipe_follows_its_contents(tmp_path):
+    (tmp_path / "a.h5").write_bytes(b"one")
+    (tmp_path / "b.h5").write_bytes(b"one")
+    (tmp_path / "c.h5").write_bytes(b"two")
+    a = physics_hash(_file_conf(tmp_path, path="a.h5"))
+    assert physics_hash(_file_conf(tmp_path, path="b.h5")) == a  # same contents, another path
+    assert physics_hash(_file_conf(tmp_path, path="c.h5")) != a
+
+
+def test_the_unit_of_a_file_is_not_hashed(tmp_path):
+    (tmp_path / "a.h5").write_bytes(b"one")
+    assert physics_hash(_file_conf(tmp_path, path="a.h5", unit="cm")) == physics_hash(
+        _file_conf(tmp_path, path="a.h5"),
+    )
+
+
+def test_the_hash_of_a_file_with_a_recipe_never_waits_for_other_ranks(tmp_path):
+    """The hash is taken on rank 0 alone (output decision, post's run check): a collective
+    resolve of the recipe would hang under two ranks. Not skip_in_parallel on purpose."""
+    import json
+
+    from mpi4py import MPI
+
+    from beat.cli.postprocess import _check_matches_run
+    from beat.cli.runner import decide_output
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    if comm.rank == 0:
+        _slab_recipe(tmp_path)
+    comm.barrier()
+    conf = _file_conf(tmp_path, recipe="slab.toml")
+    if comm.rank == 0:
+        conf.output.folder.mkdir(parents=True, exist_ok=True)
+        meta = {"physics_hash": physics_hash(conf), "t": 0.0}
+        (conf.output.folder / "restart.json").write_text(json.dumps(meta))
+    comm.barrier()
+    assert decide_output(conf, restart=True, overwrite=False, comm=comm) == "restart"
+    _check_matches_run(conf, comm)

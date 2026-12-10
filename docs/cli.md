@@ -76,6 +76,15 @@ via `cardiac_geometries.geometry.Geometry.from_file`, from the folder's `geometr
 `geometry.bp`, which `cardiac-geometriesx` wrote by default before 0.24). The file holds the mesh,
 its tags, the names of the tags and the fibres.
 
+`geometry.type = "file"` names one geometry file (`path`) and, optionally, the cardiac-geometriesx
+`recipe` it is built from. With a recipe, `beat geometry` and `beat run` build the file when it is
+missing or out of date with the recipe (or with a file the recipe reads), and reuse it otherwise;
+`beat run --no-prepare` and `beat post` build nothing and refuse a missing or stale file, naming
+`beat geometry`. Without a recipe the file must exist. The file records its own length unit, which
+is the mesh unit everywhere (stimulus and conductivity scaling, the ECG electrodes): a differing
+`geometry.unit` only gives a warning. With a recipe the physics hash follows the recipe and the
+files it reads, not the built file or the paths.
+
 The points in `[postprocess.points]` are where `beat post` reports activation times; the
 pseudo-ECG's electrodes go in `[postprocess.ecg.electrodes]` instead (see
 [Pseudo-ECG](#pseudo-ecg)). A point outside the mesh has no activation time: `beat post` records
@@ -100,7 +109,7 @@ by every subcommand, either before or after the subcommand name: `beat -v run co
 | `beat init [config.toml] [--template NAME] [--force]` | Write a starter config from a template (default: `slab`); `--force` overwrites existing files. |
 | `beat validate-config config.toml` | Parse + validate + print the resolved config. Builds nothing (no mesh, no MPI-collective work). |
 | `beat geometry config.toml` | Generate (or load) the geometry and stop. For a generated type the mesh is cached in `geometry.folder/<hash>/` and reused across the other commands and reruns. |
-| `beat run config.toml [--restart] [--overwrite] [--output-folder P] [--petsc-options "..."]` | Run the simulation. |
+| `beat run config.toml [--restart] [--overwrite] [--no-prepare] [--output-folder P] [--petsc-options "..."]` | Run the simulation. |
 | `beat post config.toml [--output-folder P]` | Activation times, the pseudo-ECG (with `[postprocess.ecg]`, see [Pseudo-ECG](#pseudo-ecg)), VTX conversion and visualizations from `results.h5`. |
 | `beat version` | Versions of beat, dolfinx, mpi4py, petsc4py. |
 
@@ -236,7 +245,7 @@ handy for array jobs launched from one shared directory (see
 option *values*, not mistaken for the next flag, e.g. `--petsc-options "-ksp_rtol -1e-6"`.
 
 Relative paths written *inside* the config file (`cell.ode_file`, `geometry.folder` for
-`type = "folder"`, `output.folder`) resolve against **the config file's own directory**, not the
+`type = "folder"`, `geometry.path` and `geometry.recipe` for `type = "file"`, `output.folder`) resolve against **the config file's own directory**, not the
 current working directory -- so `beat run /abs/path/to/config.toml` from anywhere still finds
 `ode_file`/the mesh next to the config, which matters once a cluster job script `cd`s elsewhere
 before running `srun beat run ...`.

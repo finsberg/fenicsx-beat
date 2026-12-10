@@ -236,3 +236,70 @@ def test_validate_config_warns_on_strang_with_first_order_scheme(cfg, caplog):
     caplog.set_level(logging.WARNING)
     assert main(["validate-config", str(cfg), "--set", 'solver.splitting="strang"']) == 0
     assert "'rush_larsen_2'" in caplog.text
+
+
+# --- [geometry] type = "file" and run --no-prepare ---------------------------------------------
+
+
+def _file_config(tmp_path):
+    from test_cli_geometry import file_cfg
+
+    return file_cfg(tmp_path)
+
+
+def test_cli_run_no_prepare(tmp_path):
+    from beat.cli import EXIT_CONFIG
+
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    cfg = _file_config(tmp_path)
+    assert main(["run", str(cfg), "--no-prepare"]) == EXIT_CONFIG
+    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "slab.h5").exists()
+
+
+def test_run_prepares_by_default(tmp_path):
+    from beat.cli import EXIT_OK
+
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    cfg = _file_config(tmp_path)
+    assert main(["run", str(cfg)]) == EXIT_OK
+    assert (tmp_path / "slab.h5").exists()
+    assert main(["run", str(cfg), "--no-prepare", "--overwrite"]) == EXIT_OK
+
+
+def test_geometry_command_prepares_and_post_does_not_build(tmp_path):
+    from beat.cli import EXIT_OK
+    from beat.cli.config import ConfigError
+    from beat.cli.overrides import load_config
+    from beat.cli.postprocess import run_post
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    cfg = _file_config(tmp_path)
+    conf = load_config(cfg, environ={})
+    with pytest.raises(ConfigError, match="results"):  # no results: refused before any build
+        run_post(conf, comm)
+    assert not conf.geometry.path.exists()
+    assert main(["geometry", str(cfg)]) == EXIT_OK
+    assert conf.geometry.path.exists()
+
+
+def test_post_does_not_build(tmp_path):
+    import json
+
+    from beat.cli.config import ConfigError
+    from beat.cli.overrides import load_config, physics_hash
+    from beat.cli.postprocess import run_post
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    conf = load_config(_file_config(tmp_path), environ={})
+    if comm.rank == 0:
+        conf.output.folder.mkdir(parents=True, exist_ok=True)
+        (conf.output.folder / "results.h5").touch()
+        meta = {"physics_hash": physics_hash(conf), "t": 0.0}
+        (conf.output.folder / "restart.json").write_text(json.dumps(meta))
+    comm.barrier()
+    with pytest.raises(ConfigError, match=r"slab\.h5.*slab\.toml.*beat geometry"):
+        run_post(conf, comm)
+    assert not conf.geometry.path.exists()

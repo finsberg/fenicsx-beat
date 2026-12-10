@@ -224,3 +224,289 @@ def test_a_folder_without_a_geometry_file_is_refused(tmp_path):
     (tmp_path / "mesh.xdmf").write_text("")
     with pytest.raises(ConfigError, match="holds no geometry.h5 or geometry.bp"):
         _from_folder(tmp_path, MPI.COMM_SELF)
+
+
+# --- type = "file": a geometry file, built from its recipe when stale -------------------------
+
+SLAB_RECIPE = """\
+[generator]
+type = "slab"
+lx = 0.002
+ly = 0.001
+lz = 0.0005
+dx = {dx}
+unit = "{unit}"
+"""
+
+
+def write_recipe(folder, dx=0.0005, unit="m"):
+    path = folder / "slab.toml"
+    path.write_text(SLAB_RECIPE.format(dx=dx, unit=unit))
+    return path
+
+
+def file_conf(folder, **kwargs):
+    from beat.cli.config import FileGeometry
+
+    return FileGeometry(path=folder / "slab.h5", recipe=folder / "slab.toml", **kwargs)
+
+
+def n_cells(geo):
+    return geo.mesh.topology.index_map(geo.mesh.topology.dim).size_global
+
+
+@pytest.fixture
+def shared(tmp_path):
+    return MPI.COMM_WORLD.bcast(tmp_path, root=0)
+
+
+def file_cfg(folder, unit=None, recipe=True, **sections):
+    """A config file (a 3D slab in metres, built from its recipe) for ``main``/``load_config``."""
+    from cli_helpers import minimal_config_dict
+
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(folder)
+    comm.barrier()
+    data = minimal_config_dict(folder, **sections)
+    geometry = {"type": "file", "path": "slab.h5"}
+    if recipe:
+        geometry["recipe"] = "slab.toml"
+    if unit is not None:
+        geometry["unit"] = unit
+    data["geometry"] = geometry
+    data["stimulus"] = [
+        {
+            "type": "box",
+            "min": [0.0, 0.0, 0.0],
+            "max": [0.0005, 0.0005, 0.0005],
+            "amplitude": "50000 uA/cm**3",
+            "duration": "1 ms",
+        },
+    ]
+    data["output"] = {"folder": "out", "save_every": "0.1 ms"}
+    path = folder / "config.toml"
+    if comm.rank == 0:
+        import toml
+
+        path.write_text(toml.dumps(data))
+    comm.barrier()
+    return path
+
+
+def test_file_geometry_reads_the_file(shared):
+    import cardiac_geometries as cg
+
+    if MPI.COMM_WORLD.rank == 0:
+        write_recipe(shared)
+    MPI.COMM_WORLD.barrier()
+    cg.build(shared / "slab.toml", shared / "slab.h5", MPI.COMM_WORLD)
+    conf = file_conf(shared)
+    assert conf.unit is None
+    assert conf.fibers.type == "from_geometry"
+    geo = build_geometry(conf, MPI.COMM_WORLD)
+    assert {"X0", "X1", "Y0", "Y1", "Z0", "Z1"} <= set(geo.markers)
+    assert geo.f0 is not None
+    assert geo.unit == "m"
+
+
+def test_cli_geometry_carries_the_file_data(shared):
+    import cardiac_geometries as cg
+    import dolfinx
+
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(shared)
+    comm.barrier()
+    path = shared / "slab.h5"
+    cg.build(shared / "slab.toml", path, comm)
+    g = cg.geometry.Geometry.from_file(comm=comm, path=path)
+    V = dolfinx.fem.functionspace(g.mesh, ("Lagrange", 1))
+    field = dolfinx.fem.Function(V, name="celltype")
+    field.x.array[:] = 2.0
+    g.additional_data = {"celltype": field}
+    g.additional_data_info = {"celltype": {"unit": "", "description": "a field"}}
+    g.info = {"label": "test"}
+    g.electrodes = {"V1": [0.001, 0.0005, 0.0003]}
+    g.unit = "m"
+    saved = shared / "saved.h5"
+    g.save(saved)
+    comm.barrier()
+    from beat.cli.config import FileGeometry
+
+    geo = build_geometry(FileGeometry(path=saved), comm)
+    assert geo.unit == "m"
+    assert set(geo.additional_data) == {"celltype"}
+    assert np.allclose(geo.additional_data["celltype"].x.array, 2.0)
+    assert geo.additional_data_info["celltype"]["description"] == "a field"
+    assert geo.info["label"] == "test"
+    assert geo.electrodes == {"V1": [0.001, 0.0005, 0.0003]}
+
+
+def test_other_geometries_have_no_unit_or_file_data():
+    geo = build_geometry(
+        geom(None, type="interval", length=1.0, dx=0.5).geometry,
+        MPI.COMM_WORLD,
+    )
+    assert geo.unit is None
+    assert geo.info == {}
+    assert geo.additional_data == {}
+    assert geo.additional_data_info == {}
+    assert geo.electrodes == {}
+
+
+def test_recipe_is_built_once_and_rebuilt_when_stale(shared):
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(shared)
+    comm.barrier()
+    conf = file_conf(shared)
+    first = build_geometry(conf, comm)
+    stamp = conf.path.stat().st_mtime_ns
+    cells = n_cells(first)
+    comm.barrier()
+    build_geometry(conf, comm)
+    assert conf.path.stat().st_mtime_ns == stamp  # up to date: not rebuilt
+    comm.barrier()
+    if comm.rank == 0:
+        write_recipe(shared, dx=0.00025)
+    comm.barrier()
+    again = build_geometry(conf, comm)
+    assert conf.path.stat().st_mtime_ns != stamp
+    assert n_cells(again) > cells
+
+
+def test_recipe_is_built_on_two_ranks(shared):
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(shared)
+    comm.barrier()
+    geo = build_geometry(file_conf(shared), comm)
+    counts = comm.allgather(n_cells(geo))
+    assert len(set(counts)) == 1
+    assert counts[0] > 0
+    assert [p.name for p in shared.iterdir() if p.suffix == ".h5"] == ["slab.h5"]
+
+
+def test_no_prepare_refuses_a_stale_file(shared):
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(shared)
+    comm.barrier()
+    conf = file_conf(shared)
+    with pytest.raises(ConfigError, match=r"slab\.h5.*slab\.toml.*beat geometry"):
+        build_geometry(conf, comm, prepare=False)
+    assert not conf.path.exists()  # nothing was built
+    build_geometry(conf, comm)
+    comm.barrier()
+    if comm.rank == 0:
+        write_recipe(shared, dx=0.00025)
+    comm.barrier()
+    stamp = conf.path.stat().st_mtime_ns
+    with pytest.raises(ConfigError, match=r"slab\.h5.*slab\.toml.*beat geometry"):
+        build_geometry(conf, comm, prepare=False)
+    assert conf.path.stat().st_mtime_ns == stamp
+
+
+def test_the_refusal_texts_are_neutral_for_every_command(shared):
+    from beat.cli.config import FileGeometry
+
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(shared)
+    comm.barrier()
+    with pytest.raises(ConfigError, match=r"this command builds nothing") as e:
+        build_geometry(file_conf(shared), comm, prepare=False)
+    assert "--no-prepare" not in str(e.value)
+    assert "is missing or out of date with its recipe" in str(e.value)
+    with pytest.raises(ConfigError, match=r"make the file, or set `recipe` and run") as e:
+        build_geometry(FileGeometry(path=shared / "none.h5"), comm)
+    assert "does not exist and sets no recipe to build it from" in str(e.value)
+    assert "`beat geometry`" in str(e.value)
+
+
+def test_file_unit_mismatch_warns(shared):
+    import warnings
+
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        write_recipe(shared)
+    comm.barrier()
+    with pytest.warns(UserWarning, match=r"'cm'.*'m'"):
+        geo = build_geometry(file_conf(shared, unit="cm"), comm)
+    assert geo.unit == "m"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert build_geometry(file_conf(shared, unit="m"), comm).unit == "m"
+        assert build_geometry(file_conf(shared), comm).unit == "m"
+
+
+def test_a_file_config_accepts_a_unit_that_is_not_the_files(shared):
+    """The config-time validator must not refuse the config's unit: the file's wins later."""
+    from beat.cli.config import FileGeometry
+
+    assert FileGeometry(path=shared / "a.h5", unit="cm").unit == "cm"
+    with pytest.raises(ValueError, match="length unit"):
+        FileGeometry(path=shared / "a.h5", unit="s")
+
+
+def test_mesh_unit_is_the_files_for_a_file_geometry():
+    from types import SimpleNamespace
+
+    from beat.cli.geometry import mesh_unit
+
+    conf = SimpleNamespace(geometry=SimpleNamespace(unit="mm"))
+    assert mesh_unit(conf, SimpleNamespace(unit="m")) == "m"
+    assert mesh_unit(conf, SimpleNamespace(unit=None)) == "mm"
+
+
+def test_an_injected_geometry_without_a_unit_is_refused():
+    from types import SimpleNamespace
+
+    from beat.cli.geometry import mesh_unit
+
+    conf = SimpleNamespace(geometry=SimpleNamespace(unit=None))
+    with pytest.raises(ConfigError, match="must carry its unit"):
+        mesh_unit(conf, SimpleNamespace(unit=None))
+
+
+def test_the_simulation_gets_the_files_unit(shared, monkeypatch):
+    import beat.cli.runner as runner
+
+    comm = MPI.COMM_WORLD
+    from beat.cli.overrides import load_config
+
+    conf = load_config(file_cfg(shared, unit="cm"), environ={})
+    seen = {}
+    original = runner.build_stimuli
+
+    def spy(stimuli, geo, ep, time, unit, t_end):
+        seen["unit"] = unit
+        return original(stimuli, geo, ep, time, unit, t_end)
+
+    monkeypatch.setattr(runner, "build_stimuli", spy)
+    with pytest.warns(UserWarning, match=r"'cm'.*'m'"):
+        runner.build_simulation(conf, comm)
+    assert seen["unit"] == "m"
+
+
+def test_the_ecg_scale_uses_the_files_unit(shared, monkeypatch):
+    import beat.cli.postprocess as post
+    from beat.cli.overrides import load_config
+    from beat.cli.runner import build_simulation
+
+    comm = MPI.COMM_WORLD
+    path = file_cfg(
+        shared,
+        postprocess={"ecg": {"electrodes": {"A": [1.0, 0.0, 0.0]}, "unit": "mm"}},
+    )
+    conf = load_config(path, environ={})
+    sim = build_simulation(conf, comm)
+    seen = {}
+
+    def spy(recovery, points):
+        seen["points"] = points
+
+    monkeypatch.setattr(post, "ElectrodePotentials", spy)
+    post._ecg_setup(conf, sim.geo, sim.pde.state)
+    assert np.allclose(seen["points"]["A"], [0.001, 0.0, 0.0])  # 1 mm in the file's metres

@@ -37,7 +37,7 @@ from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
 from .cellmodel import CellModel, build_cell_model, build_region_markers, state_index
 from .config import Config, ConfigError, config_warnings, ms
-from .geometry import CLIGeometry, build_conductivity, build_geometry
+from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
 from .overrides import dump_config, legacy_defaults_hint, physics_hash
 from .solvers import build_ode, build_pde, check_backends_available, ode_space
@@ -255,19 +255,30 @@ def prepare_output(conf: Config, restart: bool, overwrite: bool, comm) -> None:
     apply_output(conf, decide_output(conf, restart, overwrite, comm), comm)
 
 
-def build_simulation(conf: Config, comm=MPI.COMM_WORLD, monitor=None) -> Simulation:
+def build_simulation(
+    conf: Config,
+    comm=MPI.COMM_WORLD,
+    monitor=None,
+    *,
+    prepare: bool = True,
+) -> Simulation:
     """Build every model/solver the run needs.
+
+    ``prepare=False`` refuses a ``type = "file"`` geometry whose file is missing or older than
+    its recipe, instead of building it.
 
     ``check_backends_available`` must run before *any* UFL form is processed: Irksome has to be
     imported before UFL forms are built (import-order requirement), and a missing optional
     backend should surface as a ConfigError before any expensive set-up.
     """
     check_backends_available(conf.solver)
+    # The geometry first: the cell model's caches go into the output folder, which a run that
+    # `--no-prepare` refuses must not create.
+    geo = build_geometry(conf.geometry, comm, prepare=prepare)
     cell = build_cell_model(conf.cell, conf.output.folder, comm)
     for name in conf.output.fields:
         state_index(cell, name)
-    geo = build_geometry(conf.geometry, comm)
-    unit = conf.geometry.unit
+    unit = mesh_unit(conf, geo)
     time = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(0.0))
     stimuli = build_stimuli(conf.stimulus, geo, conf.ep, time, unit, conf.solver.t_end_ms())
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
@@ -392,8 +403,12 @@ def run(
     comm=MPI.COMM_WORLD,
     restart: bool = False,
     overwrite: bool = False,
+    prepare: bool = True,
 ) -> Path:
     """Run the simulation described by ``conf``; return the output folder.
+
+    ``prepare=False`` (``--no-prepare``) refuses a geometry file that is missing or stale with
+    respect to its recipe instead of building it.
 
     Raises :class:`ConfigError` (exit code 1) for configuration problems and
     :class:`SolverFailure` (exit code 2) for anything failing at runtime.
@@ -414,7 +429,7 @@ def run(
         logger.warning(warning)
     monitor = PerformanceMonitor(comm=comm) if conf.output.performance else None
     try:
-        sim = build_simulation(conf, comm, monitor=monitor)
+        sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare)
     except (ConfigError, SolverFailure):
         raise
     except Exception as e:

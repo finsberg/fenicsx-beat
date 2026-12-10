@@ -23,7 +23,7 @@ import scifem
 from ..ecg import ECGRecovery, ElectrodePotentials, LeadSystem, twelve_lead
 from ..units import ureg
 from .config import Config, ConfigError
-from .geometry import CLIGeometry, build_conductivity, build_geometry
+from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .overrides import legacy_defaults_hint, load_config, physics_hash
 from .runner import (
     IO_BACKEND,
@@ -86,7 +86,7 @@ def _open_results(conf: Config, comm):
     if not path.exists():
         raise ConfigError(f"No results found at {path}. Run `beat run <config>` first.")
     _check_matches_run(conf, comm)
-    geo = build_geometry(conf.geometry, comm)
+    geo = build_geometry(conf.geometry, comm, prepare=False)
     V = dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1))
     v = dolfinx.fem.Function(V, name="v")
     times = read_result_times(path, comm)  # unique + sorted (restart-safe)
@@ -111,7 +111,7 @@ def _ecg_setup(
     ecg = conf.postprocess.ecg
     if ecg is None:
         return None
-    unit = conf.geometry.unit
+    unit = mesh_unit(conf, geo)
     scale = float(ureg.Quantity(1, ecg.unit or unit).to(unit).magnitude)
     gdim = geo.mesh.geometry.dim
     wrong = [name for name, pos in ecg.electrodes.items() if len(pos) != gdim]

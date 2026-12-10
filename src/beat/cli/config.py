@@ -85,6 +85,16 @@ FibersConfig = Annotated[
 ]
 
 
+def _check_length_unit(v: str) -> str:
+    try:
+        dim = ureg.Quantity(1, v).dimensionality
+    except pint.errors.PintError as e:
+        raise ValueError(f"geometry.unit must be a valid unit, got {v!r}: {e}") from e
+    if dim != ureg.Quantity(1, "m").dimensionality:
+        raise ValueError(f"geometry.unit must be a length unit, got {v!r}")
+    return v
+
+
 class _GeometryBase(_Base):
     unit: str = Field(default="mm", description="Length unit of the mesh coordinates")
     folder: Path = Field(
@@ -96,13 +106,7 @@ class _GeometryBase(_Base):
     @field_validator("unit")
     @classmethod
     def _is_length(cls, v: str) -> str:
-        try:
-            dim = ureg.Quantity(1, v).dimensionality
-        except pint.errors.PintError as e:
-            raise ValueError(f"geometry.unit must be a valid unit, got {v!r}: {e}") from e
-        if dim != ureg.Quantity(1, "m").dimensionality:
-            raise ValueError(f"geometry.unit must be a length unit, got {v!r}")
-        return v
+        return _check_length_unit(v)
 
     def generator_kwargs(self) -> dict[str, Any]:
         return self.model_dump(exclude={"type", "unit", "folder", "fibers"})
@@ -111,6 +115,35 @@ class _GeometryBase(_Base):
 class FolderGeometry(_GeometryBase):
     type: Literal["folder"] = "folder"
     fibers: FibersConfig = Field(default_factory=FromGeometryFibers)
+
+
+class FileGeometry(_GeometryBase):
+    """A cardiac-geometriesx geometry file, optionally built from a recipe.
+
+    With a `recipe` the file is built (or rebuilt, when the recipe or a file it reads changed)
+    by `beat geometry` and `beat run`, and `beat run --no-prepare` refuses a stale one. The
+    file's own length unit is the truth: `unit` need not be given, and a `unit` that differs
+    from the file's is warned about and ignored.
+    """
+
+    type: Literal["file"] = "file"
+    path: Path = Field(description="The geometry file (.h5), relative to the config's folder")
+    recipe: Path | None = Field(
+        default=None,
+        description="A cardiac-geometriesx recipe (TOML), relative to the config's folder. The "
+        "file at `path` is built from it by `beat geometry` when missing or out of date",
+    )
+    unit: str | None = Field(  # type: ignore[assignment]
+        default=None,
+        description="Length unit of the mesh coordinates. Unset: the file's own, which is used "
+        "in any case (a different value here only gives a warning)",
+    )
+    fibers: FibersConfig = Field(default_factory=FromGeometryFibers)
+
+    @field_validator("unit")
+    @classmethod
+    def _is_length(cls, v: str | None) -> str | None:  # type: ignore[override]
+        return None if v is None else _check_length_unit(v)
 
 
 class IntervalGeometry(_GeometryBase):
@@ -187,6 +220,7 @@ GENERATED_GEOMETRY_TYPES = ("slab", "lv_ellipsoid", "biv_ellipsoid", "ukb")
 GeometryConfig = Annotated[
     Union[
         FolderGeometry,
+        FileGeometry,
         IntervalGeometry,
         RectangleGeometry,
         BoxSlabGeometry,

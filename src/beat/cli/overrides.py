@@ -182,6 +182,10 @@ def load_config(
     base = path.parent.resolve()
     conf.cell.ode_file = _resolve(base, conf.cell.ode_file)
     conf.geometry.folder = _resolve(base, conf.geometry.folder)
+    if conf.geometry.type == "file":
+        conf.geometry.path = _resolve(base, conf.geometry.path)
+        if conf.geometry.recipe is not None:
+            conf.geometry.recipe = _resolve(base, conf.geometry.recipe)
     conf.output.folder = _resolve(base, conf.output.folder)
     if output_folder is not None:
         conf.output.folder = Path(output_folder).resolve()
@@ -235,6 +239,33 @@ def file_hash(path: Path) -> str:
         raise ConfigError(f"{path}: file not found") from e
 
 
+def _file_geometry_physics(geometry: Any, dumped: dict[str, Any]) -> dict[str, Any]:
+    """The `[geometry]` entries of a `type = "file"` that are physics.
+
+    Neither the paths nor the unit (the file's own) are: with a recipe the file is what the
+    recipe, and the files it reads, make (cardiac-geometriesx records both in the built file,
+    and `resolve` gives them without building it), without one it is the file's contents.
+    Not collective (the recipe is read on this rank, on `COMM_SELF`), so it can be taken on
+    rank 0 alone.
+    """
+    for key in ("path", "recipe", "folder", "unit"):
+        dumped.pop(key, None)
+    if geometry.recipe is None:
+        dumped["file"] = file_hash(geometry.path)
+        return dumped
+    from mpi4py import MPI
+
+    from cardiac_geometries import recipe
+
+    try:
+        resolved = recipe.resolve(geometry.recipe, MPI.COMM_SELF)
+    except (ValueError, FileNotFoundError) as e:
+        raise ConfigError(f"geometry.recipe {geometry.recipe}: {e}") from e
+    dumped["recipe"] = resolved.recipe
+    dumped["inputs"] = resolved.inputs
+    return dumped
+
+
 def physics_hash(conf: Config) -> str:
     """Hash of everything that must not change across a restart.
 
@@ -261,6 +292,8 @@ def physics_hash(conf: Config) -> str:
         data["solver"]["pde"].pop("lump_mass", None)  # not in beat <= 0.15; hash the old way
     if data["geometry"].get("type") != "folder":
         data["geometry"].pop("folder", None)
+    if conf.geometry.type == "file":
+        data["geometry"] = _file_geometry_physics(conf.geometry, data["geometry"])
     blob = json.dumps(data, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
