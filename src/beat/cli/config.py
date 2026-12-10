@@ -748,6 +748,31 @@ class PostprocessConfig(_Base):
         return data
 
 
+class FieldConfig(_Base):
+    """A field read from a file, under the name of its `[fields.<name>]` table.
+
+    It takes the place of a field of that name in the geometry file. The file is an
+    io4dolfinx function file (a geometry file also is one), and `name` is the field's name
+    inside it.
+    """
+
+    file: Path = Field(description="The io4dolfinx file holding the field, relative to the config")
+    name: str = Field(description="The field's name inside `file`")
+    element: str = Field(description='The finite element of the field, e.g. "P_1" or "DG_0"')
+    unit: str | None = Field(default=None, description="The unit of the values")
+    values: dict[str, float] | None = Field(
+        default=None,
+        description="A legend of the allowed values, name to number (a categorical field)",
+    )
+    description: str | None = Field(default=None, description="What the field is")
+
+    @model_validator(mode="after")
+    def _says_what_it_is(self) -> "FieldConfig":
+        if self.unit is None and self.values is None and self.description is None:
+            raise ValueError("a field needs at least one of unit, values and description")
+        return self
+
+
 class Config(_Base):
     geometry: GeometryConfig
     ep: EPConfig = Field(default_factory=EPConfig)
@@ -756,6 +781,10 @@ class Config(_Base):
     solver: SolverConfig
     output: OutputConfig = Field(default_factory=OutputConfig)
     postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
+    fields: dict[str, FieldConfig] = Field(
+        default_factory=dict,
+        description="Fields by name, read from a file; they win over the geometry file's own",
+    )
 
     @model_validator(mode="after")
     def _check_times(self) -> "Config":

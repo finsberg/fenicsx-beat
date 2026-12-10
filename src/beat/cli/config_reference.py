@@ -45,6 +45,7 @@ SECTIONS: list[tuple[str, list[type[BaseModel]]]] = [
     ("[solver.pde]", [c.ThetaPDE, c.IrksomePDE]),
     ("[solver.ode]", [c.DolfinODE, c.IrksomeODE, c.ExternalOperatorODE]),
     ("[output]", [c.OutputConfig]),
+    ("[fields.<name>]", [c.FieldConfig]),
     ("[postprocess]", [c.PostprocessConfig]),
     ("[postprocess.ecg]", [c.ECGConfig]),
 ]

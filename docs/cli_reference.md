@@ -348,6 +348,25 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `performance` | bool | `False` |  |
 | `log_every` | int | `100` |  |
 
+## `[fields.<name>]`
+
+### FieldConfig
+
+A field read from a file, under the name of its `[fields.<name>]` table.
+
+It takes the place of a field of that name in the geometry file. The file is an
+io4dolfinx function file (a geometry file also is one), and `name` is the field's name
+inside it.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `file` | path | **required** | The io4dolfinx file holding the field, relative to the config |
+| `name` | str | **required** | The field's name inside `file` |
+| `element` | str | **required** | The finite element of the field, e.g. "P_1" or "DG_0" |
+| `unit` | str (optional) | – | The unit of the values |
+| `values` | dict[str, float] (optional) | – | A legend of the allowed values, name to number (a categorical field) |
+| `description` | str (optional) | – | What the field is |
+
 ## `[postprocess]`
 
 ### PostprocessConfig

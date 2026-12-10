@@ -186,6 +186,8 @@ def load_config(
         conf.geometry.path = _resolve(base, conf.geometry.path)
         if conf.geometry.recipe is not None:
             conf.geometry.recipe = _resolve(base, conf.geometry.recipe)
+    for field in conf.fields.values():
+        field.file = _resolve(base, field.file)
     conf.output.folder = _resolve(base, conf.output.folder)
     if output_folder is not None:
         conf.output.folder = Path(output_folder).resolve()
@@ -266,6 +268,14 @@ def _file_geometry_physics(geometry: Any, dumped: dict[str, Any]) -> dict[str, A
     return dumped
 
 
+def _drop_unset(data: dict[str, Any], *keys: str) -> None:
+    """Remove the top-level ``keys`` of ``data`` that are empty, so that a config key added
+    later hashes as before while a config leaves it unset."""
+    for key in keys:
+        if not data.get(key):
+            data.pop(key, None)
+
+
 def physics_hash(conf: Config) -> str:
     """Hash of everything that must not change across a restart.
 
@@ -294,6 +304,9 @@ def physics_hash(conf: Config) -> str:
         data["geometry"].pop("folder", None)
     if conf.geometry.type == "file":
         data["geometry"] = _file_geometry_physics(conf.geometry, data["geometry"])
+    _drop_unset(data, "fields")
+    for field in data.get("fields", {}).values():
+        field["file"] = file_hash(field["file"])  # the contents, not the path
     blob = json.dumps(data, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
