@@ -371,3 +371,38 @@ def test_post_refuses_a_run_json_without_the_conductivities(shared, stub, monkey
     comm.barrier()
     with pytest.raises(ConfigError, match="not recorded in .*run.json.*beat run"):
         _ecg_conductivity(conf, monkeypatch)
+
+
+BOX = {"type": "box_slab", "lx": 1.0, "ly": 1.0, "lz": 1.0, "dx": 0.5}
+
+
+@pytest.mark.parametrize(
+    "folder, over, expected",
+    [
+        ("default", {}, None),
+        ("lumped", {"solver": {"pde": {"lump_mass": True}}}, "solver.pde.lump_mass = true"),
+    ],
+)
+def test_numerics_unlike_the_slab_are_warned_about(shared, stub, caplog, folder, over, expected):
+    """The slab is 3-D, Strang, theta = 0.5 and a consistent mass: a run that differs is told."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="beat.cli.calibration")
+    conf = write_cfg(shared / folder, geometry=BOX, stimulus=[], **over)
+    calibrate(conf, shared / folder / "cache")
+    warned = "numerics unlike" in caplog.text
+    if MPI.COMM_WORLD.rank != 0 or expected is None:  # rank 0 alone warns
+        assert not warned
+    else:
+        assert warned and expected in caplog.text
+
+
+def test_numerics_differences_are_each_named(shared):
+    from beat.cli.calibration import numerics_differences
+
+    conf = write_cfg(shared, solver={"splitting": "godunov", "pde": {"theta": 1.0}})
+    found = numerics_differences(conf, tdim=2)
+    assert any("solver.splitting = 'godunov'" in d for d in found)
+    assert any("solver.pde.theta = 1" in d for d in found)
+    assert any("2-D mesh" in d for d in found)
+    assert numerics_differences(write_cfg(shared / "b", geometry=BOX, stimulus=[]), 3) == []

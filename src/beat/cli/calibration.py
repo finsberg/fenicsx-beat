@@ -1,13 +1,20 @@
 """``[ep.conductivity] calibrate``: the conductivities that give target conduction velocities.
 
 The conductivities are scaled by :func:`beat.conduction_velocity.calibrate_conductivities` until
-plane waves along and across the fibres of a slab, discretised as the run is (the mesh's mean
-edge length, the run's time step), travel at the targets. That takes minutes, so the result is
-cached in ``<cache_dir>/calibration/<hash16>.json``, keyed by everything it depends on: the
-``.ode`` file's contents, the scheme, the parameters and the states the slab runs with; the
-targets, the start's conductivities and ``rtol``; and ``dx`` (to 12 significant digits), ``dt``,
-``C_m`` and ``chi``. ``--overwrite`` leaves the folder alone: a cached result is valid for its
-key whatever run wrote it.
+plane waves along and across the fibres of a slab travel at the targets. The slab shares with the
+run its element size ``dx`` (the mesh's mean edge length), the time step ``dt``, ``C_m``, ``chi``,
+the cell model and its scheme (the numpy step). The rest is beat's default, whatever the run
+uses: a 3-D slab of tetrahedra, Strang splitting with plain (not merged) half-steps, the theta
+PDE at theta = 0.5 and a consistent mass matrix. A run that differs from it there (another PDE
+type or theta, a lumped mass, Godunov splitting, a mesh of dimension below 3) gets a warning that
+names each difference, since its velocities may then miss the targets. Merged Strang half-steps,
+the CLI's default for Strang, are not warned about: like plain Strang they are second order.
+
+That takes minutes, so the result is cached in ``<cache_dir>/calibration/<hash16>.json``, keyed
+by everything it depends on: the ``.ode`` file's contents, the scheme, the parameters and the
+states the slab runs with; the targets, the start's conductivities and ``rtol``; and ``dx`` (to
+12 significant digits), ``dt``, ``C_m`` and ``chi``. ``--overwrite`` leaves the folder alone: a
+cached result is valid for its key whatever run wrote it.
 """
 
 import hashlib
@@ -69,6 +76,26 @@ def _key(conf: Config, cell: CellModel, dx_mm: float) -> dict[str, Any]:
     if conf.cell.stiff_states:  # the generated step differs (as for the cell-model cache)
         key["stiff_states"] = conf.cell.stiff_states
     return key
+
+
+def numerics_differences(conf: Config, tdim: int) -> list[str]:
+    """How the run's numerics differ from the calibration slab's (empty if it does not).
+
+    The slab is 3-D, split by Strang, with the theta PDE at theta = 0.5 and a consistent mass.
+    """
+    solver = conf.solver
+    differences: list[str] = []
+    if solver.pde.type != "theta":
+        differences.append(f"solver.pde.type = {solver.pde.type!r} (the slab: 'theta')")
+    elif solver.pde.theta != 0.5:
+        differences.append(f"solver.pde.theta = {solver.pde.theta:g} (the slab: 0.5)")
+    if getattr(solver.pde, "lump_mass", False):
+        differences.append("solver.pde.lump_mass = true (the slab: a consistent mass)")
+    if solver.splitting != "strang":
+        differences.append(f"solver.splitting = {solver.splitting!r} (the slab: 'strang')")
+    if tdim < 3:
+        differences.append(f"a {tdim}-D mesh (the slab: 3-D tetrahedra)")
+    return differences
 
 
 def _read_cached(path: Path, key: dict[str, Any]) -> dict[str, float] | None:
@@ -150,6 +177,12 @@ def calibrated_conductivities(
     """
     unit = mesh_unit(conf, geo)
     dx_mm = float(ureg.Quantity(mean_edge_length(geo.mesh, comm), unit).to("mm").magnitude)
+    differences = numerics_differences(conf, geo.mesh.topology.dim)
+    if differences and comm.rank == 0:
+        logger.warning(
+            "ep.conductivity.calibrate measures the velocities on a slab with numerics unlike this "
+            "run, so the run's velocities will differ from the targets: " + "; ".join(differences),
+        )
     outcome: tuple[str, Any] | None = None
     original: Exception | None = None
     if comm.rank == 0:
