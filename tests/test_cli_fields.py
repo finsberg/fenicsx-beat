@@ -164,3 +164,32 @@ def test_fields_file_is_in_the_physics_hash(shared):
     assert physics_hash(conf("b.h5")) == a  # same content, another path
     assert physics_hash(conf("c.h5")) != a
     assert conf("a.h5").fields["celltype"].file == (shared / "a.h5").resolve()
+
+
+def test_a_fields_description_is_not_physics(shared):
+    import toml
+    from cli_helpers import minimal_config_dict
+
+    from beat.cli.overrides import load_config
+
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        (shared / "slab.h5").write_bytes(b"geometry")
+        (shared / "a.h5").write_bytes(b"one")
+    comm.barrier()
+
+    def conf(**field):
+        data = minimal_config_dict(shared) if comm.rank == 0 else None
+        data = comm.bcast(data, root=0)
+        data["geometry"] = {"type": "file", "path": "slab.h5"}
+        data["fields"] = {"f": {"file": "a.h5", "name": "f", "element": "P_1", **field}}
+        path = shared / "config.toml"
+        if comm.rank == 0:
+            path.write_text(toml.dumps(data))
+        comm.barrier()
+        c = load_config(path, environ={})
+        comm.barrier()
+        return c
+
+    first = physics_hash(conf(description="a scaling"))
+    assert physics_hash(conf(description="another description")) == first

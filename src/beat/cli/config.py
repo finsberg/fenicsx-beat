@@ -877,12 +877,19 @@ class FieldConfig(_Base):
     file: Path = Field(description="The io4dolfinx file holding the field, relative to the config")
     name: str = Field(description="The field's name inside `file`")
     element: str = Field(description='The finite element of the field, e.g. "P_1" or "DG_0"')
-    unit: str | None = Field(default=None, description="The unit of the values")
+    unit: str | None = Field(
+        default=None,
+        description="The unit of the values; informational, not applied (a cell parameter takes "
+        "the values in its own unit)",
+    )
     values: dict[str, float] | None = Field(
         default=None,
         description="A legend of the allowed values, name to number (a categorical field)",
     )
-    description: str | None = Field(default=None, description="What the field is")
+    description: str | None = Field(
+        default=None,
+        description="What the field is; informational, and not physics",
+    )
 
     @model_validator(mode="after")
     def _says_what_it_is(self) -> "FieldConfig":

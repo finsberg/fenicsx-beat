@@ -388,9 +388,9 @@ inside it.
 | `file` | path | **required** | The io4dolfinx file holding the field, relative to the config |
 | `name` | str | **required** | The field's name inside `file` |
 | `element` | str | **required** | The finite element of the field, e.g. "P_1" or "DG_0" |
-| `unit` | str (optional) | – | The unit of the values |
+| `unit` | str (optional) | – | The unit of the values; informational, not applied (a cell parameter takes the values in its own unit) |
 | `values` | dict[str, float] (optional) | – | A legend of the allowed values, name to number (a categorical field) |
-| `description` | str (optional) | – | What the field is |
+| `description` | str (optional) | – | What the field is; informational, and not physics |
 
 ## `[postprocess]`
 

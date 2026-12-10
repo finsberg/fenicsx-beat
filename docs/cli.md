@@ -108,10 +108,15 @@ file = "celltype.h5"        # an io4dolfinx function file, relative to the confi
 name = "celltype"           # the field's name inside the file
 element = "P_1"             # a cell parameter needs a scalar P1 field
 values = { endo = 0, mid = 1, epi = 2 }   # optional legend: a categorical field
+description = "ToR-ORd cell type"         # optional; `unit` too: informational, not applied
 
 [cell.parameters]
 G_Kr = { field = "celltype" }
 ```
+
+A table needs at least one of `unit`, `values` and `description`. `unit` and `description` say
+what the field is and change nothing: the values are not converted, and `description` is not part
+of the physics hash, so editing it does not stop a restart.
 
 A cell parameter given as `{field = "<name>"}` is taken per node from a P1 field, in the
 parameter's own unit. A field with a `values` legend is categorical: a value outside the legend

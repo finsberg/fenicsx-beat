@@ -314,6 +314,7 @@ def physics_hash(conf: Config) -> str:
     _drop_unset(data, "ep.conductivity", "calibrate")  # not in beat <= 0.17
     for field in data.get("fields", {}).values():
         field["file"] = file_hash(field["file"])  # the contents, not the path
+        field.pop("description", None)  # informational, not physics
     blob = json.dumps(data, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
