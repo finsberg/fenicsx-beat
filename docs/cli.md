@@ -106,7 +106,7 @@ in the geometry file. The table wins, and the log says which one was used.
 [fields.celltype]
 file = "celltype.h5"        # an io4dolfinx function file, relative to the config
 name = "celltype"           # the field's name inside the file
-element = "P_1"             # or "DG_0", ...
+element = "P_1"             # a cell parameter needs a scalar P1 field
 values = { endo = 0, mid = 1, epi = 2 }   # optional legend: a categorical field
 
 [cell.parameters]
@@ -394,10 +394,12 @@ no header with `names = [...]`, positions in `unit`, one of `m`, `cm` and `mm`) 
 the geometry's own electrodes (`geometry.type = "file"` or `"folder"`, a cardiac-geometriesx
 geometry). Give at most one of the table and the file. A config with neither is refused when it is
 loaded unless its geometry is a file or a folder, and by `beat post` when that geometry has no
-electrodes either. A 2-D mesh takes electrodes from a file or the
-geometry file with `z = 0`. `conductivity = "run"` (the default) recovers with the run's
+electrodes either. On a 2-D mesh the inline table gives 2-D positions, while a file and the
+geometry give 3-D ones whose `z` must be 0 (it is dropped). `conductivity = "run"` (the default) recovers with the run's
 conductivity tensor (the calibrated one, with `ep.conductivity.calibrate`), and `"identity"` with
-the unit tensor and `C_m = 1`, a scaled potential. The electrodes' unit defaults to the mesh unit.
+the unit tensor and `C_m = 1`, a scaled potential. The electrodes' unit defaults to the mesh unit;
+for a `file` that unit, given or by default, must be `m`, `cm` or `mm` (set `unit` when the mesh
+unit is another). The geometry's own electrodes are in its unit, and `unit` does not apply to them.
 
 - `ecg.csv` has `time`, then one column per electrode, in the order given: the electrodes you
   give, and nothing else.
