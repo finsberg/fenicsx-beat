@@ -95,6 +95,30 @@ inside the mesh but simply hadn't activated by the end of the recorded run. Also
 like Mitchell-Schaeffer (used by a couple of templates, e.g. `irksome_model_gotranx`) has `v`
 roughly in `[0, 1]`, so its threshold should be something like `0.5` instead.
 
+(fields)=
+## Fields and per-node cell parameters
+
+A field is a scalar function on the mesh, such as a cell type or a scaling of a conductance. It
+is found by name: a `[fields.<name>]` table in the config, or, without one, a field of that name
+in the geometry file. The table wins, and the log says which one was used.
+
+```toml
+[fields.celltype]
+file = "celltype.h5"        # an io4dolfinx function file, relative to the config
+name = "celltype"           # the field's name inside the file
+element = "P_1"             # or "DG_0", ...
+values = { endo = 0, mid = 1, epi = 2 }   # optional legend: a categorical field
+
+[cell.parameters]
+G_Kr = { field = "celltype" }
+```
+
+A cell parameter given as `{field = "<name>"}` is taken per node from a P1 field, in the
+parameter's own unit. A field with a `values` legend is categorical: a value outside the legend
+refuses the run, and `cell.steady_state` paces one cell per category, each cached on its own under
+`init_states/`. A continuous field (no legend) cannot be combined with `steady_state`. Per-node
+parameters need the dolfin ODE solver and cannot be combined with `cell.layers`.
+
 ## Commands
 
 `validate-config`, `geometry`, `run` and `post` all take a config path and accept repeatable
@@ -212,6 +236,42 @@ needs it beside the keys above. A PETSc built without hypre is refused when the 
 `linear_solver = "direct"` is then the way back.
 ```
 
+(calibration)=
+### Calibrated conductivities
+
+On a coarse mesh the conduction velocity of the standard conductivities is wrong. With
+`ep.conductivity.calibrate`, `beat run` tunes the conductivities until a plane wave in a slab of
+this mesh's mean edge length has the wanted velocities, with `beat.conduction_velocity.
+calibrate_conductivities` and the run's own cell model, time step, `C_m` and `chi`:
+
+```toml
+[ep.conductivity]
+calibrate = { longitudinal = "0.6 mm/ms", transverse = "0.3 mm/ms", start = "Niederer", rtol = 0.02 }
+```
+
+`start` (`"Niederer"` or `"Bishop"`) is the conductivities the search starts from, and `rtol` the
+accepted relative error of the velocities (a missed target gives a warning). The result is cached
+in `output/calibration/<hash>.json`, keyed on everything it depends on, and kept by `--overwrite`;
+it is recorded in `run.json` in S/m. `beat post` reads it from there for the ECG and never
+calibrates, and refuses a `run.json` without it. It cannot be combined with `preset` or `sigma_*`.
+The calibration runs on rank 0 alone.
+
+(c-step)=
+### The compiled cell step
+
+`solver.ode.backend = "c"` steps the cell model with beat's compiled C code in place of the numpy
+step, which is much faster on a large mesh. `solver.ode.threads` sets the number of OpenMP threads
+(more than one needs the C backend and an OpenMP compiler); the result does not depend on it.
+`beat` refuses the C backend at the start when there is no C compiler, or no OpenMP for
+`threads > 1`, and with `cell.stiff_states`. Neither option is physics, so a restart may change
+them. The steady-state pacing of `cell.steady_state` stays numpy.
+
+```toml
+[solver.ode]
+backend = "c"
+threads = 4
+```
+
 (overrides)=
 ## Overrides
 
@@ -327,6 +387,14 @@ LL = [17.0, 11.0, 7.0]
 V1 = [-3.0, 4.0, -9.0]
 # ... V2 to V6
 ```
+
+Instead of the inline table, the electrodes can come from a CSV `file` (a `name,x,y,z` header, or
+no header with `names = [...]`, positions in `unit`, one of `m`, `cm` and `mm`) or, with neither, from
+the geometry file's own electrodes (`geometry.type = "file"`). Give at most one of the table and the
+file; a config with no electrodes anywhere is refused. A 2-D mesh takes electrodes from a file or the
+geometry file with `z = 0`. `conductivity = "run"` (the default) recovers with the run's
+conductivity tensor (the calibrated one, with `ep.conductivity.calibrate`), and `"identity"` with
+the unit tensor and `C_m = 1`, a scaled potential. The electrodes' unit defaults to the mesh unit.
 
 - `ecg.csv` has `time`, then one column per electrode, in the order given: the electrodes you
   give, and nothing else.

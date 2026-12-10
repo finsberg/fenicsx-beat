@@ -17,6 +17,10 @@
 - `type = "file"`: with a `recipe`, `beat geometry` and `beat run` build the file when it is missing or
   stale; `beat run --no-prepare` and `beat post` refuse a stale one instead. The file's own unit wins
   over `geometry.unit` (a differing one only warns).
+- Fields (a cell type, a scaling): `[fields.<name>]` (`file`, `name`, `element`, optional `values` legend)
+  or a field of that name in the geometry file; the table wins. `cell.parameters.<p> = {field = "<name>"}`
+  takes a parameter per node from it. With a legend (categorical) `cell.steady_state` paces one cell per
+  category; a continuous field cannot be paced, and field parameters do not combine with `cell.layers`.
 - `geometry.unit` is the length unit of the mesh coordinates (e.g. `"mm"`, `"cm"`); everything else
   (conductivities, $\chi$, stimulus boxes, electrode positions) is interpreted against it. Match it to
   the generator's numbers: `biv_ellipsoid` dimensions are in cm (set `geometry.unit = "cm"`);
