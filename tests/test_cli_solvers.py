@@ -8,6 +8,7 @@ from cli_helpers import minimal_config_dict
 import beat
 from beat.cli.cellmodel import build_cell_model, build_region_markers
 from beat.cli.config import Config, ConfigError
+from beat.cli.fields import Field
 from beat.cli.geometry import build_conductivity, build_geometry
 from beat.cli.overrides import load_config
 from beat.cli.solvers import build_ode, build_pde, check_backends_available, ode_space
@@ -38,7 +39,12 @@ def tmp_path(tmp_path):
     return MPI.COMM_WORLD.bcast(tmp_path, root=0)
 
 
-def assemble(tmp_path, solver=None, cell=None):
+def assemble(tmp_path, solver=None, cell=None, field=None):
+    """Build the PDE and ODE solver of the minimal config.
+
+    ``field``, a function of the coordinates, becomes the per-node field ``f`` that
+    ``cell.parameters`` may name.
+    """
     data = minimal_config_dict(tmp_path)
     if solver:
         data["solver"].update(solver)
@@ -51,7 +57,18 @@ def assemble(tmp_path, solver=None, cell=None):
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
     stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
     pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
-    model = build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD)
+    fields = None
+    if field is not None:
+        f = dolfinx.fem.Function(ode_space(geo.mesh))
+        f.interpolate(field)
+        fields = {"f": Field(function=f, values=None, source="config")}
+    model = build_cell_model(
+        conf.cell,
+        tmp_path / "c",
+        MPI.COMM_WORLD,
+        fields=fields,
+        V=ode_space(geo.mesh) if fields else None,
+    )
     markers = build_region_markers(conf.cell, geo, ode_space(geo.mesh))
     ode = build_ode(conf.solver, model, markers, pde, time, monitor=None)
     return pde, ode
@@ -247,17 +264,22 @@ requires_openmp = pytest.mark.skipif(
 )
 
 
-def _ode_run(tmp_path, backend, threads=1, scheme="rush_larsen_2", steps=20):
+def _ode_run(tmp_path, backend, threads=1, scheme="rush_larsen_2", steps=20, cell=None, field=None):
     _, ode = assemble(
         tmp_path / backend,
         solver={"ode": {"type": "dolfin", "backend": backend, "threads": threads}},
-        cell={"scheme": scheme},
+        cell={"scheme": scheme, **(cell or {})},
+        field=field,
     )
-    ode.v_ode.x.array[:] = np.linspace(-80.0, 20.0, ode.v_ode.x.array.size)
-    ode.pde_to_ode()
+    # off rest (v = 0, h = 1 is an equilibrium of the model), so the states move
+    ode.v_ode.x.array[:] = np.linspace(0.05, 0.9, ode.v_ode.x.array.size)
+    ode.from_dolfin()
+    start = np.array(ode.full_values)
     for i in range(steps):
         ode.step(i * 0.1, 0.1)
-    return np.array(ode.full_values), ode
+    values = np.array(ode.full_values)
+    assert not np.allclose(values, start), "the states did not move"
+    return values, ode
 
 
 @requires_cc
@@ -265,6 +287,34 @@ def test_c_step_matches_numpy(tmp_path):
     ref, _ = _ode_run(tmp_path, "numpy")
     got, ode = _ode_run(tmp_path, "c")
     assert type(ode._ode.fun).__name__ == "CScheme"
+    np.testing.assert_allclose(got, ref, rtol=1e-12)
+
+
+@requires_cc
+def test_c_step_matches_numpy_with_per_node_parameters(tmp_path):
+    """Task 4's (n, num_points) parameter array reaches the C step as it reaches numpy's."""
+    cell = {"parameters": {"tau_close": {"field": "f"}}}
+
+    def field(x):
+        return 100.0 + 50.0 * x[0]
+
+    ref, numpy_ode = _ode_run(tmp_path, "numpy", cell=cell, field=field)
+    got, ode = _ode_run(tmp_path, "c", cell=cell, field=field)
+    assert type(ode._ode.fun).__name__ == "CScheme"
+    assert ode._ode.parameters.ndim == 2
+    np.testing.assert_allclose(got, ref, rtol=1e-12)
+    # the field matters: a uniform tau_close steps to other states
+    uniform, _ = _ode_run(tmp_path / "uniform", "c")
+    assert not np.allclose(got, uniform)
+
+
+@requires_cc
+def test_c_step_matches_numpy_in_every_region(tmp_path):
+    """Several regions share one compiled step (DolfinMultiODESolver)."""
+    layers = {"layers": {"method": "transmural", "endo_markers": ["X0"], "epi_marker": "X1"}}
+    ref, _ = _ode_run(tmp_path, "numpy", cell=layers)
+    got, ode = _ode_run(tmp_path, "c", cell=layers)
+    assert isinstance(ode, beat.odesolver.DolfinMultiODESolver)
     np.testing.assert_allclose(got, ref, rtol=1e-12)
 
 
@@ -291,6 +341,11 @@ def test_threads_need_the_c_backend_and_openmp(tmp_path, monkeypatch):
     monkeypatch.setattr("beat.cli.runner.build_geometry", no_geometry)
     with pytest.raises(ConfigError, match="threads"):
         check_backends_available(conf.solver)
+    # and the run refuses before it builds a geometry
+    from beat.cli.runner import build_simulation
+
+    with pytest.raises(ConfigError, match="threads"):
+        build_simulation(conf)
 
 
 def test_c_backend_without_a_compiler_is_refused(tmp_path, monkeypatch):

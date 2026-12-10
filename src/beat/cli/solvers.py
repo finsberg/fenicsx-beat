@@ -5,6 +5,8 @@ import logging
 import shutil
 from typing import Any, Mapping
 
+from mpi4py import MPI
+
 import dolfinx
 import numpy as np
 
@@ -37,7 +39,12 @@ def _require(module: str):
         raise ConfigError(_HINTS[module]) from e
 
 
-def check_backends_available(solver: SolverConfig) -> None:
+def check_backends_available(solver: SolverConfig, comm: MPI.Intracomm = MPI.COMM_WORLD) -> None:
+    """Refuse a backend that cannot run here, before anything is built.
+
+    The C checks are agreed over ``comm`` (a rank that lacks the compiler or OpenMP refuses for
+    every rank), so no rank refuses while another goes on into the collective compile.
+    """
     if solver.pde.type == "irksome" or solver.ode.type == "irksome":
         _require("irksome")
     if solver.ode.type == "external_operator":
@@ -46,12 +53,16 @@ def check_backends_available(solver: SolverConfig) -> None:
         from .. import c_backend
 
         compiler = c_backend.default_compiler()
-        if shutil.which(compiler) is None:
+        has_compiler = comm.allreduce(shutil.which(compiler) is not None, op=MPI.LAND)
+        if not has_compiler:
             raise ConfigError(
                 f"solver.ode.backend = 'c' needs a C compiler, and {compiler!r} was not found: "
                 "install one, set $CC, or use backend = 'numpy'",
             )
-        if solver.ode.threads > 1 and not c_backend.openmp_available(compiler):
+        if solver.ode.threads > 1 and not comm.allreduce(
+            c_backend.openmp_available(compiler),
+            op=MPI.LAND,
+        ):
             raise ConfigError(
                 f"solver.ode.threads = {solver.ode.threads} needs OpenMP, which {compiler!r} "
                 "cannot build: use threads = 1",

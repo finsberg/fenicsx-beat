@@ -272,7 +272,7 @@ def build_simulation(
     imported before UFL forms are built (import-order requirement), and a missing optional
     backend should surface as a ConfigError before any expensive set-up.
     """
-    check_backends_available(conf.solver)
+    check_backends_available(conf.solver, comm)
     # The geometry first: the cell model's caches go into the output folder, which a run that
     # `--no-prepare` refuses must not create.
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
