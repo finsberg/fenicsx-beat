@@ -269,8 +269,8 @@ def _file_geometry_physics(geometry: Any, dumped: dict[str, Any]) -> dict[str, A
 
 
 def _drop_unset(data: dict[str, Any], *keys: str) -> None:
-    """Remove the top-level ``keys`` of ``data`` that are empty, so that a config key added
-    later hashes as before while a config leaves it unset."""
+    """Remove the ``keys`` of ``data`` (the dumped config, or a table of it) that are empty, so
+    that a config key added later hashes as before while a config leaves it unset."""
     for key in keys:
         if not data.get(key):
             data.pop(key, None)
@@ -308,6 +308,7 @@ def physics_hash(conf: Config) -> str:
     if conf.geometry.type == "file":
         data["geometry"] = _file_geometry_physics(conf.geometry, data["geometry"])
     _drop_unset(data, "fields")
+    _drop_unset(data["ep"]["conductivity"], "calibrate")
     for field in data.get("fields", {}).values():
         field["file"] = file_hash(field["file"])  # the contents, not the path
     blob = json.dumps(data, sort_keys=True).encode()

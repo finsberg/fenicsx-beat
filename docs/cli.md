@@ -264,10 +264,11 @@ discriminated unions, and an unwieldy auto-generated `--help`).
 ```text
 output/
   config.resolved.toml     # the fully resolved configuration of the (latest) run
-  run.json                 # versions, n_ranks, start/end wall time, status: running/finished/failed
+  run.json                 # versions, n_ranks, start/end wall time, status: running/finished/failed; the calibrated conductivities (S/m) under "conductivity"
   output.log               # log file (output_all_cpus.log too when running on >1 rank)
   cell_model_<hash>.py      # gotranx-generated code for cell.ode_file (hash: file contents + scheme + stiff_states); kept by --overwrite
   init_states/<region>_<hash>.npy   # cached single-cell steady state (only if cell.steady_state is set); kept by --overwrite
+  calibration/<hash>.json   # cached calibrated conductivities (only with ep.conductivity.calibrate); kept by --overwrite
   results.h5               # io4dolfinx: v (+ output.fields), every output.save_every
   restart.h5                # io4dolfinx: v and every ODE state, every output.checkpoint_every and at the end
   restart.json              # {"ep": {t, step, physics_hash, functions, state_names, solver}}: the latest complete checkpoint and a hash of the run's physics (beat <= 0.7.2 wrote these keys at the top level; still read)
@@ -377,7 +378,7 @@ Re-running into a non-empty output folder (e.g. an array-job index collision, or
 by hand) is refused by default -- `beat` never silently deletes anything:
 
 - `--overwrite` deletes *only the artifacts `beat` itself wrote* (everything listed above, plus
-  `post/`, except the content-hashed `cell_model_<hash>.py`/`init_states/` caches, which stay valid
+  `post/`, except the content-hashed `cell_model_<hash>.py`/`init_states/`/`calibration/` caches, which stay valid
   and are reused) and starts fresh. It does so only *after* the new config has been fully
   validated (the simulation is built first), so a mistake in the config never costs the previous
   results. Anything else in that folder -- notably your own `config.toml`/`.ode` files, if the

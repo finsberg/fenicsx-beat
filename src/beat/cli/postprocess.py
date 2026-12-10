@@ -22,6 +22,7 @@ import scifem
 
 from ..ecg import ECGRecovery, ElectrodePotentials, LeadSystem, twelve_lead
 from ..units import ureg
+from .calibration import conductivities
 from .config import Config, ConfigError
 from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .overrides import legacy_defaults_hint, load_config, physics_hash
@@ -150,7 +151,12 @@ def _ecg_setup(
         v=v,
         sigma_b=ecg.sigma_b,
         C_m=conf.ep.C_m.to(f"uF/{unit}**2").magnitude,
-        M=build_conductivity(conf.ep, geo, conf.geometry.fibers),
+        M=build_conductivity(
+            conf.ep,
+            geo,
+            conf.geometry.fibers,
+            conductivities(conf, geo, geo.mesh.comm),
+        ),
     )
     return ElectrodePotentials(recovery, points), system, list(electrodes)
 

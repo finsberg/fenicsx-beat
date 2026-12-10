@@ -373,8 +373,35 @@ def build_fibers(geo: CLIGeometry, fibers: FibersConfig) -> Any:
     return dolfinx.fem.Constant(geo.mesh, vec)
 
 
-def build_conductivity(ep: EPConfig, geo: CLIGeometry, fibers: FibersConfig) -> Any:
-    g = ep.conductivity.resolved()
+def mean_edge_length(mesh: dolfinx.mesh.Mesh, comm: MPI.Intracomm) -> float:
+    """The mean length of the mesh's edges, in mesh units, over every edge (each counted once,
+    by the rank that owns it). Collective."""
+    mesh.topology.create_entities(1)
+    mesh.topology.create_connectivity(1, mesh.topology.dim)
+    imap = mesh.topology.index_map(1)
+    edges = np.arange(imap.size_local, dtype=np.int32)
+    # Geometry nodes of each edge; the first two are its vertices (higher-order meshes add more).
+    nodes = dolfinx.mesh.entities_to_geometry(mesh, 1, edges)
+    x = mesh.geometry.x
+    local = float(np.linalg.norm(x[nodes[:, 1]] - x[nodes[:, 0]], axis=1).sum())
+    total = comm.allreduce(local, op=MPI.SUM)
+    count = comm.allreduce(imap.size_local, op=MPI.SUM)
+    return total / count
+
+
+def build_conductivity(
+    ep: EPConfig,
+    geo: CLIGeometry,
+    fibers: FibersConfig,
+    conductivities: dict[str, Any] | None = None,
+) -> Any:
+    """The conductivity tensor ``M`` (a float without fibers) of ``conductivities``.
+
+    ``conductivities`` (``g_il``, ``g_it``, ``g_el``, ``g_et``) defaults to the preset and
+    ``sigma_*`` of ``[ep.conductivity]``; a calibrated set must be passed
+    (:func:`beat.cli.calibration.conductivities`).
+    """
+    g = ep.conductivity.resolved() if conductivities is None else conductivities
     f0 = build_fibers(geo, fibers)
     if f0 is None:
         s_l, _ = get_harmonic_mean_conductivity(ep.chi, **g)

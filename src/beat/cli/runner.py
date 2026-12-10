@@ -35,6 +35,8 @@ import numpy as np
 
 from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
+from .calibration import FOLDER as CALIBRATION_FOLDER
+from .calibration import conductivities as resolve_conductivities
 from .cellmodel import CellModel, build_cell_model, build_region_markers, state_index
 from .config import Config, ConfigError, FieldRef, config_warnings, ms
 from .fields import lookup_field
@@ -73,6 +75,8 @@ class Simulation:
     cell: CellModel
     stimuli: StimulusSet
     V_ode: Any
+    #: ``g_il``, ``g_it``, ``g_el``, ``g_et`` the PDE was built with
+    conductivities: dict[str, Any] | None = None
 
 
 # Everything beat itself writes into an output folder (``beat run``: results, restarts,
@@ -90,10 +94,10 @@ _ARTIFACT_NAMES = (
     "output_all_cpus.log",
     "post",
 )
-# The content-hashed cell-model caches (``cell_model_<hash>.py``, ``init_states/``) are beat's
-# too but are *kept* by --overwrite: they are always valid for their hash, and they are built
-# (as part of validating the config) before the old results are wiped.
-_CACHE_NAMES = ("init_states",)
+# The content-hashed caches (``cell_model_<hash>.py``, ``init_states/``, ``calibration/``) are
+# beat's too but are *kept* by --overwrite: they are always valid for their hash, and they are
+# built (as part of validating the config) before the old results are wiped.
+_CACHE_NAMES = ("init_states", CALIBRATION_FOLDER)
 _CACHE_GLOBS = ("cell_model_*.py",)
 
 
@@ -291,7 +295,8 @@ def build_simulation(
     unit = mesh_unit(conf, geo)
     time = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(0.0))
     stimuli = build_stimuli(conf.stimulus, geo, conf.ep, time, unit, conf.solver.t_end_ms())
-    M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
+    g = resolve_conductivities(conf, geo, comm, cell)
+    M = build_conductivity(conf.ep, geo, conf.geometry.fibers, g)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
     pde: Any = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
     markers = build_region_markers(conf.cell, geo, V_ode)
@@ -305,7 +310,7 @@ def build_simulation(
         merge_half_steps=conf.solver.merge_half_steps,
         monitor=monitor or NullMonitor(),
     )
-    return Simulation(conf, geo, time, pde, ode, solver, cell, stimuli, V_ode)
+    return Simulation(conf, geo, time, pde, ode, solver, cell, stimuli, V_ode, g)
 
 
 def _save_results(sim: Simulation, t: float) -> None:
@@ -465,6 +470,11 @@ def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
         "restart": restart,
         "status": "running",
     }
+    if conf.ep.conductivity.calibrate is not None and sim.conductivities is not None:
+        # the calibrated conductivities (S/m), which the config does not hold
+        record["conductivity"] = {
+            k: float(v.to("S/m").magnitude) for k, v in sim.conductivities.items()
+        }
     _write_json(folder / RUN_META, record, comm)
 
     try:

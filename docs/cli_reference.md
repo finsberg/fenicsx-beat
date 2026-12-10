@@ -166,7 +166,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 |---|---|---|---|
 | `chi` | Quantity | `'1400 cm**-1'` | Surface to volume ratio |
 | `C_m` | Quantity | `'1 uF/cm**2'` | Membrane capacitance |
-| `conductivity` | ConductivityConfig | `ConductivityConfig(preset=None, sigma_il=None, sigma_it=None, sigma_el=None, sigma_et=None)` |  |
+| `conductivity` | ConductivityConfig | `ConductivityConfig(preset=None, sigma_il=None, sigma_it=None, sigma_el=None, sigma_et=None, calibrate=None)` |  |
 
 ### ConductivityConfig
 
@@ -177,6 +177,21 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `sigma_it` | Quantity (optional) | – |  |
 | `sigma_el` | Quantity (optional) | – |  |
 | `sigma_et` | Quantity (optional) | – |  |
+| `calibrate` | CalibrateConfig (optional) | – | Tune the conductivities to target velocities instead (excludes preset and sigma_*) |
+
+### CalibrateConfig
+
+Conductivities tuned so that plane waves along and across the fibres travel at the
+target velocities on a slab of the mesh's mean edge length, with
+beat.conduction_velocity.calibrate_conductivities. The result is cached in
+`<output.folder>/calibration/`, keyed by everything it depends on.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `longitudinal` | Quantity | **required** | Target conduction velocity along the fibres (a bare number is mm/ms) |
+| `transverse` | Quantity | **required** | Target conduction velocity across the fibres (a bare number is mm/ms) |
+| `start` | 'Niederer' \| 'Bishop' | `'Niederer'` | Literature set the calibration starts from and scales |
+| `rtol` | float | `0.02` | Relative tolerance on the velocities |
 
 ## `[cell]`
 

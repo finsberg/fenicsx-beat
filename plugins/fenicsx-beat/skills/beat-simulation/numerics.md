@@ -75,8 +75,9 @@ PETSc's default, 1e-5, is too loose.
 - Whole hearts in the demos: about 1 mm with conductivities calibrated for that mesh
   (`scripts/durrer_activation_full.py`), or 3 mm with calibration for a quick look (the Durrer demo).
 - Coarser meshes (0.5–1 mm and above): calibrate the conductivities so the wave has the wanted speed
-  on that mesh (`beat.conduction_velocity.calibrate_conductivities`), or use reaction-eikonal, which
-  is built for coarse meshes.
+  on that mesh (`beat.conduction_velocity.calibrate_conductivities`; in the CLI
+  `ep.conductivity.calibrate = { longitudinal = "0.6 mm/ms", transverse = "0.3 mm/ms" }`, cached
+  per mesh size), or use reaction-eikonal, which is built for coarse meshes.
 - Always check propagation in a smoke run, and say which mesh size the result is valid for.
 
 ## Conductivities and units

@@ -33,6 +33,8 @@ Time = Annotated[Quantity, PydanticPintQuantity("ms")]
 SigmaQ = Annotated[Quantity, PydanticPintQuantity("S/m")]
 InvLength = Annotated[Quantity, PydanticPintQuantity("cm**-1")]
 Capacitance = Annotated[Quantity, PydanticPintQuantity("uF/cm**2")]
+#: A conduction velocity; a bare number is mm/ms
+Velocity = Annotated[Quantity, PydanticPintQuantity("mm/ms", strict=False)]
 
 
 class ConfigError(ValueError):
@@ -235,6 +237,25 @@ GeometryConfig = Annotated[
 # --- electrophysiology ------------------------------------------------------------------
 
 
+class CalibrateConfig(_Base):
+    """Conductivities tuned so that plane waves along and across the fibres travel at the
+    target velocities on a slab of the mesh's mean edge length, with
+    beat.conduction_velocity.calibrate_conductivities. The result is cached in
+    `<output.folder>/calibration/`, keyed by everything it depends on."""
+
+    longitudinal: Velocity = Field(
+        description="Target conduction velocity along the fibres (a bare number is mm/ms)",
+    )
+    transverse: Velocity = Field(
+        description="Target conduction velocity across the fibres (a bare number is mm/ms)",
+    )
+    start: Literal["Niederer", "Bishop"] = Field(
+        default="Niederer",
+        description="Literature set the calibration starts from and scales",
+    )
+    rtol: float = Field(default=0.02, gt=0, description="Relative tolerance on the velocities")
+
+
 class ConductivityConfig(_Base):
     preset: Literal["Niederer", "Bishop"] | None = Field(
         default=None,
@@ -245,10 +266,41 @@ class ConductivityConfig(_Base):
     sigma_it: SigmaQ | None = None
     sigma_el: SigmaQ | None = None
     sigma_et: SigmaQ | None = None
+    calibrate: CalibrateConfig | None = Field(
+        default=None,
+        description="Tune the conductivities to target velocities instead (excludes preset "
+        "and sigma_*)",
+    )
+
+    @model_validator(mode="after")
+    def _calibrate_alone(self) -> "ConductivityConfig":
+        if self.calibrate is None:
+            return self
+        given = [
+            name
+            for name in ("preset", "sigma_il", "sigma_it", "sigma_el", "sigma_et")
+            if getattr(self, name) is not None
+        ]
+        if given:
+            raise ValueError(
+                f"ep.conductivity.calibrate computes the conductivities; remove "
+                f"{', '.join(given)} (calibrate.start chooses the set it starts from)",
+            )
+        return self
 
     def resolved(self) -> dict[str, Quantity]:
+        """The conductivities ``g_il``, ``g_it``, ``g_el``, ``g_et`` of the preset and sigma_*.
+
+        Not for a calibrated set: those are computed
+        (:func:`beat.cli.calibration.conductivities`).
+        """
         from ..conductivities import default_conductivities
 
+        if self.calibrate is not None:
+            raise ConfigError(
+                "ep.conductivity.calibrate: the conductivities are computed by the "
+                "calibration, not resolved from the config",
+            )
         values = default_conductivities(self.preset or "Niederer")
         out = {k: values[k] for k in ("g_il", "g_it", "g_el", "g_et")}
         for short in ("il", "it", "el", "et"):

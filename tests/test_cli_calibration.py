@@ -1,0 +1,320 @@
+"""``[ep.conductivity] calibrate``: conductivities tuned to target velocities, cached by content.
+
+``beat.conduction_velocity.calibrate_conductivities`` runs plane waves on a slab and takes
+minutes, so every test here replaces it with a recording stub.
+"""
+
+import json
+import math
+
+from mpi4py import MPI
+
+import dolfinx
+import numpy as np
+import pytest
+import toml
+from cli_helpers import MITCHELL_SCHAEFFER_ODE, minimal_config_dict
+
+import beat.conduction_velocity as cv
+from beat.cli.calibration import calibrated_conductivities
+from beat.cli.cellmodel import build_cell_model
+from beat.cli.config import ConfigError
+from beat.cli.geometry import build_geometry, mean_edge_length
+from beat.cli.overrides import load_config, physics_hash
+from beat.units import ureg
+
+#: What the stub "calibrates" to, in S/m
+STUB = {"g_il": 0.31, "g_it": 0.051, "g_el": 0.71, "g_et": 0.29}
+
+
+class Recorder:
+    """Stands in for ``calibrate_conductivities``: records each call's arguments."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def __call__(self, target_longitudinal, target_transverse, *, conductivities, rtol, **kw):
+        self.calls.append(
+            {
+                "targets": (target_longitudinal, target_transverse),
+                "conductivities": conductivities,
+                "rtol": rtol,
+                **kw,
+            },
+        )
+        return cv.CalibrationResult(
+            conductivities={
+                **{k: v * ureg("S/m") for k, v in STUB.items()},
+                "chi": conductivities["chi"],
+            },
+            scales={"longitudinal": 1.5, "transverse": 2.0},
+            velocities={"longitudinal": 0.6, "transverse": 0.3},
+        )
+
+
+@pytest.fixture
+def stub(monkeypatch):
+    recorder = Recorder()
+    monkeypatch.setattr(cv, "calibrate_conductivities", recorder)
+    return recorder
+
+
+@pytest.fixture
+def shared(tmp_path):
+    """Rank 0's ``tmp_path`` on every rank, for tests that write on rank 0 only."""
+    return MPI.COMM_WORLD.bcast(tmp_path, root=0)
+
+
+CALIBRATE = {"longitudinal": 0.6, "transverse": "0.3 mm/ms"}
+
+
+def write_cfg(folder, calibrate=None, ode=MITCHELL_SCHAEFFER_ODE, **over):
+    """A minimal config with ``calibrate`` (written on rank 0), loaded on every rank."""
+    comm = MPI.COMM_WORLD
+    path = folder / "config.toml"
+    if comm.rank == 0:
+        ep = {"conductivity": {"calibrate": calibrate or CALIBRATE}, **over.pop("ep", {})}
+        data = minimal_config_dict(folder, ep=ep, **over)
+        (folder / "ms.ode").write_text(ode)
+        path.write_text(toml.dumps(data))
+    comm.barrier()
+    return load_config(path, environ={})
+
+
+def calibrate(conf, cache, cell_conf=None):
+    comm = MPI.COMM_WORLD
+    geo = build_geometry(conf.geometry, comm)
+    cell = build_cell_model(cell_conf or conf.cell, conf.output.folder, comm)
+    return calibrated_conductivities(conf, cell, geo, comm, cache)
+
+
+def defaults(conf, **values):
+    """The ``.ode``'s default parameters, in the generated module's order, with ``values``."""
+    cell = build_cell_model(
+        conf.cell.model_copy(update={"parameters": {}}),
+        conf.output.folder,
+        MPI.COMM_SELF,
+    )
+    return cell.module["init_parameter_values"](**values)
+
+
+def num_calls(stub) -> int:
+    """How often the stub ran, on any rank (only rank 0 calibrates)."""
+    return MPI.COMM_WORLD.allreduce(len(stub.calls), op=MPI.SUM)
+
+
+def square_edge_mean(n: int, side: float = 1.0) -> float:
+    """Mean edge length of dolfinx's unit square of ``n x n`` squares, each cut by a diagonal."""
+    h = side / n
+    axis_edges = 2 * n * (n + 1)
+    diagonals = n * n
+    return (axis_edges * h + diagonals * h * math.sqrt(2)) / (axis_edges + diagonals)
+
+
+def test_mean_edge_length():
+    comm = MPI.COMM_WORLD
+    mesh = dolfinx.mesh.create_unit_square(comm, 4, 4)
+    assert mean_edge_length(mesh, comm) == pytest.approx(square_edge_mean(4), rel=1e-12)
+
+
+def test_calibration_is_cached(shared, stub):
+    comm = MPI.COMM_WORLD
+    conf = write_cfg(shared / "a", geometry={"unit": "cm"})
+    first = calibrate(conf, shared / "cache")
+    assert num_calls(stub) == 1
+    files = sorted((shared / "cache" / "calibration").glob("*.json"))
+    assert len(files) == 1 and len(files[0].stem) == 16
+    assert {k: v.to("S/m").magnitude for k, v in first.items()} == pytest.approx(STUB)
+    record = json.loads(files[0].read_text())
+    assert record["conductivities"] == pytest.approx(STUB)
+    assert "key" in record
+
+    second = calibrate(conf, shared / "cache")
+    assert num_calls(stub) == 1
+    assert {k: v.to("S/m").magnitude for k, v in second.items()} == pytest.approx(STUB)
+
+    if comm.rank == 0:
+        (call,) = stub.calls
+        # the mesh's mean edge length, in mm (the geometry is in cm)
+        # to the 12 significant digits of the cache key
+        assert call["dx"] == pytest.approx(10 * square_edge_mean(4), rel=1e-11)
+        assert call["dt"] == pytest.approx(0.1)
+        assert call["targets"][0].to("mm/ms").magnitude == pytest.approx(0.6)
+        assert call["targets"][1].to("mm/ms").magnitude == pytest.approx(0.3)
+        assert call["rtol"] == 0.02
+        assert call["C_m"].to("uF/cm**2").magnitude == pytest.approx(1.0)
+        g = call["conductivities"]
+        assert g["g_il"].to("S/m").magnitude == pytest.approx(0.17)  # the Niederer start
+        assert g["chi"].to("1/cm").magnitude == pytest.approx(1400.0)
+        # the base parameters and the model's default states, the numpy step
+        assert call["init_states"] == pytest.approx([0.0, 1.0])
+        assert call["parameters"] == pytest.approx(defaults(conf))
+        assert call["v_index"] == 0
+        assert call["comm"] is MPI.COMM_SELF
+
+
+def test_calibration_key(shared, stub):
+    comm = MPI.COMM_WORLD
+    cache = shared / "cache"
+    base = write_cfg(shared / "base")
+    calibrate(base, cache)
+    calibrate(base, cache)
+    assert num_calls(stub) == 1  # the same twice hits
+
+    other_ode = MITCHELL_SCHAEFFER_ODE.replace("tau_in = 0.3", "tau_in = 0.31")
+    variants = {
+        "longitudinal": write_cfg(shared / "l", calibrate={**CALIBRATE, "longitudinal": 0.7}),
+        "transverse": write_cfg(shared / "t", calibrate={**CALIBRATE, "transverse": 0.25}),
+        "start": write_cfg(shared / "s", calibrate={**CALIBRATE, "start": "Bishop"}),
+        "rtol": write_cfg(shared / "r", calibrate={**CALIBRATE, "rtol": 0.01}),
+        "dx": write_cfg(shared / "dx", geometry={"dx": 0.2}),
+        "ode": write_cfg(shared / "ode", ode=other_ode),
+        "dt": write_cfg(shared / "dt", solver={"dt": "0.05 ms", "end_time": "0.3 ms"}),
+        "C_m": write_cfg(shared / "cm", ep={"C_m": "2 uF/cm**2"}),
+        "chi": write_cfg(shared / "chi", ep={"chi": "1000 cm**-1"}),
+    }
+    for n, (name, conf) in enumerate(variants.items(), start=2):
+        calibrate(conf, cache)
+        assert num_calls(stub) == n, f"a change of {name} hit the cache"
+    files = list((cache / "calibration").glob("*.json"))
+    assert len(files) == len(variants) + 1
+    if comm.rank == 0:
+        assert {c["conductivities"]["g_il"].to("S/m").magnitude for c in stub.calls} == {
+            0.17,
+            0.34,
+        }
+
+
+def test_field_parameters_calibrate_at_the_model_default(shared, stub):
+    """A field-valued parameter takes the model default; a plain one its value."""
+    comm = MPI.COMM_WORLD
+    conf = write_cfg(
+        shared / "a",
+        cell={"parameters": {"tau_out": 5.0, "tau_close": {"field": "celltype"}}},
+    )
+    # the calibration reads only the cell model's module, step and v index
+    plain = conf.cell.model_copy(update={"parameters": {}})
+    calibrate(conf, shared / "cache", cell_conf=plain)
+    if comm.rank == 0:
+        assert stub.calls[0]["parameters"] == pytest.approx(defaults(conf, tau_out=5.0))
+        assert stub.calls[0]["parameters"] != pytest.approx(defaults(conf))
+
+
+def test_a_corrupt_cache_file_is_recomputed(shared, stub):
+    conf = write_cfg(shared / "a")
+    calibrate(conf, shared / "cache")
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        (path,) = (shared / "cache" / "calibration").glob("*.json")
+        path.write_text("{not json")
+    comm.barrier()
+    calibrate(conf, shared / "cache")
+    assert num_calls(stub) == 2
+
+
+def test_a_failing_calibration_raises_on_every_rank(shared, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("the slab did not conduct")
+
+    monkeypatch.setattr(cv, "calibrate_conductivities", boom)
+    conf = write_cfg(shared / "a")
+    with pytest.raises(RuntimeError, match="did not conduct"):
+        calibrate(conf, shared / "cache")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"sigma_il": "0.2 S/m"}, {"preset": "Bishop"}],
+    ids=["sigma", "preset"],
+)
+def test_calibrate_with_explicit_sigmas_is_refused(shared, extra):
+    comm = MPI.COMM_WORLD
+    folder = shared / "a"
+    path = folder / "config.toml"
+    if comm.rank == 0:
+        data = minimal_config_dict(folder, ep={"conductivity": {"calibrate": CALIBRATE, **extra}})
+        path.write_text(toml.dumps(data))
+    comm.barrier()
+    with pytest.raises(ConfigError, match="calibrate"):
+        load_config(path, environ={})
+
+
+def test_calibrated_values_are_not_resolved(shared):
+    conf = write_cfg(shared / "a")
+    with pytest.raises(ConfigError, match="calibrate"):
+        conf.ep.conductivity.resolved()
+
+
+def test_calibrate_is_physics(shared):
+    conf = write_cfg(shared / "a")
+    other = write_cfg(shared / "b", calibrate={**CALIBRATE, "rtol": 0.01})
+    assert physics_hash(conf) != physics_hash(other)
+
+
+def test_calibrated_conductivities_reach_the_pde(shared, stub, monkeypatch):
+    import beat.cli.runner as runner
+    from beat.cli.geometry import build_conductivity
+    from beat.cli.runner import build_simulation, run
+    from beat.conductivities import get_harmonic_mean_conductivity
+
+    comm = MPI.COMM_WORLD
+    conf = write_cfg(shared / "a")
+    seen = {}
+    build_pde = runner.build_pde
+
+    def spy(solver, mesh, time, M, *args, **kwargs):
+        seen["M"] = M
+        return build_pde(solver, mesh, time, M, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "build_pde", spy)
+    sim = build_simulation(conf, comm)
+    expected, _ = get_harmonic_mean_conductivity(
+        conf.ep.chi,
+        **{k: v * ureg("S/m") for k, v in STUB.items()},
+    )
+    assert seen["M"] == pytest.approx(float(expected))
+    g = {k: v * ureg("S/m") for k, v in STUB.items()}
+    assert build_conductivity(conf.ep, sim.geo, conf.geometry.fibers, g) == pytest.approx(
+        float(expected),
+    )
+
+    out = run(conf)
+    meta = json.loads((out / "run.json").read_text())
+    assert meta["conductivity"] == pytest.approx(STUB)
+    assert num_calls(stub) == 1  # the run hit the cache build_simulation wrote
+
+    # --overwrite leaves the cache alone
+    run(conf, overwrite=True)
+    assert num_calls(stub) == 1
+    assert len(list((out / "calibration").glob("*.json"))) == 1
+
+
+def test_post_ecg_uses_the_calibrated_conductivities(shared, stub, monkeypatch):
+    import beat.cli.postprocess as post
+    from beat.cli.runner import run
+    from beat.conductivities import get_harmonic_mean_conductivity
+
+    comm = MPI.COMM_WORLD
+    conf = write_cfg(
+        shared / "a",
+        postprocess={"ecg": {"electrodes": {"A": [2.0, 0.5]}}},
+    )
+    run(conf)
+    seen = {}
+
+    def spy(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(post, "ECGRecovery", spy)
+    monkeypatch.setattr(post, "ElectrodePotentials", lambda recovery, points: None)
+    geo = build_geometry(conf.geometry, comm)
+    V = dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1))
+    post._ecg_setup(conf, geo, dolfinx.fem.Function(V))
+    expected, _ = get_harmonic_mean_conductivity(
+        conf.ep.chi,
+        **{k: v * ureg("S/m") for k, v in STUB.items()},
+    )
+    assert seen["M"] == pytest.approx(float(expected))
+    assert num_calls(stub) == 1  # post read the run's cache
+    assert np.isfinite(seen["M"])
