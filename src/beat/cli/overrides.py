@@ -231,6 +231,7 @@ def dump_config(conf: Config, path: Path) -> None:
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
         dumped = conf.model_dump(mode="python", exclude_none=True)
+    _drop_unset(dumped, "", "fields")  # no empty [fields] table
     data = _toml_safe(dumped)
     Path(path).write_text(toml.dumps(data))
 
@@ -270,12 +271,14 @@ def _file_geometry_physics(geometry: Any, dumped: dict[str, Any]) -> dict[str, A
     return dumped
 
 
-def _drop_unset(data: dict[str, Any], *keys: str) -> None:
-    """Remove the top-level ``keys`` of ``data`` that are empty, so that a config key added
-    later hashes as before while a config leaves it unset."""
+def _drop_unset(data: dict[str, Any], section: str, *keys: str) -> None:
+    """Remove the ``keys`` of the (dotted, ``"solver.pde"``; ``""`` for the top level)
+    ``section`` of ``data`` that are empty or false, so that a config key added later hashes as
+    before while a config leaves it unset."""
+    target = functools.reduce(lambda d, k: d[k], section.split("."), data) if section else data
     for key in keys:
-        if not data.get(key):
-            data.pop(key, None)
+        if not target.get(key):
+            target.pop(key, None)
 
 
 def physics_hash(conf: Config) -> str:
@@ -296,12 +299,10 @@ def physics_hash(conf: Config) -> str:
     # beat <= 0.12 stored the splitting as solver.theta; hash it the old way so a checkpoint
     # written before solver.splitting existed still restarts.
     data["solver"]["theta"] = {"godunov": 1.0, "strang": 0.5}[data["solver"].pop("splitting")]
-    if not data["cell"].get("stiff_states"):
-        data["cell"].pop("stiff_states", None)  # not in beat <= 0.12; hash the old way
-    if not data["solver"].get("merge_half_steps"):
-        data["solver"].pop("merge_half_steps", None)  # not in beat <= 0.13; hash the old way
-    if not data["solver"]["pde"].get("lump_mass"):
-        data["solver"]["pde"].pop("lump_mass", None)  # not in beat <= 0.15; hash the old way
+    # Keys added later, hashed the old way while unset (empty or false):
+    _drop_unset(data, "cell", "stiff_states")  # not in beat <= 0.12
+    _drop_unset(data, "solver", "merge_half_steps")  # not in beat <= 0.13
+    _drop_unset(data, "solver.pde", "lump_mass")  # not in beat <= 0.15
     # How the cell model is stepped is not physics (the result agrees to round-off)
     for key in ("backend", "threads"):
         data["solver"]["ode"].pop(key, None)
@@ -309,8 +310,8 @@ def physics_hash(conf: Config) -> str:
         data["geometry"].pop("folder", None)
     if conf.geometry.type == "file":
         data["geometry"] = _file_geometry_physics(conf.geometry, data["geometry"])
-    _drop_unset(data, "fields")
-    _drop_unset(data["ep"]["conductivity"], "calibrate")
+    _drop_unset(data, "", "fields")  # not in beat <= 0.17
+    _drop_unset(data, "ep.conductivity", "calibrate")  # not in beat <= 0.17
     for field in data.get("fields", {}).values():
         field["file"] = file_hash(field["file"])  # the contents, not the path
     blob = json.dumps(data, sort_keys=True).encode()

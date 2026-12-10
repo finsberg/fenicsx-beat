@@ -122,6 +122,14 @@ def test_dump_roundtrip(cfg_file, tmp_path):
     assert again.model_dump(mode="json") == conf.model_dump(mode="json")
 
 
+def test_dump_leaves_out_an_empty_fields_table(cfg_file, tmp_path):
+    conf = load_config(cfg_file, environ={})
+    assert conf.fields == {}
+    out = tmp_path / "resolved.toml"
+    dump_config(conf, out)
+    assert "fields" not in toml.loads(out.read_text())
+
+
 @pytest.mark.parametrize(
     "ecg",
     [
