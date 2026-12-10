@@ -339,3 +339,46 @@ def test_validate_config_accepts_a_recipe_without_its_file(cfg, tmp_path):
     MPI.COMM_WORLD.barrier()
     argv = ["validate-config", str(cfg), "--set"]
     assert main([*argv, 'geometry={type="file", path="slab.h5", recipe="slab.toml"}']) == 0
+
+
+# --- a restart with the file geometry, a field parameter and calibrated conductivities ---------
+
+
+def test_restart_with_a_file_geometry_a_field_parameter_and_calibration(tmp_path, monkeypatch):
+    """The new features restart: the calibration is read back from its cache, not redone, and
+    run.json still records the conductivities."""
+    import json
+
+    from test_cli_calibration import Recorder, num_calls
+    from test_cli_fields import _build
+
+    import beat.conduction_velocity as cv
+
+    comm = MPI.COMM_WORLD
+    stub = Recorder()
+    monkeypatch.setattr(cv, "calibrate_conductivities", stub)
+    _build(tmp_path, "g", value=120.0, info={"unit": "ms"})  # a P1 field `celltype`, no recipe
+    data = minimal_config_dict(tmp_path) if comm.rank == 0 else None
+    data = comm.bcast(data, root=0)
+    data["geometry"] = {"type": "file", "path": "g.h5"}
+    data["fields"] = {"f": {"file": "g.h5", "name": "celltype", "element": "P_1", "unit": "ms"}}
+    data["cell"]["parameters"] = {"tau_close": {"field": "f"}}
+    data["ep"] = {"conductivity": {"calibrate": {"longitudinal": 0.6, "transverse": 0.3}}}
+    data["stimulus"] = [
+        {**data["stimulus"][0], "min": [0.0, 0.0, 0.0], "max": [0.0005, 0.0005, 0.0005]},
+    ]
+    data["solver"]["end_time"] = "0.5 ms"
+    data["output"] = {"folder": "out", "save_every": "0.1 ms", "checkpoint_every": "0.1 ms"}
+    cfg = tmp_path / "config.toml"
+    if comm.rank == 0:
+        cfg.write_text(toml.dumps(data))
+    comm.barrier()
+
+    assert main(["run", str(cfg)]) == 0
+    assert main(["run", str(cfg), "--restart", "--set", 'solver.end_time="1 ms"']) == 0
+    assert num_calls(stub) == 1  # the restart read the calibration from its cache
+    record = json.loads((tmp_path / "out" / "run.json").read_text())
+    assert record["restart"] is True and record["status"] == "finished"
+    assert record["conductivity"] == pytest.approx(
+        {"g_il": 0.31, "g_it": 0.051, "g_el": 0.71, "g_et": 0.29},
+    )
