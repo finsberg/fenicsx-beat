@@ -353,6 +353,22 @@ def test_dg0_field_parameter_is_refused(tmp_path):
         )
 
 
+def test_quadrature_field_parameter_is_refused(tmp_path):
+    import basix.ufl
+
+    conf, geo, V = _fielded(tmp_path)
+    element = basix.ufl.quadrature_element(geo.mesh.basix_cell(), value_shape=(), degree=2)
+    f = dolfinx.fem.Function(dolfinx.fem.functionspace(geo.mesh, element))
+    with pytest.raises(ConfigError, match="'f'.*P1"):
+        build_cell_model(
+            conf.cell,
+            tmp_path / "c",
+            MPI.COMM_WORLD,
+            fields={"f": Field(function=f, values=None, source="config")},
+            V=V,
+        )
+
+
 def test_field_parameter_needs_its_field(tmp_path):
     conf, geo, V = _fielded(tmp_path)
     with pytest.raises(ConfigError, match="'f'"):

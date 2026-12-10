@@ -191,7 +191,13 @@ def _safe_name(name: str) -> str:
 def _field_values_on(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> np.ndarray:
     """The field's values at every dof of the ODE space ``V`` (ghosts included)."""
     fs = field.function.function_space
-    element = fs.element.basix_element
+    try:
+        element = fs.element.basix_element
+    except RuntimeError as e:  # a quadrature (or mixed) element has no Basix element
+        raise ConfigError(
+            f"field {name!r} is a cell parameter, which needs a scalar P1 field; "
+            f"it is not a Lagrange field ({e})",
+        ) from e
     if element.discontinuous or element.degree != 1 or fs.dofmap.index_map_bs != 1:
         bs = fs.dofmap.index_map_bs
         shape = f"a vector (block size {bs})" if bs != 1 else "scalar"
