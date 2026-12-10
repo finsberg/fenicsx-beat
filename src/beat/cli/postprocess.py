@@ -22,7 +22,6 @@ import scifem
 
 from ..ecg import ECGRecovery, ElectrodePotentials, LeadSystem, twelve_lead
 from ..units import ureg
-from .calibration import conductivities
 from .config import Config, ConfigError
 from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .overrides import legacy_defaults_hint, load_config, physics_hash
@@ -30,6 +29,7 @@ from .runner import (
     IO_BACKEND,
     RESTART_META,
     RESULTS,
+    RUN_META,
     _on_rank0,
     read_restart_meta,
     read_result_times,
@@ -72,6 +72,33 @@ def _check_matches_run(conf: Config, comm) -> None:
             )
 
     _on_rank0(comm, ConfigError, check)
+
+
+def _run_conductivities(conf: Config, comm) -> dict[str, Any] | None:
+    """The conductivities the run was built with: ``None`` (the config's preset and ``sigma_*``)
+    unless ``[ep.conductivity] calibrate``, whose values are read from the run's ``run.json``.
+
+    ``beat post`` never calibrates: :func:`_check_matches_run` ties ``run.json``'s folder to the
+    same physics. Read on rank 0 and broadcast, so every rank returns or raises together.
+    """
+    if conf.ep.conductivity.calibrate is None:
+        return None
+    path = conf.output.folder / RUN_META
+    found: dict[str, float] | None = None
+    if comm.rank == 0:
+        try:
+            recorded = json.loads(path.read_text()).get("conductivity")
+            if isinstance(recorded, dict):
+                found = {k: float(recorded[k]) for k in ("g_il", "g_it", "g_el", "g_et")}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            found = None
+    found = comm.bcast(found, root=0)
+    if found is None:
+        raise ConfigError(
+            f"ep.conductivity.calibrate: the run's calibrated conductivities are not recorded "
+            f"in {path}: rerun `beat run`",
+        )
+    return {k: v * ureg("S/m") for k, v in found.items()}
 
 
 def _open_results(conf: Config, comm):
@@ -155,7 +182,7 @@ def _ecg_setup(
             conf.ep,
             geo,
             conf.geometry.fibers,
-            conductivities(conf, geo, geo.mesh.comm),
+            _run_conductivities(conf, geo.mesh.comm),
         ),
     )
     return ElectrodePotentials(recovery, points), system, list(electrodes)

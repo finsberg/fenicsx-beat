@@ -264,7 +264,7 @@ discriminated unions, and an unwieldy auto-generated `--help`).
 ```text
 output/
   config.resolved.toml     # the fully resolved configuration of the (latest) run
-  run.json                 # versions, n_ranks, start/end wall time, status: running/finished/failed; the calibrated conductivities (S/m) under "conductivity"
+  run.json                 # versions, n_ranks, start/end wall time, status: running/finished/failed; the calibrated conductivities (S/m) under "conductivity", which `beat post` reads
   output.log               # log file (output_all_cpus.log too when running on >1 rank)
   cell_model_<hash>.py      # gotranx-generated code for cell.ode_file (hash: file contents + scheme + stiff_states); kept by --overwrite
   init_states/<region>_<hash>.npy   # cached single-cell steady state (only if cell.steady_state is set); kept by --overwrite

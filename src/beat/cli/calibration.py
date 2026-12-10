@@ -23,7 +23,7 @@ import numpy as np
 from pint import Quantity
 
 from ..units import ureg
-from .cellmodel import CellModel, _state_names, load_module
+from .cellmodel import CellModel
 from .config import Config, ConfigError, FieldRef, ms
 from .geometry import CLIGeometry, mean_edge_length, mesh_unit
 
@@ -120,6 +120,17 @@ def _calibrate(conf: Config, cell: CellModel, key: dict[str, Any], path: Path) -
     tmp.write_text(json.dumps(record, indent=2))
     os.replace(tmp, path)
     logger.info(f"Calibrated conductivities (S/m): {values}; cached in {path}")
+    missed = {
+        d: (key["targets"][d], v)
+        for d, v in result.velocities.items()
+        if abs(v / key["targets"][d] - 1.0) > calibrate.rtol
+    }
+    if missed:
+        logger.warning(
+            "The calibrated velocities miss their targets by more than rtol = "
+            f"{calibrate.rtol:g}: "
+            + ", ".join(f"{d} {v:.4g} mm/ms (target {t:.4g})" for d, (t, v) in missed.items()),
+        )
     return values
 
 
@@ -140,6 +151,7 @@ def calibrated_conductivities(
     unit = mesh_unit(conf, geo)
     dx_mm = float(ureg.Quantity(mean_edge_length(geo.mesh, comm), unit).to("mm").magnitude)
     outcome: tuple[str, Any] | None = None
+    original: Exception | None = None
     if comm.rank == 0:
         try:
             key = _key(conf, cell_model, dx_mm)
@@ -152,43 +164,25 @@ def calibrated_conductivities(
                 logger.info(f"Reusing the calibrated conductivities in {path}")
             outcome = ("ok", values)
         except Exception as e:  # noqa: BLE001 - raised on every rank below
+            logger.exception("Calibrating the conductivities failed")
+            original = e
             outcome = ("config" if isinstance(e, ConfigError) else "error", str(e) or repr(e))
     status, payload = comm.bcast(outcome, root=0)
     if status == "config":
-        raise ConfigError(payload)
+        raise ConfigError(payload) from original
     if status == "error":
-        raise RuntimeError(f"Calibrating the conductivities failed: {payload}")
+        raise RuntimeError(f"Calibrating the conductivities failed: {payload}") from original
     return {k: payload[k] * ureg("S/m") for k in KEYS}
-
-
-def _cell_model(conf: Config, cache_dir: Path, comm: MPI.Intracomm) -> CellModel:
-    """The cell model's module, step and ``v`` index, without its states or parameters."""
-    module = load_module(conf.cell, cache_dir, comm)
-    names = _state_names(module)
-    return CellModel(
-        module=module,
-        fun=module[conf.cell.scheme],
-        state_names=names,
-        v_index=names.index(conf.cell.v_name),
-        init_states={},
-        parameters={},
-        region_ids={},
-        ode_file=conf.cell.ode_file,
-        scheme=conf.cell.scheme,
-    )
 
 
 def conductivities(
     conf: Config,
     geo: CLIGeometry,
     comm: MPI.Intracomm,
-    cell_model: CellModel | None = None,
+    cell_model: CellModel,
 ) -> dict[str, Quantity]:
     """The conductivities of ``[ep.conductivity]``: the preset and ``sigma_*``, or the
-    calibrated ones, cached under ``output.folder`` (the cell model is loaded from its cache
-    when not given). Collective."""
+    calibrated ones, cached under ``output.folder``. Collective."""
     if conf.ep.conductivity.calibrate is None:
         return conf.ep.conductivity.resolved()
-    folder = conf.output.folder
-    cell = cell_model if cell_model is not None else _cell_model(conf, folder, comm)
-    return calibrated_conductivities(conf, cell, geo, comm, folder)
+    return calibrated_conductivities(conf, cell_model, geo, comm, conf.output.folder)

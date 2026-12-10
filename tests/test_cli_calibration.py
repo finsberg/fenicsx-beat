@@ -218,8 +218,25 @@ def test_a_failing_calibration_raises_on_every_rank(shared, monkeypatch):
 
     monkeypatch.setattr(cv, "calibrate_conductivities", boom)
     conf = write_cfg(shared / "a")
-    with pytest.raises(RuntimeError, match="did not conduct"):
+    with pytest.raises(RuntimeError, match="did not conduct") as info:
         calibrate(conf, shared / "cache")
+    if MPI.COMM_WORLD.rank == 0:  # rank 0 keeps its traceback
+        assert isinstance(info.value.__cause__, RuntimeError)
+
+
+def test_velocities_missing_their_targets_warn(shared, stub, monkeypatch, caplog):
+    def slow(*args, **kwargs):
+        result = stub(*args, **kwargs)
+        result.velocities = {"longitudinal": 0.5, "transverse": 0.3}
+        return result
+
+    monkeypatch.setattr(cv, "calibrate_conductivities", slow)
+    conf = write_cfg(shared / "a")
+    with caplog.at_level("WARNING", logger="beat.cli.calibration"):
+        calibrate(conf, shared / "cache")
+    if MPI.COMM_WORLD.rank == 0:
+        assert "longitudinal 0.5 mm/ms (target 0.6)" in caplog.text
+        assert "transverse" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -289,17 +306,25 @@ def test_calibrated_conductivities_reach_the_pde(shared, stub, monkeypatch):
     assert len(list((out / "calibration").glob("*.json"))) == 1
 
 
-def test_post_ecg_uses_the_calibrated_conductivities(shared, stub, monkeypatch):
-    import beat.cli.postprocess as post
+def _post_run(shared, monkeypatch):
+    """A calibrated run with an ECG; afterwards any calibration raises."""
+    from beat.cli import calibration
     from beat.cli.runner import run
-    from beat.conductivities import get_harmonic_mean_conductivity
 
-    comm = MPI.COMM_WORLD
-    conf = write_cfg(
-        shared / "a",
-        postprocess={"ecg": {"electrodes": {"A": [2.0, 0.5]}}},
-    )
+    conf = write_cfg(shared / "a", postprocess={"ecg": {"electrodes": {"A": [2.0, 0.5]}}})
     run(conf)
+
+    def never(*args, **kwargs):
+        raise AssertionError("beat post calibrated")
+
+    monkeypatch.setattr(cv, "calibrate_conductivities", never)
+    monkeypatch.setattr(calibration, "calibrated_conductivities", never)
+    return conf
+
+
+def _ecg_conductivity(conf, monkeypatch):
+    import beat.cli.postprocess as post
+
     seen = {}
 
     def spy(**kwargs):
@@ -308,13 +333,41 @@ def test_post_ecg_uses_the_calibrated_conductivities(shared, stub, monkeypatch):
 
     monkeypatch.setattr(post, "ECGRecovery", spy)
     monkeypatch.setattr(post, "ElectrodePotentials", lambda recovery, points: None)
-    geo = build_geometry(conf.geometry, comm)
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     V = dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1))
     post._ecg_setup(conf, geo, dolfinx.fem.Function(V))
+    return seen["M"]
+
+
+def test_post_ecg_uses_the_conductivities_in_run_json(shared, stub, monkeypatch):
+    from beat.conductivities import get_harmonic_mean_conductivity
+
+    comm = MPI.COMM_WORLD
+    conf = _post_run(shared, monkeypatch)
+    # run.json is what post reads: change it, and post follows
+    if comm.rank == 0:
+        path = conf.output.folder / "run.json"
+        meta = json.loads(path.read_text())
+        meta["conductivity"]["g_il"] = 0.5
+        path.write_text(json.dumps(meta))
+    comm.barrier()
     expected, _ = get_harmonic_mean_conductivity(
         conf.ep.chi,
-        **{k: v * ureg("S/m") for k, v in STUB.items()},
+        **{k: v * ureg("S/m") for k, v in {**STUB, "g_il": 0.5}.items()},
     )
-    assert seen["M"] == pytest.approx(float(expected))
-    assert num_calls(stub) == 1  # post read the run's cache
-    assert np.isfinite(seen["M"])
+    M = _ecg_conductivity(conf, monkeypatch)
+    assert M == pytest.approx(float(expected))
+    assert np.isfinite(M)
+
+
+def test_post_refuses_a_run_json_without_the_conductivities(shared, stub, monkeypatch):
+    comm = MPI.COMM_WORLD
+    conf = _post_run(shared, monkeypatch)
+    if comm.rank == 0:
+        path = conf.output.folder / "run.json"
+        meta = json.loads(path.read_text())
+        del meta["conductivity"]
+        path.write_text(json.dumps(meta))
+    comm.barrier()
+    with pytest.raises(ConfigError, match="not recorded in .*run.json.*beat run"):
+        _ecg_conductivity(conf, monkeypatch)
