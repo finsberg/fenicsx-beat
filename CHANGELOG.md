@@ -8,6 +8,63 @@ releases are not listed.
 
 ### Added
 
+- `[geometry] type = "file"` reads one cardiac-geometriesx geometry file (`path`) and, optionally,
+  the `recipe` it is built from. With a recipe, `beat geometry` and `beat run` build the file when
+  it is missing or out of date, and `beat run --no-prepare` refuses a missing or stale file instead
+  (`beat post` never builds); the error names the file, the recipe and `beat geometry`. The
+  mesh unit comes from the file: `geometry.unit` defaults to it, and a differing value gives a
+  warning and the file's unit is used wherever the mesh unit matters. The physics hash holds the
+  resolved recipe and the hashes of its inputs, or the file's sha256 without a recipe.
+  `build_geometry` takes `prepare=True`.
+- `[fields.<name>]` tables (`file`, `name`, `element`, and optionally `unit`, `values` and
+  `description`) name fields by file. A field is found by name in the table or in the geometry
+  file; the table wins, and the choice is logged. A field with a `values` legend (a categorical
+  field) is refused if it holds a value outside the legend.
+- `[cell.layers] source = "field"`, `field = "<name>"` takes each node's cell region from a
+  categorical scalar P1 field, the regions named by its legend. `source = "cell_tags"` takes
+  them from the geometry's cell tags, named after their markers. A region named in
+  `[cell.regions]` must exist, which for these two is checked when the mesh is read.
+- `[solver.ode] backend = "c"` steps the cell model with beat's compiled C code, and `threads`
+  sets the OpenMP threads (more than one needs the C backend and OpenMP). Neither is physics, so a
+  restart may change them; the steady-state pacing stays numpy. It is refused with
+  `cell.stiff_states`.
+- `[ep.conductivity] calibrate = {longitudinal, transverse, start, rtol}` tunes the conductivities
+  to the wanted conduction velocities with `calibrate_conductivities` on a slab of cubes of the
+  mesh's mean edge length. The result is cached in `<output.folder>/calibration/<hash>.json` (kept
+  by `--overwrite`) and recorded in S/m as the attributes `conductivity` of `results.h5`, from which
+  `beat post` reads it (it never calibrates). It is refused beside `preset` or `sigma_*`. The slab
+  shares the run's `dx`, `dt`, `C_m`, `chi`, cell model and scheme, and is otherwise beat's default
+  (3-D, Strang, theta = 0.5, consistent mass); a run that differs there gets a warning naming each
+  difference.
+- `beat validate-config` also refuses a missing geometry file (unless its recipe exists), fields
+  file or ECG electrode file.
+- `[postprocess.ecg]` takes `conductivity = "monodomain"` (default, the run's monodomain tensor)
+  or `"identity"` (the unit tensor, a
+  scaled potential), and its electrodes from the inline table, from a `file` (CSV, with optional
+  `names`; its `unit`, by default the mesh unit, must be m, cm or mm) or from the geometry's own
+  electrodes (a `file` or `folder` geometry). On a 2-D mesh the inline table gives 2-D positions,
+  and a file or the geometry 3-D ones with z = 0. A config with electrodes nowhere is refused.
+
+### Changed
+
+- **Breaking:** `[cell.layers]` takes `source` in place of `method`. `method = "transmural"` is
+  `source = "rule"`, `rule = "transmural"` (the same keys otherwise), `method = "cell_markers"`
+  with its `map` is `source = "cell_tags"`, and `method = "none"` is no `[cell.layers]` at all.
+  The old spelling is refused with the new one in the message. A config with transmural layers
+  has a new physics hash, so a run started under 0.17 with one cannot be restarted; a config
+  without layers keeps its hash.
+- `beat.units.ureg` is pint's application registry (`pint.get_application_registry()`), shared
+  with fenicsx-pulse, so a quantity made with one library's registry works with the other's.
+- The `cli` extra requires `cardiac-geometriesx>=0.25.0`, the first release with `build`,
+  `recipe.up_to_date`, `Geometry.electrodes` and `electrodes.read_electrodes`.
+- `build_simulation` builds the geometry before the cell model, so a refused `--no-prepare` run
+  leaves no output folder. A config with both a bad cell model and a bad geometry now reports the
+  geometry first.
+
+## 0.17.1 (2026-12-09)
+
+### Added
+
 - `BaseModel.update_matrix()` reassembles a PDE model's system matrix (and
   `MonodomainModel`'s right-hand-side matrix) from the current values of its coefficients, the
   conductivities and the capacitance; the preconditioner is set up again at the next solve. It is

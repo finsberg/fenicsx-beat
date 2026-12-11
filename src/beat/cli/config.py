@@ -33,6 +33,8 @@ Time = Annotated[Quantity, PydanticPintQuantity("ms")]
 SigmaQ = Annotated[Quantity, PydanticPintQuantity("S/m")]
 InvLength = Annotated[Quantity, PydanticPintQuantity("cm**-1")]
 Capacitance = Annotated[Quantity, PydanticPintQuantity("uF/cm**2")]
+#: A conduction velocity; a bare number is mm/ms
+Velocity = Annotated[Quantity, PydanticPintQuantity("mm/ms", strict=False)]
 
 
 class ConfigError(ValueError):
@@ -85,6 +87,16 @@ FibersConfig = Annotated[
 ]
 
 
+def _check_length_unit(v: str) -> str:
+    try:
+        dim = ureg.Quantity(1, v).dimensionality
+    except pint.errors.PintError as e:
+        raise ValueError(f"geometry.unit must be a valid unit, got {v!r}: {e}") from e
+    if dim != ureg.Quantity(1, "m").dimensionality:
+        raise ValueError(f"geometry.unit must be a length unit, got {v!r}")
+    return v
+
+
 class _GeometryBase(_Base):
     unit: str = Field(default="mm", description="Length unit of the mesh coordinates")
     folder: Path = Field(
@@ -96,13 +108,7 @@ class _GeometryBase(_Base):
     @field_validator("unit")
     @classmethod
     def _is_length(cls, v: str) -> str:
-        try:
-            dim = ureg.Quantity(1, v).dimensionality
-        except pint.errors.PintError as e:
-            raise ValueError(f"geometry.unit must be a valid unit, got {v!r}: {e}") from e
-        if dim != ureg.Quantity(1, "m").dimensionality:
-            raise ValueError(f"geometry.unit must be a length unit, got {v!r}")
-        return v
+        return _check_length_unit(v)
 
     def generator_kwargs(self) -> dict[str, Any]:
         return self.model_dump(exclude={"type", "unit", "folder", "fibers"})
@@ -111,6 +117,35 @@ class _GeometryBase(_Base):
 class FolderGeometry(_GeometryBase):
     type: Literal["folder"] = "folder"
     fibers: FibersConfig = Field(default_factory=FromGeometryFibers)
+
+
+class FileGeometry(_GeometryBase):
+    """A cardiac-geometriesx geometry file, optionally built from a recipe.
+
+    With a `recipe` the file is built (or rebuilt, when the recipe or a file it reads changed)
+    by `beat geometry` and `beat run`, and `beat run --no-prepare` refuses a stale one. The
+    file's own length unit is the truth: `unit` need not be given, and a `unit` that differs
+    from the file's is warned about and ignored.
+    """
+
+    type: Literal["file"] = "file"
+    path: Path = Field(description="The geometry file (.h5), relative to the config's folder")
+    recipe: Path | None = Field(
+        default=None,
+        description="A cardiac-geometriesx recipe (TOML), relative to the config's folder. The "
+        "file at `path` is built from it by `beat geometry` when missing or out of date",
+    )
+    unit: str | None = Field(  # type: ignore[assignment]
+        default=None,
+        description="Length unit of the mesh coordinates. Unset: the file's own, which is used "
+        "in any case (a different value here only gives a warning)",
+    )
+    fibers: FibersConfig = Field(default_factory=FromGeometryFibers)
+
+    @field_validator("unit")
+    @classmethod
+    def _is_length(cls, v: str | None) -> str | None:  # type: ignore[override]
+        return None if v is None else _check_length_unit(v)
 
 
 class IntervalGeometry(_GeometryBase):
@@ -187,6 +222,7 @@ GENERATED_GEOMETRY_TYPES = ("slab", "lv_ellipsoid", "biv_ellipsoid", "ukb")
 GeometryConfig = Annotated[
     Union[
         FolderGeometry,
+        FileGeometry,
         IntervalGeometry,
         RectangleGeometry,
         BoxSlabGeometry,
@@ -201,6 +237,25 @@ GeometryConfig = Annotated[
 # --- electrophysiology ------------------------------------------------------------------
 
 
+class CalibrateConfig(_Base):
+    """Conductivities tuned so that plane waves along and across the fibres travel at the
+    target velocities on a slab of the mesh's mean edge length, with
+    beat.conduction_velocity.calibrate_conductivities. The result is cached in
+    `<output.folder>/calibration/`, keyed by everything it depends on."""
+
+    longitudinal: Velocity = Field(
+        description="Target conduction velocity along the fibres (a bare number is mm/ms)",
+    )
+    transverse: Velocity = Field(
+        description="Target conduction velocity across the fibres (a bare number is mm/ms)",
+    )
+    start: Literal["Niederer", "Bishop"] = Field(
+        default="Niederer",
+        description="Literature set the calibration starts from and scales",
+    )
+    rtol: float = Field(default=0.02, gt=0, description="Relative tolerance on the velocities")
+
+
 class ConductivityConfig(_Base):
     preset: Literal["Niederer", "Bishop"] | None = Field(
         default=None,
@@ -211,10 +266,41 @@ class ConductivityConfig(_Base):
     sigma_it: SigmaQ | None = None
     sigma_el: SigmaQ | None = None
     sigma_et: SigmaQ | None = None
+    calibrate: CalibrateConfig | None = Field(
+        default=None,
+        description="Tune the conductivities to target velocities instead (excludes preset "
+        "and sigma_*)",
+    )
+
+    @model_validator(mode="after")
+    def _calibrate_alone(self) -> "ConductivityConfig":
+        if self.calibrate is None:
+            return self
+        given = [
+            name
+            for name in ("preset", "sigma_il", "sigma_it", "sigma_el", "sigma_et")
+            if getattr(self, name) is not None
+        ]
+        if given:
+            raise ValueError(
+                f"ep.conductivity.calibrate computes the conductivities; remove "
+                f"{', '.join(given)} (calibrate.start chooses the set it starts from)",
+            )
+        return self
 
     def resolved(self) -> dict[str, Quantity]:
+        """The conductivities ``g_il``, ``g_it``, ``g_el``, ``g_et`` of the preset and sigma_*.
+
+        Not for a calibrated set: those are computed
+        (:func:`beat.cli.calibration.conductivities`).
+        """
         from ..conductivities import default_conductivities
 
+        if self.calibrate is not None:
+            raise ConfigError(
+                "ep.conductivity.calibrate: the conductivities are computed by the "
+                "calibration, not resolved from the config",
+            )
         values = default_conductivities(self.preset or "Niederer")
         out = {k: values[k] for k in ("g_il", "g_it", "g_el", "g_et")}
         for short in ("il", "it", "el", "et"):
@@ -252,12 +338,21 @@ ENDO_MARKERS_DEFAULT = (
 )
 
 
-class NoLayers(_Base):
-    method: Literal["none"] = "none"
+class FieldLayers(_Base):
+    """Each node's region from a categorical field: the regions are the names of its legend."""
+
+    source: Literal["field"] = "field"
+    field: str = Field(
+        description="Name of a categorical scalar P1 field (a `[fields.<name>]` table or the "
+        "geometry's); its legend (`values`) names the regions",
+    )
 
 
-class TransmuralLayers(_Base):
-    method: Literal["transmural"] = "transmural"
+class RuleLayers(_Base):
+    """Each node's region computed by a rule: `transmural` gives `endo`, `mid` and `epi`."""
+
+    source: Literal["rule"] = "rule"
+    rule: Literal["transmural"] = "transmural"
     endo_size: float = Field(default=0.3, ge=0, le=1)
     epi_size: float = Field(default=0.3, ge=0, le=1)
     endo_markers: list[str] | None = Field(
@@ -267,14 +362,15 @@ class TransmuralLayers(_Base):
     epi_marker: str = "EPI"
 
 
-class CellMarkerLayers(_Base):
-    method: Literal["cell_markers"] = "cell_markers"
-    map: dict[str, str] = Field(description="region name -> geometry cell marker name")
+class CellTagLayers(_Base):
+    """Each node's region from the geometry's cell tags, the regions named after their markers."""
+
+    source: Literal["cell_tags"] = "cell_tags"
 
 
 LayersConfig = Annotated[
-    Union[NoLayers, TransmuralLayers, CellMarkerLayers],
-    Field(discriminator="method"),
+    Union[FieldLayers, RuleLayers, CellTagLayers],
+    Field(discriminator="source"),
 ]
 
 TRANSMURAL_REGIONS = ("mid", "endo", "epi")  # marker values 0, 1, 2 (expand_layer defaults)
@@ -306,20 +402,58 @@ class CellConfig(_Base):
         "schemes",
     )
     v_name: str = Field(default="v", description="Name of the transmembrane potential state")
-    parameters: dict[str, float] = Field(default_factory=dict)
+    parameters: dict[str, float] = Field(
+        default_factory=dict,
+        description="Parameter overrides for every region; `[cell.regions.<name>]` overrides "
+        "them per region",
+    )
     steady_state: SteadyStateConfig | None = Field(
         default=None,
-        description="If set, pre-pace a single cell to steady state before the tissue run",
+        description="If set, pre-pace a single cell of each region to steady state before the "
+        "tissue run",
     )
-    layers: LayersConfig = Field(default_factory=NoLayers)
-    regions: dict[str, RegionConfig] = Field(default_factory=dict)
+    layers: LayersConfig | None = Field(
+        default=None,
+        description="Where each node's region comes from: a categorical field, a rule or the "
+        "cell tags. Without it the tissue is one region, `tissue`",
+    )
+    regions: dict[str, RegionConfig] = Field(
+        default_factory=dict,
+        description="Parameter overrides per region, by the region's name",
+    )
 
-    def region_names(self) -> list[str]:
-        if self.layers.method == "none":
+    def region_names(self) -> list[str] | None:
+        """The regions' names in marker order, or ``None`` when only the mesh knows them (a
+        field's legend, the cell tags)."""
+        if self.layers is None:
             return ["tissue"]
-        if self.layers.method == "transmural":
+        if self.layers.source == "rule":
             return list(TRANSMURAL_REGIONS)
-        return list(self.layers.map)
+        return None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_removed_forms(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        layers = data.get("layers")
+        if isinstance(layers, dict) and "method" in layers:
+            raise ValueError(
+                'cell.layers.method was removed: write `source = "rule"`, '
+                '`rule = "transmural"` for \'transmural\', `source = "cell_tags"` for '
+                "'cell_markers' (the regions are named after the cell markers) and leave "
+                "[cell.layers] out for 'none'",
+            )
+        parameters = data.get("parameters")
+        if isinstance(parameters, dict):
+            tables = sorted(p for p, v in parameters.items() if isinstance(v, dict))
+            if tables:
+                raise ValueError(
+                    f"cell.parameters {tables} are tables; a parameter is a number. Per-node "
+                    'values come from regions: [cell.layers] source = "field" and '
+                    "[cell.regions.<name>]",
+                )
+        return data
 
     @field_validator("stiff_states")
     @classmethod
@@ -342,16 +476,18 @@ class CellConfig(_Base):
 
     @model_validator(mode="after")
     def _check_regions(self) -> "CellConfig":
-        if self.layers.method == "none":
+        if self.layers is None:
             if self.regions:
-                raise ValueError("cell.regions requires cell.layers.method != 'none'")
+                raise ValueError("cell.regions requires [cell.layers]")
             return self
-        allowed = self.region_names()
+        if not isinstance(self.layers, RuleLayers):
+            return self  # a field's legend or the cell tags: checked when the mesh is read
+        allowed = list(TRANSMURAL_REGIONS)
         unknown = sorted(set(self.regions) - set(allowed))
         if unknown:
             raise ValueError(
-                f"Unknown cell.regions {unknown}; allowed for layers.method="
-                f"{self.layers.method!r}: {', '.join(_display_regions(allowed))}",
+                f"Unknown cell.regions {unknown}; allowed for rule = "
+                f"{self.layers.rule!r}: {', '.join(_display_regions(allowed))}",
             )
         return self
 
@@ -453,7 +589,12 @@ class RandomEndocardialStimulus(_StimulusBase):
         default_factory=lambda: (_q("0 ms"), _q("4 ms")),
     )
     seed: int = 0
-    tol: float = Field(default=1.0, gt=0, description="Radius around each point (geometry.unit)")
+    tol: float = Field(
+        default=1.0,
+        gt=0,
+        description='Radius around each point (the mesh unit: the file\'s for type = "file", '
+        "else geometry.unit)",
+    )
 
 
 StimulusConfig = Annotated[
@@ -521,6 +662,24 @@ PDEConfig = Annotated[
 
 class DolfinODE(_Base):
     type: Literal["dolfin"] = "dolfin"
+    backend: Literal["numpy", "c"] = Field(
+        default="numpy",
+        description="How the cell model is stepped: 'numpy' (the generated Python module) or "
+        "'c' (beat's compiled C step, needs a C compiler; not physics: the result agrees to "
+        "round-off)",
+    )
+    threads: int = Field(
+        default=1,
+        ge=1,
+        description="OpenMP threads of the C step (needs backend = 'c' and OpenMP); the result "
+        "does not depend on the thread count",
+    )
+
+    @model_validator(mode="after")
+    def _check_threads(self) -> "DolfinODE":
+        if self.threads > 1 and self.backend != "c":
+            raise ValueError(f"threads = {self.threads} needs backend = 'c', not {self.backend!r}")
+        return self
 
 
 class IrksomeODE(_Base):
@@ -638,14 +797,32 @@ class OutputConfig(_Base):
 
 
 class ECGConfig(_Base):
-    electrodes: dict[str, list[float]] = Field(
+    electrodes: dict[str, list[float]] | None = Field(
+        default=None,
         min_length=1,
         description="Electrode name -> position (2 or 3 numbers), in `unit`. Lead systems "
-        "look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6)",
+        "look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6). Give exactly one of "
+        "`electrodes` and `file`; with neither, the geometry file's electrodes are used",
+    )
+    file: Path | None = Field(
+        default=None,
+        description="A CSV file of electrodes (`name,x,y,z` header, or no header with `names`), "
+        "three coordinates each in `unit`, relative to the config",
+    )
+    names: list[str] | None = Field(
+        default=None,
+        description="The electrode names of a header-less `file`, one per row",
     )
     unit: str | None = Field(
         default=None,
-        description="Length unit of the electrode positions; default geometry.unit",
+        description="Length unit of the electrode positions (of `electrodes` or `file`); "
+        'default the mesh unit (the file\'s for type = "file", else geometry.unit)',
+    )
+    conductivity: Literal["monodomain", "identity"] = Field(
+        default="monodomain",
+        description="The conductivity of the recovery: monodomain = the run's monodomain "
+        "tensor (its fibres and conductivities), identity = the unit tensor with C_m = 1 (a "
+        "scaled potential)",
     )
     leads: Literal["none", "twelve-lead"] = Field(
         default="none",
@@ -674,13 +851,23 @@ class ECGConfig(_Base):
 
     @field_validator("electrodes")
     @classmethod
-    def _positions(cls, v: dict[str, list[float]]) -> dict[str, list[float]]:
+    def _positions(cls, v: dict[str, list[float]] | None) -> dict[str, list[float]] | None:
+        if v is None:
+            return v
         for name, pos in v.items():
             if len(pos) not in (2, 3):
                 raise ValueError(
                     f"postprocess.ecg.electrodes.{name} must have 2 or 3 numbers, got {len(pos)}",
                 )
         return v
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "ECGConfig":
+        if self.electrodes is not None and self.file is not None:
+            raise ValueError("postprocess.ecg: give either electrodes or file, not both")
+        if self.names is not None and self.file is None:
+            raise ValueError("postprocess.ecg.names only goes with postprocess.ecg.file")
+        return self
 
     @model_validator(mode="after")
     def _position_needs_leads(self) -> "ECGConfig":
@@ -708,6 +895,38 @@ class PostprocessConfig(_Base):
         return data
 
 
+class FieldConfig(_Base):
+    """A field read from a file, under the name of its `[fields.<name>]` table.
+
+    It takes the place of a field of that name in the geometry file. The file is an
+    io4dolfinx function file (a geometry file also is one), and `name` is the field's name
+    inside it.
+    """
+
+    file: Path = Field(description="The io4dolfinx file holding the field, relative to the config")
+    name: str = Field(description="The field's name inside `file`")
+    element: str = Field(description='The finite element of the field, e.g. "P_1" or "DG_0"')
+    unit: str | None = Field(
+        default=None,
+        description="The unit of the values; informational, not applied (a cell parameter takes "
+        "the values in its own unit)",
+    )
+    values: dict[str, float] | None = Field(
+        default=None,
+        description="A legend of the allowed values, name to number (a categorical field)",
+    )
+    description: str | None = Field(
+        default=None,
+        description="What the field is; informational, and not physics",
+    )
+
+    @model_validator(mode="after")
+    def _says_what_it_is(self) -> "FieldConfig":
+        if self.unit is None and self.values is None and self.description is None:
+            raise ValueError("a field needs at least one of unit, values and description")
+        return self
+
+
 class Config(_Base):
     geometry: GeometryConfig
     ep: EPConfig = Field(default_factory=EPConfig)
@@ -716,6 +935,45 @@ class Config(_Base):
     solver: SolverConfig
     output: OutputConfig = Field(default_factory=OutputConfig)
     postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
+    fields: dict[str, FieldConfig] = Field(
+        default_factory=dict,
+        description="Fields by name, read from a file; they win over the geometry file's own",
+    )
+
+    @model_validator(mode="after")
+    def _check_ecg_electrodes(self) -> "Config":
+        # A "file" or "folder" geometry is a cardiac-geometriesx geometry, which may carry
+        # electrodes: whether it does is only known when it is read (`beat post` refuses then).
+        ecg = self.postprocess.ecg
+        if (
+            ecg is not None
+            and ecg.electrodes is None
+            and ecg.file is None
+            and self.geometry.type not in ("file", "folder")
+        ):
+            raise ValueError(
+                "postprocess.ecg has no electrodes: give postprocess.ecg.electrodes or "
+                f"postprocess.ecg.file (geometry type {self.geometry.type!r} supplies no "
+                "electrodes)",
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_c_backend(self) -> "Config":
+        ode = self.solver.ode
+        if not (isinstance(ode, DolfinODE) and ode.backend == "c"):
+            return self
+        if self.cell.stiff_states:
+            raise ValueError(
+                "solver.ode.backend = 'c' does not support cell.stiff_states; "
+                "use backend = 'numpy'",
+            )
+        if not _is_gotranx_scheme(self.cell.scheme):
+            raise ValueError(
+                f"solver.ode.backend = 'c' needs a gotranx scheme, not "
+                f"cell.scheme = {self.cell.scheme!r}",
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_times(self) -> "Config":

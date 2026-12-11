@@ -14,6 +14,23 @@ Quantities are strings with units, e.g. `"0.05 ms"`.
 | `type` | 'folder' | `'folder'` |  |
 | `fibers` | FromGeometryFibers \| AxisFibers \| IsotropicFibers | `FromGeometryFibers(type='from_geometry')` |  |
 
+### FileGeometry (`file`)
+
+A cardiac-geometriesx geometry file, optionally built from a recipe.
+
+With a `recipe` the file is built (or rebuilt, when the recipe or a file it reads changed)
+by `beat geometry` and `beat run`, and `beat run --no-prepare` refuses a stale one. The
+file's own length unit is the truth: `unit` need not be given, and a `unit` that differs
+from the file's is warned about and ignored.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `unit` | str (optional) | – | Length unit of the mesh coordinates. Unset: the file's own, which is used in any case (a different value here only gives a warning) |
+| `type` | 'file' | `'file'` |  |
+| `path` | path | **required** | The geometry file (.h5), relative to the config's folder |
+| `recipe` | path (optional) | – | A cardiac-geometriesx recipe (TOML), relative to the config's folder. The file at `path` is built from it by `beat geometry` when missing or out of date |
+| `fibers` | FromGeometryFibers \| AxisFibers \| IsotropicFibers | `FromGeometryFibers(type='from_geometry')` |  |
+
 ### IntervalGeometry (`interval`)
 
 | Field | Type | Default | Description |
@@ -149,7 +166,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 |---|---|---|---|
 | `chi` | Quantity | `'1400 cm**-1'` | Surface to volume ratio |
 | `C_m` | Quantity | `'1 uF/cm**2'` | Membrane capacitance |
-| `conductivity` | ConductivityConfig | `ConductivityConfig(preset=None, sigma_il=None, sigma_it=None, sigma_el=None, sigma_et=None)` |  |
+| `conductivity` | ConductivityConfig | `ConductivityConfig(preset=None, sigma_il=None, sigma_it=None, sigma_el=None, sigma_et=None, calibrate=None)` |  |
 
 ### ConductivityConfig
 
@@ -160,6 +177,21 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `sigma_it` | Quantity (optional) | – |  |
 | `sigma_el` | Quantity (optional) | – |  |
 | `sigma_et` | Quantity (optional) | – |  |
+| `calibrate` | CalibrateConfig (optional) | – | Tune the conductivities to target velocities instead (excludes preset and sigma_*) |
+
+### CalibrateConfig
+
+Conductivities tuned so that plane waves along and across the fibres travel at the
+target velocities on a slab of the mesh's mean edge length, with
+beat.conduction_velocity.calibrate_conductivities. The result is cached in
+`<output.folder>/calibration/`, keyed by everything it depends on.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `longitudinal` | Quantity | **required** | Target conduction velocity along the fibres (a bare number is mm/ms) |
+| `transverse` | Quantity | **required** | Target conduction velocity across the fibres (a bare number is mm/ms) |
+| `start` | 'Niederer' \| 'Bishop' | `'Niederer'` | Literature set the calibration starts from and scales |
+| `rtol` | float | `0.02` | Relative tolerance on the velocities |
 
 ## `[cell]`
 
@@ -171,10 +203,10 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `scheme` | str | `'rush_larsen_2'` | gotranx scheme that steps the cell model (default rush_larsen_2, second order) |
 | `stiff_states` | list[str] | `[]` | States given the exponential (Rush-Larsen) update; only for the hybrid_* schemes |
 | `v_name` | str | `'v'` | Name of the transmembrane potential state |
-| `parameters` | dict[str, float] | `{}` |  |
-| `steady_state` | SteadyStateConfig (optional) | – | If set, pre-pace a single cell to steady state before the tissue run |
-| `layers` | NoLayers \| TransmuralLayers \| CellMarkerLayers | `NoLayers(method='none')` |  |
-| `regions` | dict[str, RegionConfig] | `{}` |  |
+| `parameters` | dict[str, float] | `{}` | Parameter overrides for every region; `[cell.regions.<name>]` overrides them per region |
+| `steady_state` | SteadyStateConfig (optional) | – | If set, pre-pace a single cell of each region to steady state before the tissue run |
+| `layers` | FieldLayers \| RuleLayers \| CellTagLayers (optional) | – | Where each node's region comes from: a categorical field, a rule or the cell tags. Without it the tissue is one region, `tissue` |
+| `regions` | dict[str, RegionConfig] | `{}` | Parameter overrides per region, by the region's name |
 
 ### SteadyStateConfig
 
@@ -193,28 +225,35 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 
 ## `[cell.layers]`
 
-### NoLayers (`none`)
+### FieldLayers (`field`)
+
+Each node's region from a categorical field: the regions are the names of its legend.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `method` | 'none' | `'none'` |  |
+| `source` | 'field' | `'field'` |  |
+| `field` | str | **required** | Name of a categorical scalar P1 field (a `[fields.<name>]` table or the geometry's); its legend (`values`) names the regions |
 
-### TransmuralLayers (`transmural`)
+### RuleLayers (`rule`)
+
+Each node's region computed by a rule: `transmural` gives `endo`, `mid` and `epi`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `method` | 'transmural' | `'transmural'` |  |
+| `source` | 'rule' | `'rule'` |  |
+| `rule` | 'transmural' | `'transmural'` |  |
 | `endo_size` | float | `0.3` |  |
 | `epi_size` | float | `0.3` |  |
 | `endo_markers` | list[str] (optional) | – | Facet markers of the endocardium. Default: ["ENDO"] if present, else ["LV_ENDO", "RV_ENDO"] (UKB) if present, else ["LV", "RV"] (BiV ellipsoid) |
 | `epi_marker` | str | `'EPI'` |  |
 
-### CellMarkerLayers (`cell_markers`)
+### CellTagLayers (`cell_tags`)
+
+Each node's region from the geometry's cell tags, the regions named after their markers.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `method` | 'cell_markers' | `'cell_markers'` |  |
-| `map` | dict[str, str] | **required** | region name -> geometry cell marker name |
+| `source` | 'cell_tags' | `'cell_tags'` |  |
 
 ## `[[stimulus]]`
 
@@ -257,7 +296,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `num_points` | int | `200` |  |
 | `delay_range` | tuple[Quantity, Quantity] | `('0 ms', '4 ms')` |  |
 | `seed` | int | `0` |  |
-| `tol` | float | `1.0` | Radius around each point (geometry.unit) |
+| `tol` | float | `1.0` | Radius around each point (the mesh unit: the file's for type = "file", else geometry.unit) |
 
 ## `[solver]`
 
@@ -272,7 +311,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `num_beats` | int (optional) | – | Run length in beats: end time = num_beats x BCL |
 | `BCL` | Quantity (optional) | – | Basic cycle length, only used for the run length (num_beats x BCL). It does not pace anything: set a [[stimulus]] period for that |
 | `pde` | ThetaPDE \| IrksomePDE | `ThetaPDE(type='theta', theta=0.5, linear_solver='iterative', lump_mass=False)` |  |
-| `ode` | DolfinODE \| IrksomeODE \| ExternalOperatorODE | `DolfinODE(type='dolfin')` |  |
+| `ode` | DolfinODE \| IrksomeODE \| ExternalOperatorODE | `DolfinODE(type='dolfin', backend='numpy', threads=1)` |  |
 | `petsc_options` | dict[str, str \| int \| float \| bool] | `{}` |  |
 
 ## `[solver.pde]`
@@ -303,6 +342,8 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `type` | 'dolfin' | `'dolfin'` |  |
+| `backend` | 'numpy' \| 'c' | `'numpy'` | How the cell model is stepped: 'numpy' (the generated Python module) or 'c' (beat's compiled C step, needs a C compiler; not physics: the result agrees to round-off) |
+| `threads` | int | `1` | OpenMP threads of the C step (needs backend = 'c' and OpenMP); the result does not depend on the thread count |
 
 ### IrksomeODE (`irksome`)
 
@@ -331,6 +372,25 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `performance` | bool | `False` |  |
 | `log_every` | int | `100` |  |
 
+## `[fields.<name>]`
+
+### FieldConfig
+
+A field read from a file, under the name of its `[fields.<name>]` table.
+
+It takes the place of a field of that name in the geometry file. The file is an
+io4dolfinx function file (a geometry file also is one), and `name` is the field's name
+inside it.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `file` | path | **required** | The io4dolfinx file holding the field, relative to the config |
+| `name` | str | **required** | The field's name inside `file` |
+| `element` | str | **required** | The finite element of the field, e.g. "P_1" or "DG_0" |
+| `unit` | str (optional) | – | The unit of the values; informational, not applied (a cell parameter takes the values in its own unit) |
+| `values` | dict[str, float] (optional) | – | A legend of the allowed values, name to number (a categorical field) |
+| `description` | str (optional) | – | What the field is; informational, and not physics |
+
 ## `[postprocess]`
 
 ### PostprocessConfig
@@ -349,8 +409,11 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `electrodes` | dict[str, list[float]] | **required** | Electrode name -> position (2 or 3 numbers), in `unit`. Lead systems look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6) |
-| `unit` | str (optional) | – | Length unit of the electrode positions; default geometry.unit |
+| `electrodes` | dict[str, list[float]] (optional) | – | Electrode name -> position (2 or 3 numbers), in `unit`. Lead systems look electrodes up by name (twelve-lead: LA, RA, LL, V1-V6). Give exactly one of `electrodes` and `file`; with neither, the geometry file's electrodes are used |
+| `file` | path (optional) | – | A CSV file of electrodes (`name,x,y,z` header, or no header with `names`), three coordinates each in `unit`, relative to the config |
+| `names` | list[str] (optional) | – | The electrode names of a header-less `file`, one per row |
+| `unit` | str (optional) | – | Length unit of the electrode positions (of `electrodes` or `file`); default the mesh unit (the file's for type = "file", else geometry.unit) |
+| `conductivity` | 'monodomain' \| 'identity' | `'monodomain'` | The conductivity of the recovery: monodomain = the run's monodomain tensor (its fibres and conductivities), identity = the unit tensor with C_m = 1 (a scaled potential) |
 | `leads` | 'none' \| 'twelve-lead' | `'none'` | Derived lead system written to ecg_leads.csv: none or twelve-lead |
 | `reference` | 'potential' \| 'position' | `'potential'` | How the leads' reference points are formed: potential = Wilson terminal from the potentials, position = potentials evaluated at the derived points (needs leads = twelve-lead) |
 | `sigma_b` | float | `1.0` | Bath conductivity |

@@ -501,3 +501,154 @@ def test_post_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
     assert 'scheme = "generalized_rush_larsen" under [cell]' in str(e.value)
     assert 'splitting = "godunov" under [solver]' in str(e.value)
     assert 'linear_solver = "direct" under [solver.pde]' in str(e.value)
+
+
+# --- the ECG's conductivity and electrodes from a file or the geometry file -----------------
+def _three(electrodes, scale=1.0):
+    return {name: [*(x * scale for x in pos), 0.0] for name, pos in electrodes.items()}
+
+
+def _write_csv_file(path, rows, header=True):
+    if MPI.COMM_WORLD.rank == 0:
+        lines = ["name,x,y,z"] if header else []
+        prefix = "{name}," if header else ""
+        lines += [
+            (prefix.format(name=name) + f"{x!r},{y!r},{z!r}") for name, (x, y, z) in rows.items()
+        ]
+        path.write_text("\n".join(lines) + "\n")
+    MPI.COMM_WORLD.barrier()
+    return path
+
+
+@pytest.mark.postprocess
+def test_ecg_identity_equals_a_unit_recovery(finished):
+    import dolfinx
+    import io4dolfinx
+
+    from beat.cli.geometry import build_geometry
+    from beat.cli.runner import RESULTS, read_result_times
+    from beat.ecg import ECGRecovery, ElectrodePotentials
+
+    _, run_rows = _post_ecg(finished, electrodes=_ELECTRODES)
+    assert run_rows == _expected_potentials(finished, _ELECTRODES)
+
+    _, rows = _post_ecg(finished, electrodes=_ELECTRODES, conductivity="identity")
+    geo = build_geometry(finished.geometry, MPI.COMM_WORLD)
+    v = dolfinx.fem.Function(dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1)), name="v")
+    probe = ElectrodePotentials(
+        ECGRecovery(v=v, sigma_b=1.0, C_m=1, M=1),
+        {n: np.asarray(p) for n, p in _ELECTRODES.items()},
+    )
+    path = finished.output.folder / RESULTS
+    expected = []
+    for t in read_result_times(path, MPI.COMM_WORLD):
+        io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND)
+        expected.append([float(t), *probe().values()])
+    np.testing.assert_allclose(rows, expected, rtol=1e-12)
+    assert not np.allclose(rows, run_rows, rtol=1e-6)  # the run's conductivity is another one
+
+
+@pytest.mark.postprocess
+def test_electrodes_from_a_csv_with_header(finished, tmp_path):
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    _, inline = _post_ecg(finished, electrodes=_ELECTRODES)
+    file = _write_csv_file(tmp_path / "el.csv", _three(_ELECTRODES))
+    header, rows = _post_ecg(finished, file=file)
+    assert header == ["time", "E1", "E2", "RL"]
+    np.testing.assert_allclose(rows, inline, rtol=1e-12)
+
+
+@pytest.mark.postprocess
+def test_electrodes_from_a_csv_without_header_with_names(finished, tmp_path):
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    _, inline = _post_ecg(finished, electrodes=_ELECTRODES)
+    in_cm = _three(_ELECTRODES, 0.1)
+    file = _write_csv_file(tmp_path / "el.csv", in_cm, header=False)
+    header, rows = _post_ecg(finished, file=file, names=list(_ELECTRODES), unit="cm")
+    assert header == ["time", "E1", "E2", "RL"]
+    np.testing.assert_allclose(rows, inline, rtol=1e-12)
+
+
+@pytest.mark.postprocess
+def test_electrodes_from_the_geometry_file(tmp_path):
+    import cardiac_geometries as cg
+    from test_cli_geometry import file_cfg, write_recipe
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    if comm.rank == 0:
+        write_recipe(tmp_path)
+    comm.barrier()
+    built = tmp_path / "built.h5"
+    cg.build(tmp_path / "slab.toml", built, comm)
+    g = cg.geometry.Geometry.from_file(comm=comm, path=built)
+    in_m = {
+        "E1": [0.004, 0.0005, 0.00025],
+        "E2": [-0.002, 0.0005, 0.00025],
+        "RL": [0.001, 0.003, 0.00025],
+    }
+    g.electrodes = in_m
+    g.unit = "m"
+    g.save(tmp_path / "slab.h5")
+    comm.barrier()
+    cfg = file_cfg(tmp_path, recipe=False, postprocess={"points": {}})
+    conf = load_config(cfg, environ={})
+    run(conf)
+    _, inline = _post_ecg(conf, electrodes=in_m, unit="m")
+    header, rows = _post_ecg(conf)  # no electrodes in the config: the geometry file's
+    assert header == ["time", "E1", "E2", "RL"]
+    np.testing.assert_allclose(rows, inline, rtol=1e-12)
+    with pytest.warns(UserWarning, match="ignored"):
+        _post_ecg(conf, unit="mm")
+
+
+@pytest.mark.postprocess
+def test_ecg_without_electrodes_anywhere_is_refused(finished):
+    finished.postprocess.ecg = ECGConfig()
+    with pytest.raises(ConfigError) as e:
+        run_post(finished, MPI.COMM_WORLD)
+    for word in ("electrodes", "file", "geometry file"):
+        assert word in str(e.value)
+    assert not (finished.output.folder / "post" / "ecg.csv").exists()
+
+
+def test_electrodes_and_file_together_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="electrodes or file"):
+        ECGConfig(electrodes=_ELECTRODES, file=tmp_path / "el.csv")
+    with pytest.raises(ValueError, match="names"):
+        ECGConfig(electrodes=_ELECTRODES, names=["a"])
+
+
+def test_the_electrodes_file_is_resolved_against_the_config(tmp_path):
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    data = minimal_config_dict(tmp_path, postprocess={"ecg": {"file": "el.csv"}})
+    path = tmp_path / "config.toml"
+    if MPI.COMM_WORLD.rank == 0:
+        path.write_text(toml.dumps(data))
+    MPI.COMM_WORLD.barrier()
+    conf = load_config(path, environ={})
+    assert conf.postprocess.ecg.file == (tmp_path / "el.csv").resolve()
+
+
+@pytest.mark.postprocess
+def test_a_nonzero_z_on_a_2d_mesh_is_refused(finished, tmp_path):
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    file = _write_csv_file(tmp_path / "el.csv", {"E1": [2.0, 0.5, 1.0]})
+    finished.postprocess.ecg = ECGConfig(file=file)
+    with pytest.raises(ConfigError, match="2-D mesh takes z = 0"):
+        run_post(finished, MPI.COMM_WORLD)
+
+
+@pytest.mark.postprocess
+def test_electrodes_file_errors_are_config_errors(finished, tmp_path):
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    bad = tmp_path / "bad.csv"
+    if MPI.COMM_WORLD.rank == 0:
+        bad.write_text("a,b,c\nE1,1,2\n")
+    MPI.COMM_WORLD.barrier()
+    finished.postprocess.ecg = ECGConfig(file=bad)
+    with pytest.raises(ConfigError, match="postprocess.ecg.file"):
+        run_post(finished, MPI.COMM_WORLD)
+    finished.postprocess.ecg = ECGConfig(file=tmp_path / "missing.csv")
+    with pytest.raises(ConfigError, match="postprocess.ecg.file"):
+        run_post(finished, MPI.COMM_WORLD)

@@ -9,6 +9,7 @@ writes everything this module produces into ``<output.folder>/post/``, so that a
 import csv
 import json
 import logging
+import warnings
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,9 +24,10 @@ import scifem
 from ..ecg import ECGRecovery, ElectrodePotentials, LeadSystem, twelve_lead
 from ..units import ureg
 from .config import Config, ConfigError
-from .geometry import CLIGeometry, build_conductivity, build_geometry
+from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .overrides import legacy_defaults_hint, load_config, physics_hash
 from .runner import (
+    CONDUCTIVITY_ATTRIBUTES,
     IO_BACKEND,
     RESTART_META,
     RESULTS,
@@ -73,6 +75,38 @@ def _check_matches_run(conf: Config, comm) -> None:
     _on_rank0(comm, ConfigError, check)
 
 
+def _run_conductivities(conf: Config, comm) -> dict[str, Any] | None:
+    """The conductivities the run was built with: ``None`` (the config's preset and ``sigma_*``)
+    unless ``[ep.conductivity] calibrate``, whose values are read from the attributes the run
+    wrote into ``results.h5``.
+
+    ``beat post`` never calibrates: :func:`_check_matches_run` ties the output folder to the
+    same physics. Read on rank 0 and broadcast, so every rank returns or raises together.
+    """
+    if conf.ep.conductivity.calibrate is None:
+        return None
+    path = conf.output.folder / RESULTS
+    found: dict[str, float] | None = None
+    if comm.rank == 0:
+        try:
+            recorded = io4dolfinx.read_attributes(
+                path,
+                MPI.COMM_SELF,
+                CONDUCTIVITY_ATTRIBUTES,
+                backend=IO_BACKEND,
+            )
+            found = {k: float(np.ravel(recorded[k])[0]) for k in ("g_il", "g_it", "g_el", "g_et")}
+        except Exception:  # noqa: BLE001 - any failure to read means "not recorded", below
+            found = None
+    found = comm.bcast(found, root=0)
+    if found is None:
+        raise ConfigError(
+            f"ep.conductivity.calibrate: the run's calibrated conductivities are not recorded "
+            f"in {path}: rerun `beat run`",
+        )
+    return {k: v * ureg("S/m") for k, v in found.items()}
+
+
 def _open_results(conf: Config, comm):
     """Load the geometry (via ``build_geometry``) and a ``v`` Function on *that same mesh
     object*, ready to be filled from the ``results.h5`` written by `beat run`.
@@ -86,7 +120,7 @@ def _open_results(conf: Config, comm):
     if not path.exists():
         raise ConfigError(f"No results found at {path}. Run `beat run <config>` first.")
     _check_matches_run(conf, comm)
-    geo = build_geometry(conf.geometry, comm)
+    geo = build_geometry(conf.geometry, comm, prepare=False)
     V = dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1))
     v = dolfinx.fem.Function(V, name="v")
     times = read_result_times(path, comm)  # unique + sorted (restart-safe)
@@ -111,18 +145,9 @@ def _ecg_setup(
     ecg = conf.postprocess.ecg
     if ecg is None:
         return None
-    unit = conf.geometry.unit
-    scale = float(ureg.Quantity(1, ecg.unit or unit).to(unit).magnitude)
+    unit = mesh_unit(conf, geo)
     gdim = geo.mesh.geometry.dim
-    wrong = [name for name, pos in ecg.electrodes.items() if len(pos) != gdim]
-    if wrong:
-        raise ConfigError(
-            f"postprocess.ecg.electrodes: the mesh is {gdim}-dimensional, but "
-            + ", ".join(f"{name} has {len(ecg.electrodes[name])} coordinates" for name in wrong),
-        )
-    electrodes = {
-        name: np.asarray(pos, dtype=float) * scale for name, pos in ecg.electrodes.items()
-    }
+    electrodes = _electrodes(conf, ecg, geo, unit, gdim)
 
     system: LeadSystem | None = None
     points: dict[str, np.ndarray] = electrodes
@@ -146,13 +171,88 @@ def _ecg_setup(
             "the mesh; the potential there is a near-field value, not a body-surface one.",
         )
 
-    recovery = ECGRecovery(
-        v=v,
-        sigma_b=ecg.sigma_b,
-        C_m=conf.ep.C_m.to(f"uF/{unit}**2").magnitude,
-        M=build_conductivity(conf.ep, geo, conf.geometry.fibers),
-    )
+    if ecg.conductivity == "identity":
+        recovery = ECGRecovery(v=v, sigma_b=ecg.sigma_b, C_m=1, M=1)
+    else:
+        recovery = ECGRecovery(
+            v=v,
+            sigma_b=ecg.sigma_b,
+            C_m=conf.ep.C_m.to(f"uF/{unit}**2").magnitude,
+            M=build_conductivity(
+                conf.ep,
+                geo,
+                conf.geometry.fibers,
+                _run_conductivities(conf, geo.mesh.comm),
+            ),
+        )
     return ElectrodePotentials(recovery, points), system, list(electrodes)
+
+
+def _electrodes(
+    conf: Config,
+    ecg: Any,
+    geo: CLIGeometry,
+    unit: str,
+    gdim: int,
+) -> dict[str, np.ndarray]:
+    """The electrodes in the mesh unit, from the inline table, ``file`` or the geometry file.
+
+    The file and geometry forms have three coordinates each (cardiac-geometriesx's rules); on a
+    2-D mesh the third must be 0 and is dropped.
+    """
+    if ecg.electrodes is not None:
+        wrong = [name for name, pos in ecg.electrodes.items() if len(pos) != gdim]
+        if wrong:
+            raise ConfigError(
+                f"postprocess.ecg.electrodes: the mesh is {gdim}-dimensional, but "
+                + ", ".join(
+                    f"{name} has {len(ecg.electrodes[name])} coordinates" for name in wrong
+                ),
+            )
+        scale = float(ureg.Quantity(1, ecg.unit or unit).to(unit).magnitude)
+        return {name: np.asarray(p, dtype=float) * scale for name, p in ecg.electrodes.items()}
+
+    if ecg.file is not None:
+        from cardiac_geometries.electrodes import read_electrodes
+
+        source = ecg.unit or unit
+        spec: dict[str, Any] = {"file": str(ecg.file)}
+        if ecg.names is not None:
+            spec["names"] = ecg.names
+        try:
+            found = read_electrodes(spec, ecg.file.parent, source)
+        except ValueError as e:
+            raise ConfigError(f"postprocess.ecg.file: {e}") from e
+        scale = float(ureg.Quantity(1, source).to(unit).magnitude)
+        where = "postprocess.ecg.file"
+    else:
+        found = geo.electrodes
+        scale = 1.0
+        if ecg.unit is not None and found:
+            warnings.warn(
+                f"postprocess.ecg.unit = {ecg.unit!r} is ignored: the geometry file's "
+                f"electrodes are in the geometry's unit ({unit!r})",
+                UserWarning,
+                stacklevel=2,
+            )
+        where = "the geometry file's electrodes"
+        if not found:
+            raise ConfigError(
+                "postprocess.ecg has no electrodes: give them in postprocess.ecg.electrodes, "
+                "in a postprocess.ecg.file, or in the geometry file (which has none)",
+            )
+    out: dict[str, np.ndarray] = {}
+    for name, pos in found.items():
+        p = np.asarray(pos, dtype=float) * scale
+        if gdim < len(p):
+            if np.any(p[gdim:] != 0.0):
+                raise ConfigError(
+                    f"{where}: the mesh is {gdim}-dimensional, but {name} has the coordinates "
+                    f"{list(pos)} (a 2-D mesh takes z = 0)",
+                )
+            p = p[:gdim]
+        out[name] = p
+    return out
 
 
 def _inside_mesh(mesh: dolfinx.mesh.Mesh, points: dict[str, np.ndarray]) -> list[str]:

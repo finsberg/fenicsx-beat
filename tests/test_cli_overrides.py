@@ -122,6 +122,14 @@ def test_dump_roundtrip(cfg_file, tmp_path):
     assert again.model_dump(mode="json") == conf.model_dump(mode="json")
 
 
+def test_dump_leaves_out_an_empty_fields_table(cfg_file, tmp_path):
+    conf = load_config(cfg_file, environ={})
+    assert conf.fields == {}
+    out = tmp_path / "resolved.toml"
+    dump_config(conf, out)
+    assert "fields" not in toml.loads(out.read_text())
+
+
 @pytest.mark.parametrize(
     "ecg",
     [
@@ -452,3 +460,148 @@ def test_physics_hash_changes_with_lump_mass(cfg_file):
     c = load_config(cfg_file, environ={}, sets=[*theta, "solver.pde.lump_mass=true"])
     assert physics_hash(a) == physics_hash(b)  # the default hashes as before the option existed
     assert physics_hash(a) != physics_hash(c)
+
+
+@pytest.fixture
+def shared(tmp_path):
+    """Rank 0's ``tmp_path`` on every rank, for tests that write on rank 0 only."""
+    from mpi4py import MPI
+
+    return MPI.COMM_WORLD.bcast(tmp_path, root=0)
+
+
+# --- [geometry] type = "file" -----------------------------------------------------------------
+
+
+def _slab_recipe(folder, dx=0.0005):
+    from mpi4py import MPI
+
+    MPI.COMM_WORLD.barrier()
+    if MPI.COMM_WORLD.rank == 0:
+        (folder / "slab.toml").write_text(
+            f'[generator]\ntype = "slab"\nlx = 0.002\nly = 0.001\nlz = 0.0005\n'
+            f'dx = {dx}\nunit = "m"\n',
+        )
+    MPI.COMM_WORLD.barrier()
+
+
+def _write_files(folder, **files):
+    from mpi4py import MPI
+
+    if MPI.COMM_WORLD.rank == 0:
+        for name, content in files.items():
+            (folder / name).write_bytes(content)
+    MPI.COMM_WORLD.barrier()
+
+
+def _file_conf(shared, **geometry):
+    from mpi4py import MPI
+
+    geometry = {"type": "file", "path": "slab.h5", **geometry}
+    ode = shared / "ms.ode"
+    data = {
+        "geometry": geometry,
+        "cell": {"ode_file": str(ode), "v_name": "v"},
+        "solver": {"dt": "0.1 ms", "end_time": "0.3 ms"},
+        "output": {"folder": str(shared / "output"), "save_every": "0.1 ms"},
+    }
+    path = shared / "config.toml"
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:  # shared shared: write on rank 0 only, then everyone reads
+        ode.write_text(MITCHELL_SCHAEFFER_ODE)
+        path.write_text(toml.dumps(data))
+    comm.barrier()
+    conf = load_config(path, environ={})
+    comm.barrier()  # nobody rewrites the file before every rank has read it
+    return conf
+
+
+def test_file_geometry_paths_resolve_against_the_config(shared):
+    from mpi4py import MPI
+
+    if MPI.COMM_WORLD.rank == 0:
+        (shared / "sub").mkdir()
+    MPI.COMM_WORLD.barrier()
+    conf = _file_conf(shared / "sub", path="../slab.h5", recipe="slab.toml")
+    assert conf.geometry.path == (shared / "slab.h5").resolve()
+    assert conf.geometry.recipe == (shared / "sub" / "slab.toml").resolve()
+    assert _file_conf(shared / "sub", path="a.h5").geometry.recipe is None
+
+
+def test_physics_hash_of_a_file_follows_its_recipe(shared):
+    from mpi4py import MPI
+
+    import cardiac_geometries as cg
+
+    comm = MPI.COMM_WORLD
+    _slab_recipe(shared)
+    conf = _file_conf(shared, recipe="slab.toml")
+    first = physics_hash(conf)
+    cg.build(conf.geometry.recipe, conf.geometry.path, comm)
+    assert physics_hash(conf) == first  # the hash is of the recipe, not of the built file
+    assert physics_hash(_file_conf(shared, path="other.h5", recipe="slab.toml")) == first
+    _slab_recipe(shared, dx=0.00025)
+    assert physics_hash(_file_conf(shared, recipe="slab.toml")) != first
+
+
+def test_physics_hash_of_a_file_without_recipe_follows_its_contents(shared):
+    _write_files(shared, **{"a.h5": b"one", "b.h5": b"one", "c.h5": b"two"})
+    a = physics_hash(_file_conf(shared, path="a.h5"))
+    assert physics_hash(_file_conf(shared, path="b.h5")) == a  # same contents, another path
+    assert physics_hash(_file_conf(shared, path="c.h5")) != a
+
+
+def test_the_unit_of_a_file_is_not_hashed(shared):
+    _write_files(shared, **{"a.h5": b"one"})
+    assert physics_hash(_file_conf(shared, path="a.h5", unit="cm")) == physics_hash(
+        _file_conf(shared, path="a.h5"),
+    )
+
+
+def test_the_hash_of_a_file_with_a_recipe_never_waits_for_other_ranks(shared):
+    """The hash is taken on rank 0 alone (output decision, post's run check): a collective
+    resolve of the recipe would hang under two ranks. Not skip_in_parallel on purpose."""
+    import json
+
+    from mpi4py import MPI
+
+    from beat.cli.postprocess import _check_matches_run
+    from beat.cli.runner import decide_output
+
+    comm = MPI.COMM_WORLD
+    _slab_recipe(shared)
+    conf = _file_conf(shared, recipe="slab.toml")
+    if comm.rank == 0:
+        conf.output.folder.mkdir(parents=True, exist_ok=True)
+        meta = {"physics_hash": physics_hash(conf), "t": 0.0}
+        (conf.output.folder / "restart.json").write_text(json.dumps(meta))
+    comm.barrier()
+    assert decide_output(conf, restart=True, overwrite=False, comm=comm) == "restart"
+    _check_matches_run(conf, comm)
+
+
+BASELINE_HASHES = {
+    "slab": "5996920b7ebf6b8bc33825f334d2f9e3bac32fe28f52d044bc560e25c6fc46da",
+    "niederer_benchmark": "7acb6579caa5102fb8df0fb68a3a9031e1b89735357eb5ba62857e9259b92017",
+    # moved when `[cell.layers] method = "transmural"` became `source = "rule"`
+    "lv_endocardial": "2221fd6dfc5e236da907b45b9f1586ed89e80e226200346bc53e99c460b6fb5d",
+    "ukb_atlas": "dd8070e7b51f1b3204f39854d6e0fbffcb542a588ab192a69d53e783bc239dc5",
+    "pace_train": "647757b87e4f0c6537a66325b17882a7f36dfabb58ca88a20cd471ece1492a46",
+    "diffusion": "ab7811aa7124c73c1d51d0801c8c4ad78f590c4674decdb95ef75a688e8812a6",
+}
+
+
+@pytest.mark.parametrize("template", sorted(BASELINE_HASHES))
+def test_physics_hashes_of_the_templates_are_those_of_beat_0_17_1(template, tmp_path):
+    """Adding the file geometry must not move any existing run's hash (restarts); only the two
+    templates with transmural layers moved, with the layers' new spelling."""
+    from mpi4py import MPI
+
+    from beat.cli import main
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    cfg = tmp_path / "config.toml"
+    assert main(["init", str(cfg), "--template", template]) == 0
+    comm.barrier()
+    assert physics_hash(load_config(cfg, environ={})) == BASELINE_HASHES[template]

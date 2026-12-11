@@ -9,11 +9,14 @@ import logging
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from mpi4py import MPI
 
 from .log import setup_logging
+
+if TYPE_CHECKING:
+    from .config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +125,12 @@ def setup_parser() -> argparse.ArgumentParser:
     run.add_argument("--restart", action="store_true", help="Continue from the last checkpoint")
     run.add_argument("--overwrite", action="store_true", help="Replace existing results")
     run.add_argument(
+        "--no-prepare",
+        action="store_true",
+        help="Do not build a geometry file from its recipe: refuse a missing or stale one "
+        "(`beat geometry` builds it)",
+    )
+    run.add_argument(
         "--output-folder",
         type=Path,
         default=None,
@@ -202,9 +211,8 @@ def _dispatch(args: dict, comm) -> None:
         petsc_options=args.get("petsc_options"),
     )
     if command == "validate-config":
-        # Cheap existence check (no dolfinx/codegen); `run` checks it again in load_module.
-        if not conf.cell.ode_file.is_file():
-            raise ConfigError(f"cell.ode_file {conf.cell.ode_file} does not exist")
+        # Cheap existence checks (no dolfinx/codegen); `run` and `post` check them again.
+        _check_paths_exist(conf)
         from .config import config_warnings
 
         for warning in config_warnings(conf):
@@ -226,19 +234,55 @@ def _dispatch(args: dict, comm) -> None:
         where = ""
         if conf.geometry.type == "folder":
             where = f" (loaded from {conf.geometry.folder})"
+        elif conf.geometry.type == "file":
+            where = f" (read from {conf.geometry.path})"
         elif conf.geometry.type in GENERATED_GEOMETRY_TYPES:
             where = f" (cached in {cache_folder(conf.geometry)})"
         logger.info(f"Geometry ready: {n_cells} cells, markers {sorted(geo.markers)}{where}")
     elif command == "run":
         from .runner import run
 
-        run(conf, comm=comm, restart=args["restart"], overwrite=args["overwrite"])
+        run(
+            conf,
+            comm=comm,
+            restart=args["restart"],
+            overwrite=args["overwrite"],
+            prepare=not args["no_prepare"],
+        )
     elif command == "post":
         from .postprocess import run_post
 
         run_post(conf, comm=comm)
     else:  # pragma: no cover - argparse restricts choices
         raise ConfigError(f"Unknown command {command}")
+
+
+def _check_paths_exist(conf: "Config") -> None:
+    """Refuse (``ConfigError``) a config whose input files are missing: the cell model, a
+    `type = "file"` geometry's file or recipe (one of them), each `[fields.*]` file and
+    `postprocess.ecg.file`."""
+    from .config import ConfigError
+
+    if not conf.cell.ode_file.is_file():
+        raise ConfigError(f"cell.ode_file {conf.cell.ode_file} does not exist")
+    geometry = conf.geometry
+    if geometry.type == "file" and not geometry.path.is_file():
+        if geometry.recipe is None:
+            raise ConfigError(
+                f"Geometry file {geometry.path} does not exist, and [geometry] sets no recipe to "
+                "build it from: make the file, or set `recipe` and run `beat geometry`",
+            )
+        if not geometry.recipe.is_file():
+            raise ConfigError(
+                f"Neither geometry.path {geometry.path} nor geometry.recipe {geometry.recipe} "
+                "exists",
+            )
+    for name, field in conf.fields.items():
+        if not field.file.is_file():
+            raise ConfigError(f"fields.{name}.file {field.file} does not exist")
+    ecg = conf.postprocess.ecg
+    if ecg is not None and ecg.file is not None and not ecg.file.is_file():
+        raise ConfigError(f"postprocess.ecg.file {ecg.file} does not exist")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

@@ -4,9 +4,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from mpi4py import MPI
 
@@ -16,6 +17,9 @@ import numpy as np
 from ..utils import expand_layer, expand_layer_biv
 from .config import CellConfig, ConfigError, ms
 from .geometry import CLIGeometry, default_endo_markers, get_marker
+
+if TYPE_CHECKING:
+    from .fields import Field
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +41,8 @@ class CellModel:
     backend needs, as opposed to ``fun``'s discrete-time stepping scheme -- can regenerate from
     it without threading ``CellConfig``/``cache_dir`` through every solver-builder signature.
     """
+    scheme: str = ""
+    """``cell.scheme``, the scheme ``fun`` is; ``c_step`` compiles the same one."""
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -176,11 +182,25 @@ def _steady_state(
     return np.load(path)
 
 
+def _safe_name(name: str) -> str:
+    """``name`` as part of a file name: letters, digits, ``.``, ``-`` and ``_`` only."""
+    return re.sub(r"[^A-Za-z0-9.\-_]", "_", name)
+
+
 def build_cell_model(
     cell: CellConfig,
     cache_dir: Path,
     comm: MPI.Intracomm = MPI.COMM_WORLD,
+    *,
+    region_ids: dict[str, int] | None = None,
 ) -> CellModel:
+    """The cell model, with each region's initial states and parameters.
+
+    ``region_ids`` maps each region's name to its marker value (:func:`build_regions`); it
+    defaults to ``cell.region_names()`` in order, which needs no mesh unless the regions come
+    from a field or the cell tags. Each region takes ``[cell] parameters``, then its own
+    ``[cell.regions.<name>]`` overrides, and with ``cell.steady_state`` is paced once.
+    """
     module = load_module(cell, cache_dir, comm)
     if cell.scheme not in module:
         raise ConfigError(f"Generated module has no scheme function {cell.scheme!r}")
@@ -189,7 +209,19 @@ def build_cell_model(
     if cell.v_name not in names:
         raise ConfigError(f"cell.v_name {cell.v_name!r} is not a state; states: {names}")
 
-    region_ids = {name: i for i, name in enumerate(cell.region_names())}
+    if region_ids is None:
+        known = cell.region_names()
+        if known is None:
+            source = cell.layers.source if cell.layers is not None else None
+            raise ConfigError(
+                f"cell.layers.source = {source!r}: the regions are read from the mesh; pass "
+                "region_ids (beat.cli.cellmodel.build_regions)",
+            )
+        region_ids = {name: i for i, name in enumerate(known)}
+    unknown = sorted(set(cell.regions) - set(region_ids))
+    if unknown:
+        raise ConfigError(f"Unknown cell.regions {unknown}; the regions are {sorted(region_ids)}")
+
     init_states: dict[int, np.ndarray] = {}
     parameters: dict[int, np.ndarray] = {}
     for name, rid in region_ids.items():
@@ -202,7 +234,8 @@ def build_cell_model(
         params = module["init_parameter_values"](**overrides)
         states = module["init_state_values"]()
         if cell.steady_state is not None:
-            states = _steady_state(cell, module, fun, states, params, name, cache_dir, comm)
+            label = _safe_name(name)
+            states = _steady_state(cell, module, fun, states, params, label, cache_dir, comm)
         init_states[rid] = states
         parameters[rid] = params
 
@@ -215,67 +248,191 @@ def build_cell_model(
         parameters=parameters,
         region_ids=region_ids,
         ode_file=cell.ode_file,
+        scheme=cell.scheme,
     )
 
 
-def build_region_markers(
-    cell: CellConfig,
-    geo: CLIGeometry,
-    V: dolfinx.fem.FunctionSpace,
-) -> dolfinx.fem.Function | None:
-    layers = cell.layers
-    if layers.method == "none":
-        return None
+def c_step(cell: CellModel, threads: int, comm: MPI.Intracomm = MPI.COMM_WORLD) -> Callable:
+    """beat's compiled C step of the cell model's scheme, built when called.
 
-    if layers.method == "transmural":
-        if geo.ffun is None:
-            raise ConfigError("cell.layers.method = 'transmural' requires facet markers")
-        endo = layers.endo_markers or default_endo_markers(geo)
-        epi = get_marker(geo, layers.epi_marker)[0]
-        ids = [get_marker(geo, m)[0] for m in endo]
-        if len(ids) == 1:
-            return expand_layer(
-                V=V,
-                ft=geo.ffun,
-                endo_marker=ids[0],
-                epi_marker=epi,
-                endo_size=layers.endo_size,
-                epi_size=layers.epi_size,
-                output_mid_marker=0,
-                output_endo_marker=1,
-                output_epi_marker=2,
-            )
-        if len(ids) == 2:
-            return expand_layer_biv(
-                V=V,
-                ft=geo.ffun,
-                endo_lv_marker=ids[0],
-                endo_rv_marker=ids[1],
-                epi_marker=epi,
-                endo_size=layers.endo_size,
-                epi_size=layers.epi_size,
-                output_mid_marker=0,
-                output_endo_marker=1,
-                output_epi_marker=2,
-            )
-        raise ConfigError("cell.layers.endo_markers must have 1 (LV) or 2 (LV, RV) entries")
+    The code is generated and compiled on rank 0 only, and cached by ``beat.c_backend``. It takes
+    the same arguments as ``cell.fun`` (2-D per-node parameters included).
+    """
+    import gotranx
 
-    # cell_markers: region i <- geometry cell marker layers.map[region]
-    if geo.cfun is None:
-        raise ConfigError("cell.layers.method = 'cell_markers' requires cell markers")
+    from .. import c_backend
+
+    ode = gotranx.load_ode(cell.ode_file)
+    try:
+        return c_backend.from_ode(
+            ode,
+            scheme=cell.scheme,
+            openmp=threads > 1,
+            num_threads=threads if threads > 1 else None,
+            comm=comm,
+        )
+    except (RuntimeError, ValueError, KeyError) as e:
+        raise ConfigError(f"solver.ode.backend = 'c' could not build the cell step: {e}") from e
+
+
+@dataclass
+class Regions:
+    """Each node's region: ``markers`` holds a region's value at every ODE dof (``None`` for
+    one region), and ``ids`` maps each region's name to its value."""
+
+    markers: dolfinx.fem.Function | None
+    ids: dict[str, int]
+
+
+def _p1_values(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> np.ndarray:
+    """The field's values at every dof of the ODE space ``V`` (ghosts included)."""
+    fs = field.function.function_space
+    try:
+        element = fs.element.basix_element
+    except RuntimeError as e:  # a quadrature (or mixed) element has no Basix element
+        raise ConfigError(
+            f"cell.layers: field {name!r} must be a scalar P1 field; it is not a Lagrange field "
+            f"({e})",
+        ) from e
+    if element.discontinuous or element.degree != 1 or fs.dofmap.index_map_bs != 1:
+        bs = fs.dofmap.index_map_bs
+        shape = f"a vector (block size {bs})" if bs != 1 else "scalar"
+        kind = "discontinuous" if element.discontinuous else "continuous"
+        raise ConfigError(
+            f"cell.layers: field {name!r} must be a scalar P1 field; it is {shape}, {kind}, of "
+            f"degree {element.degree}",
+        )
+    g = dolfinx.fem.Function(V)
+    g.interpolate(field.function)
+    return np.array(g.x.array.real, dtype=float)
+
+
+def _field_regions(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> Regions:
+    """The regions of a categorical field: its legend's names, in the order of their values."""
+    legend = field.values
+    if not legend:
+        raise ConfigError(
+            f"cell.layers: field {name!r} has no legend (`values`), which names the regions; "
+            f"give it one in a [fields.{name}] table",
+        )
+    ordered = sorted(legend.items(), key=lambda item: (item[1], item[0]))
+    values = np.array([v for _, v in ordered], dtype=float)
+    if len(np.unique(values)) != len(values):
+        raise ConfigError(f"cell.layers: field {name!r}'s legend {legend} repeats a value")
+    x = _p1_values(name, field, V)
+    markers = dolfinx.fem.Function(V)
+    # The legend check (`lookup_field`) holds the values to their legend: take the nearest.
+    markers.x.array[:] = np.argmin(np.abs(x[:, None] - values[None, :]), axis=1)
+    return Regions(markers=markers, ids={n: i for i, (n, _) in enumerate(ordered)})
+
+
+def _cell_tag_regions(geo: CLIGeometry, V: dolfinx.fem.FunctionSpace) -> Regions:
+    """The regions of the geometry's cell tags, named after their markers."""
+    tdim = geo.mesh.topology.dim
+    tags = sorted((value, name) for name, (value, dim) in geo.markers.items() if dim == tdim)
+    if geo.cfun is None or not tags:
+        raise ConfigError("cell.layers.source = 'cell_tags' requires cell tags with markers")
+    values = [value for value, _ in tags]
+    shared = sorted({name for value, name in tags if values.count(value) > 1})
+    if shared:
+        raise ConfigError(
+            f"cell.layers.source = 'cell_tags': the cell markers {shared} share a tag value, so "
+            "their regions cannot be told apart",
+        )
+    local = set(np.unique(geo.cfun.values).tolist())
+    unnamed = sorted(set().union(*geo.mesh.comm.allgather(local)) - set(values))
+    if unnamed:
+        raise ConfigError(
+            f"cell.layers.source = 'cell_tags': the cell tags {unnamed} have no marker name, "
+            "which names their region",
+        )
     markers = dolfinx.fem.Function(V)
     markers.x.array[:] = -1
-    tdim = geo.mesh.topology.dim
     geo.mesh.topology.create_connectivity(tdim, tdim)  # needed by locate_dofs_topological
-    for rid, (_region, marker_name) in enumerate(layers.map.items()):
-        value, dim = get_marker(geo, marker_name)
-        if dim != tdim:
-            raise ConfigError(f"Marker {marker_name!r} is not a cell marker (dim {dim})")
-        cells = geo.cfun.find(value)
-        dofs = dolfinx.fem.locate_dofs_topological(V, tdim, cells)
+    for rid, (value, _name) in enumerate(tags):
+        dofs = dolfinx.fem.locate_dofs_topological(V, tdim, geo.cfun.find(value))
         markers.x.array[dofs] = rid
     # Collective: uncovered cells may live on some ranks only, and every rank must raise.
     uncovered = bool(np.any(markers.x.array < 0))
     if geo.mesh.comm.allreduce(uncovered, op=MPI.LOR):
-        raise ConfigError("cell.layers.map does not cover every mesh cell")
-    return markers
+        raise ConfigError("cell.layers.source = 'cell_tags': the cell tags do not cover every cell")
+    return Regions(markers=markers, ids={name: i for i, (_, name) in enumerate(tags)})
+
+
+def _transmural_regions(cell: CellConfig, geo: CLIGeometry, V) -> Regions:
+    layers = cell.layers
+    assert layers is not None and layers.source == "rule"
+    if geo.ffun is None:
+        raise ConfigError("cell.layers.rule = 'transmural' requires facet markers")
+    endo = layers.endo_markers or default_endo_markers(geo)
+    epi = get_marker(geo, layers.epi_marker)[0]
+    ids = [get_marker(geo, m)[0] for m in endo]
+    # region i is TRANSMURAL_REGIONS[i]: mid 0, endo 1, epi 2 (expand_layer's defaults)
+    if len(ids) == 1:
+        markers = expand_layer(
+            V=V,
+            ft=geo.ffun,
+            endo_marker=ids[0],
+            epi_marker=epi,
+            endo_size=layers.endo_size,
+            epi_size=layers.epi_size,
+            output_mid_marker=0,
+            output_endo_marker=1,
+            output_epi_marker=2,
+        )
+    elif len(ids) == 2:
+        markers = expand_layer_biv(
+            V=V,
+            ft=geo.ffun,
+            endo_lv_marker=ids[0],
+            endo_rv_marker=ids[1],
+            epi_marker=epi,
+            endo_size=layers.endo_size,
+            epi_size=layers.epi_size,
+            output_mid_marker=0,
+            output_endo_marker=1,
+            output_epi_marker=2,
+        )
+    else:
+        raise ConfigError("cell.layers.endo_markers must have 1 (LV) or 2 (LV, RV) entries")
+    names = cell.region_names()
+    assert names is not None
+    return Regions(markers=markers, ids={n: i for i, n in enumerate(names)})
+
+
+def _warn_empty(regions: Regions, comm: MPI.Intracomm) -> None:
+    """Log a warning naming the regions no node is in (they are still paced)."""
+    assert regions.markers is not None
+    n = regions.markers.function_space.dofmap.index_map.size_local
+    owned = regions.markers.x.array[:n]
+    counts = np.array([np.count_nonzero(owned == i) for i in regions.ids.values()])
+    counts = comm.allreduce(counts, op=MPI.SUM)
+    empty = [name for name, count in zip(regions.ids, counts) if count == 0]
+    if empty and comm.rank == 0:
+        logger.warning(f"cell.layers: no node is in the region(s) {empty}")
+
+
+def build_regions(
+    cell: CellConfig,
+    geo: CLIGeometry,
+    V: dolfinx.fem.FunctionSpace,
+    field: "Field | None" = None,
+) -> Regions:
+    """Each node of the ODE space ``V`` in its region, from ``[cell.layers]``.
+
+    ``field`` is the field ``cell.layers.field`` names (``source = "field"`` only). Collective.
+    A region no node is in is logged as a warning.
+    """
+    layers = cell.layers
+    if layers is None:
+        return Regions(markers=None, ids={"tissue": 0})
+    if layers.source == "field":
+        if field is None:
+            raise ConfigError(f"cell.layers.field {layers.field!r}: pass the field")
+        regions = _field_regions(layers.field, field, V)
+    elif layers.source == "cell_tags":
+        regions = _cell_tag_regions(geo, V)
+    else:
+        regions = _transmural_regions(cell, geo, V)
+    _warn_empty(regions, geo.mesh.comm)
+    return regions

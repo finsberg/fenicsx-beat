@@ -132,7 +132,7 @@ def test_regions_require_layers(tmp_path):
 def test_transmural_region_names(tmp_path):
     cell = {
         "ode_file": "m.ode",
-        "layers": {"method": "transmural"},
+        "layers": {"source": "rule", "rule": "transmural"},
         "regions": {"endoo": {"parameters": {}}},
     }
     with pytest.raises(ValidationError, match="endo, mid, epi"):
@@ -142,14 +142,11 @@ def test_transmural_region_names(tmp_path):
     assert conf.cell.region_names() == ["mid", "endo", "epi"]
 
 
-def test_cell_marker_region_names(tmp_path):
-    cell = {
-        "ode_file": "m.ode",
-        "layers": {"method": "cell_markers", "map": {"scar": "SCAR"}},
-        "regions": {"healthy": {"parameters": {}}},
-    }
-    with pytest.raises(ValidationError, match="scar"):
-        Config.model_validate(base(tmp_path, cell=cell))
+@pytest.mark.parametrize("layers", [{"source": "cell_tags"}, {"source": "field", "field": "f"}])
+def test_regions_read_from_the_mesh_are_checked_when_it_is_read(tmp_path, layers):
+    cell = {"ode_file": "m.ode", "layers": layers, "regions": {"healthy": {"parameters": {}}}}
+    conf = Config.model_validate(base(tmp_path, cell=cell))
+    assert conf.cell.region_names() is None
 
 
 def test_conductivity_preset_and_override(tmp_path):
@@ -244,11 +241,12 @@ def _load_with_postprocess(tmp_path, postprocess, sets=()):
 @pytest.mark.parametrize(
     "ecg, match",
     [
-        ({}, "electrodes"),
+        ({}, "electrodes.*file"),
         ({"electrodes": {}}, "electrodes"),
         ({"electrodes": {"E": [1.0]}}, "electrodes"),
         ({"electrodes": {"E": [1.0, 2.0]}, "unit": "ms"}, "unit"),
         ({"electrodes": {"E": [1.0, 2.0]}, "reference": "position"}, "reference = 'position'"),
+        ({"electrodes": {"E": [1.0, 2.0]}, "conductivity": "run"}, "monodomain.*identity"),
     ],
 )
 def test_postprocess_ecg_invalid(tmp_path, ecg, match):
@@ -256,6 +254,34 @@ def test_postprocess_ecg_invalid(tmp_path, ecg, match):
 
     with pytest.raises(ConfigError, match=match):
         _load_with_postprocess(tmp_path, {"ecg": ecg})
+
+
+def test_postprocess_ecg_conductivity_defaults_to_the_monodomain_tensor(tmp_path):
+    conf = _load_with_postprocess(tmp_path, {"ecg": {"electrodes": {"E": [1.0, 2.0]}}})
+    assert conf.postprocess.ecg.conductivity == "monodomain"
+
+
+@pytest.mark.parametrize("geometry_type", ["file", "folder"])
+def test_postprocess_ecg_without_electrodes_is_left_to_a_geometry_with_its_own(
+    tmp_path,
+    geometry_type,
+):
+    """A file or folder geometry may carry electrodes, so only `beat post` can tell."""
+    from cli_helpers import minimal_config_dict
+
+    data = minimal_config_dict(tmp_path, postprocess={"ecg": {}})
+    data["geometry"] = {"type": geometry_type, "path": "g.h5", "folder": "g"}
+    if geometry_type == "folder":
+        del data["geometry"]["path"]
+    conf = Config.model_validate(data)
+    assert conf.postprocess.ecg is not None and conf.postprocess.ecg.electrodes is None
+
+
+def test_postprocess_ecg_without_electrodes_names_the_geometry_type(tmp_path):
+    from beat.cli.config import ConfigError
+
+    with pytest.raises(ConfigError, match="geometry type 'rectangle' supplies no electrodes"):
+        _load_with_postprocess(tmp_path, {"ecg": {}})
 
 
 def test_postprocess_sigma_b_moved(tmp_path):

@@ -1,4 +1,5 @@
 import logging
+import re
 import signal
 from contextlib import contextmanager
 
@@ -236,3 +237,153 @@ def test_validate_config_warns_on_strang_with_first_order_scheme(cfg, caplog):
     caplog.set_level(logging.WARNING)
     assert main(["validate-config", str(cfg), "--set", 'solver.splitting="strang"']) == 0
     assert "'rush_larsen_2'" in caplog.text
+
+
+# --- [geometry] type = "file" and run --no-prepare ---------------------------------------------
+
+
+def _file_config(tmp_path):
+    from test_cli_geometry import file_cfg
+
+    return file_cfg(tmp_path)
+
+
+def test_cli_run_no_prepare(tmp_path):
+    from beat.cli import EXIT_CONFIG
+
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    cfg = _file_config(tmp_path)
+    assert main(["run", str(cfg), "--no-prepare"]) == EXIT_CONFIG
+    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "slab.h5").exists()
+
+
+def test_run_prepares_by_default(tmp_path):
+    from beat.cli import EXIT_OK
+
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    cfg = _file_config(tmp_path)
+    assert main(["run", str(cfg)]) == EXIT_OK
+    assert (tmp_path / "slab.h5").exists()
+    assert main(["run", str(cfg), "--no-prepare", "--overwrite"]) == EXIT_OK
+
+
+def test_geometry_command_prepares_and_post_does_not_build(tmp_path):
+    from beat.cli import EXIT_OK
+    from beat.cli.config import ConfigError
+    from beat.cli.overrides import load_config
+    from beat.cli.postprocess import run_post
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    cfg = _file_config(tmp_path)
+    conf = load_config(cfg, environ={})
+    with pytest.raises(ConfigError, match="results"):  # no results: refused before any build
+        run_post(conf, comm)
+    assert not conf.geometry.path.exists()
+    assert main(["geometry", str(cfg)]) == EXIT_OK
+    assert conf.geometry.path.exists()
+
+
+def test_post_does_not_build(tmp_path):
+    import json
+
+    from beat.cli.config import ConfigError
+    from beat.cli.overrides import load_config, physics_hash
+    from beat.cli.postprocess import run_post
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    conf = load_config(_file_config(tmp_path), environ={})
+    if comm.rank == 0:
+        conf.output.folder.mkdir(parents=True, exist_ok=True)
+        (conf.output.folder / "results.h5").touch()
+        meta = {"physics_hash": physics_hash(conf), "t": 0.0}
+        (conf.output.folder / "restart.json").write_text(json.dumps(meta))
+    comm.barrier()
+    with pytest.raises(ConfigError, match=r"slab\.h5.*slab\.toml.*beat geometry"):
+        run_post(conf, comm)
+    assert not conf.geometry.path.exists()
+
+
+# --- validate-config refuses missing input files ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sets, match",
+    [
+        (['geometry={type="file", path="none.h5"}'], r"none\.h5.*sets no recipe"),
+        (
+            ['geometry={type="file", path="none.h5", recipe="none.toml"}'],
+            r"none\.h5.*none\.toml",
+        ),
+        (
+            ['fields.f={file="none.h5", name="f", element="P_1", unit=""}'],
+            r"fields\.f\.file.*none\.h5",
+        ),
+        (['postprocess.ecg={file="none.csv"}'], r"postprocess\.ecg\.file.*none\.csv"),
+    ],
+)
+def test_validate_config_refuses_missing_input_files(cfg, caplog, sets, match):
+    argv = ["validate-config", str(cfg)]
+    for s in sets:
+        argv += ["--set", s]
+    assert main(argv) == 1
+    assert re.search(match, caplog.text)
+
+
+def test_validate_config_accepts_a_recipe_without_its_file(cfg, tmp_path):
+    """A missing geometry file is fine when its recipe exists: `beat geometry` builds it."""
+    if MPI.COMM_WORLD.rank == 0:
+        (tmp_path / "slab.toml").write_text("[generator]\n")
+    MPI.COMM_WORLD.barrier()
+    argv = ["validate-config", str(cfg), "--set"]
+    assert main([*argv, 'geometry={type="file", path="slab.h5", recipe="slab.toml"}']) == 0
+
+
+# --- a restart with the file geometry, regions from a field and calibrated conductivities ------
+
+
+def test_restart_with_a_file_geometry_field_regions_and_calibration(tmp_path, monkeypatch):
+    """The new features restart: the calibration is read back from its cache, not redone, and
+    results.h5 still records the conductivities."""
+    import json
+
+    from test_cli_calibration import Recorder, num_calls
+    from test_cli_fields import _build
+
+    import beat.conduction_velocity as cv
+
+    comm = MPI.COMM_WORLD
+    stub = Recorder()
+    monkeypatch.setattr(cv, "calibrate_conductivities", stub)
+    _build(tmp_path, "g", value=120.0, info={"unit": "ms"})  # a P1 field `celltype`, no recipe
+    data = minimal_config_dict(tmp_path) if comm.rank == 0 else None
+    data = comm.bcast(data, root=0)
+    data["geometry"] = {"type": "file", "path": "g.h5"}
+    data["fields"] = {
+        "f": {"file": "g.h5", "name": "celltype", "element": "P_1", "values": {"slow": 120}},
+    }
+    data["cell"]["layers"] = {"source": "field", "field": "f"}
+    data["cell"]["regions"] = {"slow": {"parameters": {"tau_close": 120.0}}}
+    data["ep"] = {"conductivity": {"calibrate": {"longitudinal": 0.6, "transverse": 0.3}}}
+    data["stimulus"] = [
+        {**data["stimulus"][0], "min": [0.0, 0.0, 0.0], "max": [0.0005, 0.0005, 0.0005]},
+    ]
+    data["solver"]["end_time"] = "0.5 ms"
+    data["output"] = {"folder": "out", "save_every": "0.1 ms", "checkpoint_every": "0.1 ms"}
+    cfg = tmp_path / "config.toml"
+    if comm.rank == 0:
+        cfg.write_text(toml.dumps(data))
+    comm.barrier()
+
+    assert main(["run", str(cfg)]) == 0
+    assert main(["run", str(cfg), "--restart", "--set", 'solver.end_time="1 ms"']) == 0
+    assert num_calls(stub) == 1  # the restart read the calibration from its cache
+    record = json.loads((tmp_path / "out" / "run.json").read_text())
+    assert record["restart"] is True and record["status"] == "finished"
+    from test_cli_calibration import recorded_conductivities
+
+    assert recorded_conductivities(tmp_path / "out") == pytest.approx(
+        {"g_il": 0.31, "g_it": 0.051, "g_el": 0.71, "g_et": 0.29},
+    )

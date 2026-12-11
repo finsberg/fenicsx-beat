@@ -1,11 +1,13 @@
 """Build meshes, markers, fibers and the conductivity tensor from ``[geometry]``/``[ep]``."""
 
+import gc
 import hashlib
 import json
 import logging
 import os
 import shutil
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,7 +19,15 @@ import numpy as np
 
 from .. import geometry as beat_geometry
 from ..conductivities import define_conductivity_tensor, get_harmonic_mean_conductivity
-from .config import GENERATED_GEOMETRY_TYPES, ConfigError, EPConfig, FibersConfig, GeometryConfig
+from ..units import ureg
+from .config import (
+    GENERATED_GEOMETRY_TYPES,
+    ConfigError,
+    EPConfig,
+    FibersConfig,
+    FileGeometry,
+    GeometryConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +43,26 @@ class CLIGeometry:
     f0: Any = None
     s0: Any = None
     n0: Any = None
+    unit: str | None = None  # the mesh's length unit; unset: the config's `geometry.unit`
+    info: dict[str, Any] = field(default_factory=dict)
+    additional_data: dict[str, Any] = field(default_factory=dict)
+    additional_data_info: dict[str, dict[str, Any]] = field(default_factory=dict)
+    electrodes: dict[str, list[float]] = field(default_factory=dict)
+
+
+def mesh_unit(conf: Any, geo: CLIGeometry) -> str:
+    """The length unit of ``geo``'s mesh: the geometry's own (a file's), else ``[geometry] unit``.
+
+    ``conf`` is the whole :class:`Config`. Every consumer of the mesh unit (stimulus and
+    conductivity scaling, the ECG electrodes) reads it through here.
+    """
+    unit = geo.unit or conf.geometry.unit
+    if unit is None:
+        raise ConfigError(
+            "the geometry has no length unit: a geometry file carries its own, so an injected "
+            "CLIGeometry must carry its unit (or [geometry] must set one)",
+        )
+    return unit
 
 
 def get_marker(geo: CLIGeometry, name: str) -> tuple[int, int]:
@@ -204,6 +234,11 @@ def _from_folder(folder: Path, comm: MPI.Intracomm) -> CLIGeometry:
     if path is None:
         raise ConfigError(f"Geometry folder {folder} holds no geometry.h5 or geometry.bp")
     g = cg.geometry.Geometry.from_file(comm=comm, path=path)
+    return _geometry_of(g, None)
+
+
+def _geometry_of(g: Any, unit: str | None) -> CLIGeometry:
+    """The :class:`CLIGeometry` of a cardiac-geometriesx ``Geometry`` read from a file."""
     return CLIGeometry(
         mesh=g.mesh,
         ffun=g.ffun,
@@ -212,10 +247,93 @@ def _from_folder(folder: Path, comm: MPI.Intracomm) -> CLIGeometry:
         f0=g.f0,
         s0=g.s0,
         n0=g.n0,
+        unit=unit,
+        info=dict(g.info or {}),
+        additional_data=dict(g.additional_data or {}),
+        additional_data_info=dict(g.additional_data_info or {}),
+        electrodes=dict(g.electrodes or {}),
     )
 
 
-def build_geometry(conf: GeometryConfig, comm: MPI.Intracomm = MPI.COMM_WORLD) -> CLIGeometry:
+def _prepare_file(conf: FileGeometry, comm: MPI.Intracomm, prepare: bool) -> Path:
+    """The geometry file of ``conf``, built from its recipe first when that is stale.
+
+    Collective: every rank takes the same branch. Without ``prepare`` nothing is built, and a
+    missing or stale file is a :class:`ConfigError` that points at ``beat geometry``.
+    """
+    import cardiac_geometries as cg
+    from cardiac_geometries import recipe
+
+    path = Path(conf.path)
+    if conf.recipe is None:
+        if not comm.bcast(path.is_file() if comm.rank == 0 else None, root=0):
+            raise ConfigError(
+                f"Geometry file {path} does not exist, and [geometry] sets no recipe to build it "
+                "from: make the file, or set `recipe` and run `beat geometry`",
+            )
+        return path
+    try:
+        current = recipe.up_to_date(conf.recipe, path, comm)
+    except (ValueError, FileNotFoundError) as e:
+        raise ConfigError(f"geometry.recipe {conf.recipe}: {e}") from e
+    if current:
+        logger.info(f"Reusing {path}, built from {conf.recipe}")
+        return path
+    if not prepare:
+        raise ConfigError(
+            f"Geometry file {path} is missing or out of date with its recipe {conf.recipe}"
+            "; this command builds nothing: run `beat geometry` to build it",
+        )
+    logger.info(f"Building {path} from {conf.recipe}")
+    try:
+        cg.build(conf.recipe, path, comm)
+    except (ValueError, FileNotFoundError) as e:
+        raise ConfigError(f"geometry.recipe {conf.recipe}: {e}") from e
+    gc.collect()  # collective destructors must fire together on every rank
+    comm.barrier()
+    return path
+
+
+def _from_file(conf: FileGeometry, comm: MPI.Intracomm, prepare: bool) -> CLIGeometry:
+    import cardiac_geometries as cg
+
+    path = _prepare_file(conf, comm, prepare)
+    try:
+        g = cg.geometry.Geometry.from_file(comm=comm, path=path)
+    except Exception as e:
+        raise ConfigError(
+            f"Geometry file {path} cannot be read as a geometry ({e!r}): make the file, or set "
+            "`recipe` and run `beat geometry`",
+        ) from e
+    unit = g.unit
+    if unit is None:
+        if conf.unit is None:
+            raise ConfigError(f"Geometry file {path} records no length unit: set geometry.unit")
+        unit = conf.unit
+    elif conf.unit is not None and ureg.Unit(conf.unit) != ureg.Unit(unit):  # not spellings
+        warnings.warn(
+            f"geometry.unit = {conf.unit!r} differs from the unit {unit!r} that {path} records; "
+            f"using {unit!r}",
+            UserWarning,
+            stacklevel=3,
+        )
+    return _geometry_of(g, unit)
+
+
+def build_geometry(
+    conf: GeometryConfig,
+    comm: MPI.Intracomm = MPI.COMM_WORLD,
+    *,
+    prepare: bool = True,
+) -> CLIGeometry:
+    """The mesh, markers and fibers of ``[geometry]``.
+
+    ``prepare`` lets a ``type = "file"`` with a recipe build its file when that is missing or
+    stale; without it such a file is a :class:`ConfigError` and nothing is built. The other
+    types build their own cache regardless, as they always did.
+    """
+    if conf.type == "file":
+        return _from_file(conf, comm, prepare)
     if conf.type == "folder":
         return _from_folder(conf.folder, comm)
     if conf.type in GENERATED_GEOMETRY_TYPES:
@@ -256,8 +374,35 @@ def build_fibers(geo: CLIGeometry, fibers: FibersConfig) -> Any:
     return dolfinx.fem.Constant(geo.mesh, vec)
 
 
-def build_conductivity(ep: EPConfig, geo: CLIGeometry, fibers: FibersConfig) -> Any:
-    g = ep.conductivity.resolved()
+def mean_edge_length(mesh: dolfinx.mesh.Mesh, comm: MPI.Intracomm) -> float:
+    """The mean length of the mesh's edges, in mesh units, over every edge (each counted once,
+    by the rank that owns it). Collective."""
+    mesh.topology.create_entities(1)
+    mesh.topology.create_connectivity(1, mesh.topology.dim)
+    imap = mesh.topology.index_map(1)
+    edges = np.arange(imap.size_local, dtype=np.int32)
+    # Geometry nodes of each edge; the first two are its vertices (higher-order meshes add more).
+    nodes = dolfinx.mesh.entities_to_geometry(mesh, 1, edges)
+    x = mesh.geometry.x
+    local = float(np.linalg.norm(x[nodes[:, 1]] - x[nodes[:, 0]], axis=1).sum())
+    total = comm.allreduce(local, op=MPI.SUM)
+    count = comm.allreduce(imap.size_local, op=MPI.SUM)
+    return total / count
+
+
+def build_conductivity(
+    ep: EPConfig,
+    geo: CLIGeometry,
+    fibers: FibersConfig,
+    conductivities: dict[str, Any] | None = None,
+) -> Any:
+    """The conductivity tensor ``M`` (a float without fibers) of ``conductivities``.
+
+    ``conductivities`` (``g_il``, ``g_it``, ``g_el``, ``g_et``) defaults to the preset and
+    ``sigma_*`` of ``[ep.conductivity]``; a calibrated set must be passed
+    (:func:`beat.cli.calibration.conductivities`).
+    """
+    g = ep.conductivity.resolved() if conductivities is None else conductivities
     f0 = build_fibers(geo, fibers)
     if f0 is None:
         s_l, _ = get_harmonic_mean_conductivity(ep.chi, **g)

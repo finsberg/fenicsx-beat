@@ -12,7 +12,15 @@
 | `biv_ellipsoid` | idealized bi-ventricle | cardiac-geometriesx (gmsh) + fenicsx-ldrb fibres | `char_length`, fibre angles |
 | `ukb` | UK Biobank atlas heart | ukb-atlas + cardiac-geometriesx (downloads the atlas once) | `mode`, `std`, `case`, `char_length_max`/`char_length_min` |
 | `folder` | a mesh already on disk in cardiac-geometriesx's folder format | — | `folder` |
+| `file` | one cardiac-geometriesx geometry file, optionally built from a recipe | cardiac-geometriesx (`recipe`) | `path`, `recipe` |
 
+- `type = "file"`: with a `recipe`, `beat geometry` and `beat run` build the file when it is missing or
+  stale; `beat run --no-prepare` and `beat post` refuse a stale one instead. The file's own unit wins
+  over `geometry.unit` (a differing one only warns).
+- Fields (a cell type, a scaling): `[fields.<name>]` (`file`, `name`, `element`, optional `values` legend)
+  or a field of that name in the geometry file; the table wins. A categorical P1 field (with a legend)
+  can give the cell regions: `[cell.layers] source = "field"`, `field = "<name>"`, the regions named by
+  its legend, each with `[cell.regions.<name>] parameters` and its own steady state.
 - `geometry.unit` is the length unit of the mesh coordinates (e.g. `"mm"`, `"cm"`); everything else
   (conductivities, $\chi$, stimulus boxes, electrode positions) is interpreted against it. Match it to
   the generator's numbers: `biv_ellipsoid` dimensions are in cm (set `geometry.unit = "cm"`);
@@ -104,8 +112,9 @@ command that failed, and the full error. In the meantime offer a conversion rout
 - **Fibres**: from the file (a vector field), or computed with LDRB (`ldrb`, fenicsx-ldrb), which
   needs endocardium/epicardium/base markers. Without fibres, conduction is isotropic — say so.
 - **Cell layers / regions**: endo/mid/epi via `beat.utils.expand_layer` /
-  `beat.utils.expand_layer_biv` (needs endocardium/epicardium markers), or cell tags already in the
-  file.
+  `beat.utils.expand_layer_biv` (needs endocardium/epicardium markers; in the CLI `[cell.layers]
+  source = "rule"`), a categorical field (`source = "field"`), or cell tags already in the file
+  (`source = "cell_tags"`).
 - **The Durrer-like sequence** (`beat.activation_sequence.EndocardialActivation.from_geometry`)
   needs facet markers `LV`, `RV` and `EPI` (and base markers) in the geometry's `markers`.
   For reaction-eikonal, `volume_activation_times(velocities, (f0, s0, n0))` on it returns a P1

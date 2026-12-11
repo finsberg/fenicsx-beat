@@ -182,6 +182,14 @@ def load_config(
     base = path.parent.resolve()
     conf.cell.ode_file = _resolve(base, conf.cell.ode_file)
     conf.geometry.folder = _resolve(base, conf.geometry.folder)
+    if conf.geometry.type == "file":
+        conf.geometry.path = _resolve(base, conf.geometry.path)
+        if conf.geometry.recipe is not None:
+            conf.geometry.recipe = _resolve(base, conf.geometry.recipe)
+    for field in conf.fields.values():
+        field.file = _resolve(base, field.file)
+    if conf.postprocess.ecg is not None and conf.postprocess.ecg.file is not None:
+        conf.postprocess.ecg.file = _resolve(base, conf.postprocess.ecg.file)
     conf.output.folder = _resolve(base, conf.output.folder)
     if output_folder is not None:
         conf.output.folder = Path(output_folder).resolve()
@@ -223,6 +231,7 @@ def dump_config(conf: Config, path: Path) -> None:
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
         dumped = conf.model_dump(mode="python", exclude_none=True)
+    _drop_unset(dumped, "", "fields")  # no empty [fields] table
     data = _toml_safe(dumped)
     Path(path).write_text(toml.dumps(data))
 
@@ -233,6 +242,43 @@ def file_hash(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except FileNotFoundError as e:
         raise ConfigError(f"{path}: file not found") from e
+
+
+def _file_geometry_physics(geometry: Any, dumped: dict[str, Any]) -> dict[str, Any]:
+    """The `[geometry]` entries of a `type = "file"` that are physics.
+
+    Neither the paths nor the unit (the file's own) are: with a recipe the file is what the
+    recipe, and the files it reads, make (cardiac-geometriesx records both in the built file,
+    and `resolve` gives them without building it), without one it is the file's contents.
+    Not collective (the recipe is read on this rank, on `COMM_SELF`), so it can be taken on
+    rank 0 alone.
+    """
+    for key in ("path", "recipe", "folder", "unit"):
+        dumped.pop(key, None)
+    if geometry.recipe is None:
+        dumped["file"] = file_hash(geometry.path)
+        return dumped
+    from mpi4py import MPI
+
+    from cardiac_geometries import recipe
+
+    try:
+        resolved = recipe.resolve(geometry.recipe, MPI.COMM_SELF)
+    except (ValueError, FileNotFoundError) as e:
+        raise ConfigError(f"geometry.recipe {geometry.recipe}: {e}") from e
+    dumped["recipe"] = resolved.recipe
+    dumped["inputs"] = resolved.inputs
+    return dumped
+
+
+def _drop_unset(data: dict[str, Any], section: str, *keys: str) -> None:
+    """Remove the ``keys`` of the (dotted, ``"solver.pde"``; ``""`` for the top level)
+    ``section`` of ``data`` that are empty or false, so that a config key added later hashes as
+    before while a config leaves it unset."""
+    target = functools.reduce(lambda d, k: d[k], section.split("."), data) if section else data
+    for key in keys:
+        if not target.get(key):
+            target.pop(key, None)
 
 
 def physics_hash(conf: Config) -> str:
@@ -253,14 +299,25 @@ def physics_hash(conf: Config) -> str:
     # beat <= 0.12 stored the splitting as solver.theta; hash it the old way so a checkpoint
     # written before solver.splitting existed still restarts.
     data["solver"]["theta"] = {"godunov": 1.0, "strang": 0.5}[data["solver"].pop("splitting")]
-    if not data["cell"].get("stiff_states"):
-        data["cell"].pop("stiff_states", None)  # not in beat <= 0.12; hash the old way
-    if not data["solver"].get("merge_half_steps"):
-        data["solver"].pop("merge_half_steps", None)  # not in beat <= 0.13; hash the old way
-    if not data["solver"]["pde"].get("lump_mass"):
-        data["solver"]["pde"].pop("lump_mass", None)  # not in beat <= 0.15; hash the old way
+    # Keys added later, hashed the old way while unset (empty or false):
+    _drop_unset(data, "cell", "stiff_states")  # not in beat <= 0.12
+    _drop_unset(data, "solver", "merge_half_steps")  # not in beat <= 0.13
+    _drop_unset(data, "solver.pde", "lump_mass")  # not in beat <= 0.15
+    if data["cell"]["layers"] is None:
+        # One region hashes as beat <= 0.17's default `[cell.layers] method = "none"` did
+        data["cell"]["layers"] = {"method": "none"}
+    # How the cell model is stepped is not physics (the result agrees to round-off)
+    for key in ("backend", "threads"):
+        data["solver"]["ode"].pop(key, None)
     if data["geometry"].get("type") != "folder":
         data["geometry"].pop("folder", None)
+    if conf.geometry.type == "file":
+        data["geometry"] = _file_geometry_physics(conf.geometry, data["geometry"])
+    _drop_unset(data, "", "fields")  # not in beat <= 0.17
+    _drop_unset(data, "ep.conductivity", "calibrate")  # not in beat <= 0.17
+    for field in data.get("fields", {}).values():
+        field["file"] = file_hash(field["file"])  # the contents, not the path
+        field.pop("description", None)  # informational, not physics
     blob = json.dumps(data, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
