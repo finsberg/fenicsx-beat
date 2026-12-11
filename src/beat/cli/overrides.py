@@ -303,6 +303,9 @@ def physics_hash(conf: Config) -> str:
     _drop_unset(data, "cell", "stiff_states")  # not in beat <= 0.12
     _drop_unset(data, "solver", "merge_half_steps")  # not in beat <= 0.13
     _drop_unset(data, "solver.pde", "lump_mass")  # not in beat <= 0.15
+    if data["cell"]["layers"] is None:
+        # One region hashes as beat <= 0.17's default `[cell.layers] method = "none"` did
+        data["cell"]["layers"] = {"method": "none"}
     # How the cell model is stepped is not physics (the result agrees to round-off)
     for key in ("backend", "threads"):
         data["solver"]["ode"].pop(key, None)

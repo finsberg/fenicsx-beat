@@ -31,8 +31,9 @@ v_name = "v"
 parameters = { i_Stim_Amplitude = 0.0 }  # PDE stimulus only, as in the demo
 # steady_state = { num_beats = 20, BCL = "1000 ms", dt = "0.05 ms" }   # opt-in pre-pacing
 
-[cell.layers]
-method = "transmural"
+[cell.layers]                # each node's region: endo, mid or epi, by the transmural rule
+source = "rule"
+rule = "transmural"
 endo_size = 0.3
 epi_size = 0.3
 

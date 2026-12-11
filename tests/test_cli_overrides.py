@@ -583,8 +583,9 @@ def test_the_hash_of_a_file_with_a_recipe_never_waits_for_other_ranks(shared):
 BASELINE_HASHES = {
     "slab": "5996920b7ebf6b8bc33825f334d2f9e3bac32fe28f52d044bc560e25c6fc46da",
     "niederer_benchmark": "7acb6579caa5102fb8df0fb68a3a9031e1b89735357eb5ba62857e9259b92017",
-    "lv_endocardial": "852c7368494d787b454504ae89e6c4aa0379fc8c50474a3a269e1193b3d214c0",
-    "ukb_atlas": "9e621f9c60be58c964e27a5840fc6cfe313f96ca82a8fc459ce0298894af6436",
+    # moved when `[cell.layers] method = "transmural"` became `source = "rule"`
+    "lv_endocardial": "2221fd6dfc5e236da907b45b9f1586ed89e80e226200346bc53e99c460b6fb5d",
+    "ukb_atlas": "dd8070e7b51f1b3204f39854d6e0fbffcb542a588ab192a69d53e783bc239dc5",
     "pace_train": "647757b87e4f0c6537a66325b17882a7f36dfabb58ca88a20cd471ece1492a46",
     "diffusion": "ab7811aa7124c73c1d51d0801c8c4ad78f590c4674decdb95ef75a688e8812a6",
 }
@@ -592,7 +593,8 @@ BASELINE_HASHES = {
 
 @pytest.mark.parametrize("template", sorted(BASELINE_HASHES))
 def test_physics_hashes_of_the_templates_are_those_of_beat_0_17_1(template, tmp_path):
-    """Adding the file geometry must not move any existing run's hash (restarts)."""
+    """Adding the file geometry must not move any existing run's hash (restarts); only the two
+    templates with transmural layers moved, with the layers' new spelling."""
     from mpi4py import MPI
 
     from beat.cli import main

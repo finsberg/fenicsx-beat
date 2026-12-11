@@ -20,24 +20,26 @@ releases are not listed.
   `description`) name fields by file. A field is found by name in the table or in the geometry
   file; the table wins, and the choice is logged. A field with a `values` legend (a categorical
   field) is refused if it holds a value outside the legend.
-- `cell.parameters.<p> = {field = "<name>"}` takes a cell parameter per node from a field. For a
-  categorical field, `cell.steady_state` paces one cell per category, each cached on its own.
-  A continuous field with `steady_state` is refused, as is a field parameter with a
-  non-dolfin ODE solver or with `cell.layers`.
+- `[cell.layers] source = "field"`, `field = "<name>"` takes each node's cell region from a
+  categorical scalar P1 field, the regions named by its legend. `source = "cell_tags"` takes
+  them from the geometry's cell tags, named after their markers. A region named in
+  `[cell.regions]` must exist, which for these two is checked when the mesh is read.
 - `[solver.ode] backend = "c"` steps the cell model with beat's compiled C code, and `threads`
   sets the OpenMP threads (more than one needs the C backend and OpenMP). Neither is physics, so a
   restart may change them; the steady-state pacing stays numpy. It is refused with
   `cell.stiff_states`.
 - `[ep.conductivity] calibrate = {longitudinal, transverse, start, rtol}` tunes the conductivities
   to the wanted conduction velocities with `calibrate_conductivities` on a slab of cubes of the
-  mesh's mean edge length. The result is cached in `<output.folder>/calibration/<hash>.json`
-  (kept by `--overwrite`) and recorded in `run.json` in S/m, from which `beat post` reads it (it
-  never calibrates). It is refused beside `preset` or `sigma_*`. The slab shares the run's `dx`,
-  `dt`, `C_m`, `chi`, cell model and scheme, and is otherwise beat's default (3-D, Strang, theta =
-  0.5, consistent mass); a run that differs there gets a warning naming each difference.
+  mesh's mean edge length. The result is cached in `<output.folder>/calibration/<hash>.json` (kept
+  by `--overwrite`) and recorded in S/m as the attributes `conductivity` of `results.h5`, from which
+  `beat post` reads it (it never calibrates). It is refused beside `preset` or `sigma_*`. The slab
+  shares the run's `dx`, `dt`, `C_m`, `chi`, cell model and scheme, and is otherwise beat's default
+  (3-D, Strang, theta = 0.5, consistent mass); a run that differs there gets a warning naming each
+  difference.
 - `beat validate-config` also refuses a missing geometry file (unless its recipe exists), fields
   file or ECG electrode file.
-- `[postprocess.ecg]` takes `conductivity = "run"` (default) or `"identity"` (the unit tensor, a
+- `[postprocess.ecg]` takes `conductivity = "monodomain"` (default, the run's monodomain tensor)
+  or `"identity"` (the unit tensor, a
   scaled potential), and its electrodes from the inline table, from a `file` (CSV, with optional
   `names`; its `unit`, by default the mesh unit, must be m, cm or mm) or from the geometry's own
   electrodes (a `file` or `folder` geometry). On a 2-D mesh the inline table gives 2-D positions,
@@ -45,6 +47,12 @@ releases are not listed.
 
 ### Changed
 
+- **Breaking:** `[cell.layers]` takes `source` in place of `method`. `method = "transmural"` is
+  `source = "rule"`, `rule = "transmural"` (the same keys otherwise), `method = "cell_markers"`
+  with its `map` is `source = "cell_tags"`, and `method = "none"` is no `[cell.layers]` at all.
+  The old spelling is refused with the new one in the message. A config with transmural layers
+  has a new physics hash, so a run started under 0.17 with one cannot be restarted; a config
+  without layers keeps its hash.
 - `beat.units.ureg` is pint's application registry (`pint.get_application_registry()`), shared
   with fenicsx-pulse, so a quantity made with one library's registry works with the other's.
 - The `cli` extra requires `cardiac-geometriesx>=0.25.0`, the first release with `build`,

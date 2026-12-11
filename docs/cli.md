@@ -8,8 +8,8 @@ also [Running on a cluster](cli_cluster.md) and the generated [configuration
 reference](cli_reference.md).
 
 ```{note}
-The CLI drives one spatially homogeneous-or-layered cell model per simulation from one `.ode` file
-(shared parameters, or per-region overrides via `[cell.regions.<name>]` — see the
+The CLI drives one cell model per simulation from one `.ode` file, the same everywhere or with
+per-region parameters (`[cell.layers]` and `[cell.regions.<name>]`, [below](#fields); see also the
 [config reference](cli_reference.md)). Per-region *different* `.ode` files, and changing
 ODE parameters at specific times during a run (`parameter_schedule`), are future work; the
 [demos](../demos/index.md) that need them (e.g. [pvc.py](../demos/pvc.py),
@@ -96,9 +96,9 @@ like Mitchell-Schaeffer (used by a couple of templates, e.g. `irksome_model_gotr
 roughly in `[0, 1]`, so its threshold should be something like `0.5` instead.
 
 (fields)=
-## Fields and per-node cell parameters
+## Fields and cell regions
 
-A field is a scalar function on the mesh, such as a cell type or a scaling of a conductance. It
+A field is a scalar function on the mesh, such as a cell type. It
 is found by name: a `[fields.<name>]` table in the config, or, without one, a field of that name
 in the geometry file. The table wins, and the log says which one was used.
 
@@ -106,24 +106,52 @@ in the geometry file. The table wins, and the log says which one was used.
 [fields.celltype]
 file = "celltype.h5"        # an io4dolfinx function file, relative to the config
 name = "celltype"           # the field's name inside the file
-element = "P_1"             # a cell parameter needs a scalar P1 field
-values = { endo = 0, mid = 1, epi = 2 }   # optional legend: a categorical field
+element = "P_1"             # a region field is a scalar P1 field
+values = { endo = 0, epi = 1, mid = 2 }   # optional legend: a categorical field
 description = "ToR-ORd cell type"         # optional; `unit` too: informational, not applied
-
-[cell.parameters]
-G_Kr = { field = "celltype" }
 ```
 
 A table needs at least one of `unit`, `values` and `description`. `unit` and `description` say
 what the field is and change nothing: the values are not converted, and `description` is not part
-of the physics hash, so editing it does not stop a restart.
+of the physics hash, so editing it does not stop a restart. A field with a `values` legend is
+categorical, and a value outside the legend refuses the run.
 
-A cell parameter given as `{field = "<name>"}` is taken per node from a P1 field, in the
-parameter's own unit. A field with a `values` legend is categorical: a value outside the legend
-refuses the run, and `cell.steady_state` paces one cell per category, each cached on its own as
-`init_states/<field>-<legend name>_<hash>.npy` (with two categorical fields,
-`<field>-<name>_<field>-<name>_<hash>.npy`). A continuous field (no legend) cannot be combined with `steady_state`. Per-node
-parameters need the dolfin ODE solver and cannot be combined with `cell.layers`.
+The cell model can differ between regions. `[cell.layers]` says where each node's region comes
+from, and `[cell.regions.<name>]` gives a region parameters on top of `[cell] parameters`.
+Without `[cell.layers]` the tissue is one region, and `[cell.regions]` is refused.
+
+```toml
+[cell.layers]
+source = "field"            # the regions are the names of the field's legend
+field = "celltype"
+
+# or a rule: endo, mid and epi by the distance from the endo- and epicardium
+# [cell.layers]
+# source = "rule"
+# rule = "transmural"
+# endo_size = 0.3
+# epi_size = 0.3
+
+# or the geometry's cell tags, the regions named after their markers (here they would have to
+# be named endo, epi and mid)
+# [cell.layers]
+# source = "cell_tags"
+
+[cell.regions.endo]
+parameters = { celltype = 0 }
+[cell.regions.epi]
+parameters = { celltype = 1 }
+[cell.regions.mid]
+parameters = { celltype = 2 }
+```
+
+A region field must be a scalar P1 field with a legend; a region a `[cell.regions]` table names
+must exist, which for a field or the cell tags is checked when the mesh is read. With
+`cell.steady_state`, each region is paced once, cached as `init_states/<region>_<hash>.npy`.
+The cell tags must cover every cell.
+
+beat 0.17's `[cell.layers] method = "none" | "transmural" | "cell_markers"` is refused with the
+new spelling, and so is a cell parameter given as a table, such as `{ field = "celltype" }`.
 
 ## Commands
 
@@ -261,11 +289,11 @@ calibrate = { longitudinal = "0.6 mm/ms", transverse = "0.3 mm/ms", start = "Nie
 ```
 
 `start` (`"Niederer"` or `"Bishop"`) is the conductivities the search starts from, and `rtol` the
-accepted relative error of the velocities (a missed target gives a warning). The result is cached
-in `output/calibration/<hash>.json`, keyed on everything it depends on, and kept by `--overwrite`;
-it is recorded in `run.json` in S/m. `beat post` reads it from there for the ECG and never
-calibrates, and refuses a `run.json` without it. It cannot be combined with `preset` or `sigma_*`.
-The calibration runs on rank 0 alone.
+accepted relative error of the velocities (a missed target gives a warning). The result is cached in
+`output/calibration/<hash>.json`, keyed on everything it depends on, and kept by `--overwrite`; it
+is recorded in S/m as the attributes `conductivity` of `results.h5`. `beat post` reads them from
+there for the ECG and never calibrates, and refuses a `results.h5` without them. It cannot be
+combined with `preset` or `sigma_*`. The calibration runs on rank 0 alone.
 
 (c-step)=
 ### The compiled cell step
@@ -335,12 +363,12 @@ discriminated unions, and an unwieldy auto-generated `--help`).
 ```text
 output/
   config.resolved.toml     # the fully resolved configuration of the (latest) run
-  run.json                 # versions, n_ranks, start/end wall time, status: running/finished/failed; the calibrated conductivities (S/m) under "conductivity", which `beat post` reads
+  run.json                 # versions, n_ranks, start/end wall time, status: running/finished/failed
   output.log               # log file (output_all_cpus.log too when running on >1 rank)
   cell_model_<hash>.py      # gotranx-generated code for cell.ode_file (hash: file contents + scheme + stiff_states); kept by --overwrite
-  init_states/<region>_<hash>.npy   # cached single-cell steady state (only if cell.steady_state is set; <field>-<legend name> in place of <region> for a categorical field); kept by --overwrite
+  init_states/<region>_<hash>.npy   # cached single-cell steady state (only if cell.steady_state is set); kept by --overwrite
   calibration/<hash>.json   # cached calibrated conductivities (only with ep.conductivity.calibrate); kept by --overwrite
-  results.h5               # io4dolfinx: v (+ output.fields), every output.save_every
+  results.h5               # io4dolfinx: v (+ output.fields), every output.save_every; the calibrated conductivities (S/m) as the attributes "conductivity", which `beat post` reads
   restart.h5                # io4dolfinx: v and every ODE state, every output.checkpoint_every and at the end
   restart.json              # {"ep": {t, step, physics_hash, functions, state_names, solver}}: the latest complete checkpoint and a hash of the run's physics (beat <= 0.7.2 wrote these keys at the top level; still read)
   performance.json          # timing summary (only with output.performance = true)
@@ -404,12 +432,13 @@ no header with `names = [...]`, positions in `unit`, one of `m`, `cm` and `mm`) 
 the geometry's own electrodes (`geometry.type = "file"` or `"folder"`, a cardiac-geometriesx
 geometry). Give at most one of the table and the file. A config with neither is refused when it is
 loaded unless its geometry is a file or a folder, and by `beat post` when that geometry has no
-electrodes either. On a 2-D mesh the inline table gives 2-D positions, while a file and the
-geometry give 3-D ones whose `z` must be 0 (it is dropped). `conductivity = "run"` (the default) recovers with the run's
-conductivity tensor (the calibrated one, with `ep.conductivity.calibrate`), and `"identity"` with
-the unit tensor and `C_m = 1`, a scaled potential. The electrodes' unit defaults to the mesh unit;
-for a `file` that unit, given or by default, must be `m`, `cm` or `mm` (set `unit` when the mesh
-unit is another). The geometry's own electrodes are in its unit, and `unit` does not apply to them.
+electrodes either. On a 2-D mesh the inline table gives 2-D positions, while a file and the geometry
+give 3-D ones whose `z` must be 0 (it is dropped). `conductivity = "monodomain"` (the default)
+recovers with the run's monodomain conductivity tensor (the calibrated one, with
+`ep.conductivity.calibrate`), and `"identity"` with the unit tensor and `C_m = 1`, a scaled
+potential. The electrodes' unit defaults to the mesh unit; for a `file` that unit, given or by
+default, must be `m`, `cm` or `mm` (set `unit` when the mesh unit is another). The geometry's own
+electrodes are in its unit, and `unit` does not apply to them.
 
 - `ecg.csv` has `time`, then one column per electrode, in the order given: the electrodes you
   give, and nothing else.
@@ -519,11 +548,11 @@ summarized here:
 
 | Template | Demo | Known deviation |
 |---|---|---|
-| `slab` | [slab.py](../demos/slab.py) | Cable partitioned into endo/mid/epi celltypes by raw x-position isn't expressible via `[cell.layers]` yet; homogeneous ToR-ORd region instead. |
+| `slab` | [slab.py](../demos/slab.py) | Cable partitioned into endo/mid/epi celltypes by raw x-position needs a geometry file holding the partition (`[cell.layers] source = "field"`); homogeneous ToR-ORd region instead. |
 | `niederer_benchmark` | [niederer_benchmark.py](../demos/niederer_benchmark.py) | Strang splitting with merged half-steps (the CLI default) and `rush_larsen_2` (second order in time); the demo uses plain Strang because it reads the activation times after every step. |
 | `fitzhughnagumo` | [fitzhughnagumo.py](../demos/fitzhughnagumo.py) | Rescaled from a dimensionless unit square to 100x100 mm; conductivity from the `Niederer` preset rather than the demo's arbitrary scalar `M`. |
 | `diffusion` | [diffusion.py](../demos/diffusion.py) | The demo has no ODE/cell model at all (pure diffusion); the CLI always couples an ODE step, so this template ships a trivial `passive.ode` (`dv/dt = 0`) instead. |
-| `pvc` | [pvc.py](../demos/pvc.py) | The demo's per-DOF g_Kr/g_Ks heterogeneity (right half of the cable) has no marker to key `[cell.layers]` off on an `interval` geometry; homogeneous cable instead (no PVC emerges, but pacing/cell model match). |
+| `pvc` | [pvc.py](../demos/pvc.py) | The demo's per-DOF g_Kr/g_Ks heterogeneity (right half of the cable) has nothing to key `[cell.layers]` off on the generated `interval` geometry (a geometry file holding the field would); homogeneous cable instead (no PVC emerges, but pacing/cell model match). |
 | `pace_train` | [pace_train.py](../demos/pace_train.py) | The demo switches its stimulus off at runtime (a parameter schedule, future work); this template uses a fixed PDE pulse train for the whole run instead. |
 | `lv_endocardial` | [lv_endocardial.py](../demos/lv_endocardial.py) | -- |
 | `ukb_atlas` | [ukb_atlas.py](../demos/ukb_atlas.py) | Needs network access on first run (atlas download, cached afterwards with the mesh in `geometry.folder/<hash>/`). |

@@ -203,18 +203,10 @@ beat.conduction_velocity.calibrate_conductivities. The result is cached in
 | `scheme` | str | `'rush_larsen_2'` | gotranx scheme that steps the cell model (default rush_larsen_2, second order) |
 | `stiff_states` | list[str] | `[]` | States given the exponential (Rush-Larsen) update; only for the hybrid_* schemes |
 | `v_name` | str | `'v'` | Name of the transmembrane potential state |
-| `parameters` | dict[str, float \| FieldRef] | `{}` | Parameter overrides: a number, or `{field = name}` to take it per node from a P1 field (a categorical field's steady state is paced once per value) |
-| `steady_state` | SteadyStateConfig (optional) | – | If set, pre-pace a single cell to steady state before the tissue run |
-| `layers` | NoLayers \| TransmuralLayers \| CellMarkerLayers | `NoLayers(method='none')` |  |
-| `regions` | dict[str, RegionConfig] | `{}` |  |
-
-### FieldRef
-
-A parameter taken per node from the field of that name (`{field = "celltype"}`).
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `field` | str | **required** | Name of the field (a `[fields.<name>]` table or the geometry's) |
+| `parameters` | dict[str, float] | `{}` | Parameter overrides for every region; `[cell.regions.<name>]` overrides them per region |
+| `steady_state` | SteadyStateConfig (optional) | – | If set, pre-pace a single cell of each region to steady state before the tissue run |
+| `layers` | FieldLayers \| RuleLayers \| CellTagLayers (optional) | – | Where each node's region comes from: a categorical field, a rule or the cell tags. Without it the tissue is one region, `tissue` |
+| `regions` | dict[str, RegionConfig] | `{}` | Parameter overrides per region, by the region's name |
 
 ### SteadyStateConfig
 
@@ -233,28 +225,35 @@ A parameter taken per node from the field of that name (`{field = "celltype"}`).
 
 ## `[cell.layers]`
 
-### NoLayers (`none`)
+### FieldLayers (`field`)
+
+Each node's region from a categorical field: the regions are the names of its legend.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `method` | 'none' | `'none'` |  |
+| `source` | 'field' | `'field'` |  |
+| `field` | str | **required** | Name of a categorical scalar P1 field (a `[fields.<name>]` table or the geometry's); its legend (`values`) names the regions |
 
-### TransmuralLayers (`transmural`)
+### RuleLayers (`rule`)
+
+Each node's region computed by a rule: `transmural` gives `endo`, `mid` and `epi`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `method` | 'transmural' | `'transmural'` |  |
+| `source` | 'rule' | `'rule'` |  |
+| `rule` | 'transmural' | `'transmural'` |  |
 | `endo_size` | float | `0.3` |  |
 | `epi_size` | float | `0.3` |  |
 | `endo_markers` | list[str] (optional) | – | Facet markers of the endocardium. Default: ["ENDO"] if present, else ["LV_ENDO", "RV_ENDO"] (UKB) if present, else ["LV", "RV"] (BiV ellipsoid) |
 | `epi_marker` | str | `'EPI'` |  |
 
-### CellMarkerLayers (`cell_markers`)
+### CellTagLayers (`cell_tags`)
+
+Each node's region from the geometry's cell tags, the regions named after their markers.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `method` | 'cell_markers' | `'cell_markers'` |  |
-| `map` | dict[str, str] | **required** | region name -> geometry cell marker name |
+| `source` | 'cell_tags' | `'cell_tags'` |  |
 
 ## `[[stimulus]]`
 
@@ -414,7 +413,7 @@ inside it.
 | `file` | path (optional) | – | A CSV file of electrodes (`name,x,y,z` header, or no header with `names`), three coordinates each in `unit`, relative to the config |
 | `names` | list[str] (optional) | – | The electrode names of a header-less `file`, one per row |
 | `unit` | str (optional) | – | Length unit of the electrode positions (of `electrodes` or `file`); default the mesh unit (the file's for type = "file", else geometry.unit) |
-| `conductivity` | 'run' \| 'identity' | `'run'` | The conductivity of the recovery: run = the run's (its fibres and conductivities), identity = the unit tensor with C_m = 1 (a scaled potential) |
+| `conductivity` | 'monodomain' \| 'identity' | `'monodomain'` | The conductivity of the recovery: monodomain = the run's monodomain tensor (its fibres and conductivities), identity = the unit tensor with C_m = 1 (a scaled potential) |
 | `leads` | 'none' \| 'twelve-lead' | `'none'` | Derived lead system written to ecg_leads.csv: none or twelve-lead |
 | `reference` | 'potential' \| 'position' | `'potential'` | How the leads' reference points are formed: potential = Wilson terminal from the potentials, position = potentials evaluated at the derived points (needs leads = twelve-lead) |
 | `sigma_b` | float | `1.0` | Bath conductivity |

@@ -338,12 +338,21 @@ ENDO_MARKERS_DEFAULT = (
 )
 
 
-class NoLayers(_Base):
-    method: Literal["none"] = "none"
+class FieldLayers(_Base):
+    """Each node's region from a categorical field: the regions are the names of its legend."""
+
+    source: Literal["field"] = "field"
+    field: str = Field(
+        description="Name of a categorical scalar P1 field (a `[fields.<name>]` table or the "
+        "geometry's); its legend (`values`) names the regions",
+    )
 
 
-class TransmuralLayers(_Base):
-    method: Literal["transmural"] = "transmural"
+class RuleLayers(_Base):
+    """Each node's region computed by a rule: `transmural` gives `endo`, `mid` and `epi`."""
+
+    source: Literal["rule"] = "rule"
+    rule: Literal["transmural"] = "transmural"
     endo_size: float = Field(default=0.3, ge=0, le=1)
     epi_size: float = Field(default=0.3, ge=0, le=1)
     endo_markers: list[str] | None = Field(
@@ -353,14 +362,15 @@ class TransmuralLayers(_Base):
     epi_marker: str = "EPI"
 
 
-class CellMarkerLayers(_Base):
-    method: Literal["cell_markers"] = "cell_markers"
-    map: dict[str, str] = Field(description="region name -> geometry cell marker name")
+class CellTagLayers(_Base):
+    """Each node's region from the geometry's cell tags, the regions named after their markers."""
+
+    source: Literal["cell_tags"] = "cell_tags"
 
 
 LayersConfig = Annotated[
-    Union[NoLayers, TransmuralLayers, CellMarkerLayers],
-    Field(discriminator="method"),
+    Union[FieldLayers, RuleLayers, CellTagLayers],
+    Field(discriminator="source"),
 ]
 
 TRANSMURAL_REGIONS = ("mid", "endo", "epi")  # marker values 0, 1, 2 (expand_layer defaults)
@@ -379,14 +389,6 @@ class RegionConfig(_Base):
     parameters: dict[str, float] = Field(default_factory=dict)
 
 
-class FieldRef(_Base):
-    """A parameter taken per node from the field of that name (`{field = "celltype"}`)."""
-
-    field: str = Field(
-        description="Name of the field (a `[fields.<name>]` table or the geometry's)",
-    )
-
-
 class CellConfig(_Base):
     ode_file: Path = Field(description="Path to the gotranx .ode cell model")
     scheme: str = Field(
@@ -400,24 +402,58 @@ class CellConfig(_Base):
         "schemes",
     )
     v_name: str = Field(default="v", description="Name of the transmembrane potential state")
-    parameters: dict[str, float | FieldRef] = Field(
+    parameters: dict[str, float] = Field(
         default_factory=dict,
-        description="Parameter overrides: a number, or `{field = name}` to take it per node "
-        "from a P1 field (a categorical field's steady state is paced once per value)",
+        description="Parameter overrides for every region; `[cell.regions.<name>]` overrides "
+        "them per region",
     )
     steady_state: SteadyStateConfig | None = Field(
         default=None,
-        description="If set, pre-pace a single cell to steady state before the tissue run",
+        description="If set, pre-pace a single cell of each region to steady state before the "
+        "tissue run",
     )
-    layers: LayersConfig = Field(default_factory=NoLayers)
-    regions: dict[str, RegionConfig] = Field(default_factory=dict)
+    layers: LayersConfig | None = Field(
+        default=None,
+        description="Where each node's region comes from: a categorical field, a rule or the "
+        "cell tags. Without it the tissue is one region, `tissue`",
+    )
+    regions: dict[str, RegionConfig] = Field(
+        default_factory=dict,
+        description="Parameter overrides per region, by the region's name",
+    )
 
-    def region_names(self) -> list[str]:
-        if self.layers.method == "none":
+    def region_names(self) -> list[str] | None:
+        """The regions' names in marker order, or ``None`` when only the mesh knows them (a
+        field's legend, the cell tags)."""
+        if self.layers is None:
             return ["tissue"]
-        if self.layers.method == "transmural":
+        if self.layers.source == "rule":
             return list(TRANSMURAL_REGIONS)
-        return list(self.layers.map)
+        return None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_removed_forms(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        layers = data.get("layers")
+        if isinstance(layers, dict) and "method" in layers:
+            raise ValueError(
+                'cell.layers.method was removed: write `source = "rule"`, '
+                '`rule = "transmural"` for \'transmural\', `source = "cell_tags"` for '
+                "'cell_markers' (the regions are named after the cell markers) and leave "
+                "[cell.layers] out for 'none'",
+            )
+        parameters = data.get("parameters")
+        if isinstance(parameters, dict):
+            tables = sorted(p for p, v in parameters.items() if isinstance(v, dict))
+            if tables:
+                raise ValueError(
+                    f"cell.parameters {tables} are tables; a parameter is a number. Per-node "
+                    'values come from regions: [cell.layers] source = "field" and '
+                    "[cell.regions.<name>]",
+                )
+        return data
 
     @field_validator("stiff_states")
     @classmethod
@@ -439,27 +475,19 @@ class CellConfig(_Base):
         return self
 
     @model_validator(mode="after")
-    def _check_field_parameters(self) -> "CellConfig":
-        refs = sorted(p for p, v in self.parameters.items() if isinstance(v, FieldRef))
-        if refs and self.layers.method != "none":
-            raise ValueError(
-                f"cell.parameters {refs} are taken from fields, which cannot be combined with "
-                f"cell.layers.method = {self.layers.method!r}",
-            )
-        return self
-
-    @model_validator(mode="after")
     def _check_regions(self) -> "CellConfig":
-        if self.layers.method == "none":
+        if self.layers is None:
             if self.regions:
-                raise ValueError("cell.regions requires cell.layers.method != 'none'")
+                raise ValueError("cell.regions requires [cell.layers]")
             return self
-        allowed = self.region_names()
+        if not isinstance(self.layers, RuleLayers):
+            return self  # a field's legend or the cell tags: checked when the mesh is read
+        allowed = list(TRANSMURAL_REGIONS)
         unknown = sorted(set(self.regions) - set(allowed))
         if unknown:
             raise ValueError(
-                f"Unknown cell.regions {unknown}; allowed for layers.method="
-                f"{self.layers.method!r}: {', '.join(_display_regions(allowed))}",
+                f"Unknown cell.regions {unknown}; allowed for rule = "
+                f"{self.layers.rule!r}: {', '.join(_display_regions(allowed))}",
             )
         return self
 
@@ -790,10 +818,11 @@ class ECGConfig(_Base):
         description="Length unit of the electrode positions (of `electrodes` or `file`); "
         'default the mesh unit (the file\'s for type = "file", else geometry.unit)',
     )
-    conductivity: Literal["run", "identity"] = Field(
-        default="run",
-        description="The conductivity of the recovery: run = the run's (its fibres and "
-        "conductivities), identity = the unit tensor with C_m = 1 (a scaled potential)",
+    conductivity: Literal["monodomain", "identity"] = Field(
+        default="monodomain",
+        description="The conductivity of the recovery: monodomain = the run's monodomain "
+        "tensor (its fibres and conductivities), identity = the unit tensor with C_m = 1 (a "
+        "scaled potential)",
     )
     leads: Literal["none", "twelve-lead"] = Field(
         default="none",
@@ -926,16 +955,6 @@ class Config(_Base):
                 "postprocess.ecg has no electrodes: give postprocess.ecg.electrodes or "
                 f"postprocess.ecg.file (geometry type {self.geometry.type!r} supplies no "
                 "electrodes)",
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _check_field_parameters_backend(self) -> "Config":
-        refs = sorted(p for p, v in self.cell.parameters.items() if isinstance(v, FieldRef))
-        if refs and self.solver.ode.type != "dolfin":
-            raise ValueError(
-                f"cell.parameters {refs} are taken from fields, which needs "
-                f"solver.ode.type = 'dolfin', not {self.solver.ode.type!r}",
             )
         return self
 

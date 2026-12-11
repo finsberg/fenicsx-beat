@@ -27,10 +27,10 @@ from .config import Config, ConfigError
 from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .overrides import legacy_defaults_hint, load_config, physics_hash
 from .runner import (
+    CONDUCTIVITY_ATTRIBUTES,
     IO_BACKEND,
     RESTART_META,
     RESULTS,
-    RUN_META,
     _on_rank0,
     read_restart_meta,
     read_result_times,
@@ -77,21 +77,26 @@ def _check_matches_run(conf: Config, comm) -> None:
 
 def _run_conductivities(conf: Config, comm) -> dict[str, Any] | None:
     """The conductivities the run was built with: ``None`` (the config's preset and ``sigma_*``)
-    unless ``[ep.conductivity] calibrate``, whose values are read from the run's ``run.json``.
+    unless ``[ep.conductivity] calibrate``, whose values are read from the attributes the run
+    wrote into ``results.h5``.
 
-    ``beat post`` never calibrates: :func:`_check_matches_run` ties ``run.json``'s folder to the
+    ``beat post`` never calibrates: :func:`_check_matches_run` ties the output folder to the
     same physics. Read on rank 0 and broadcast, so every rank returns or raises together.
     """
     if conf.ep.conductivity.calibrate is None:
         return None
-    path = conf.output.folder / RUN_META
+    path = conf.output.folder / RESULTS
     found: dict[str, float] | None = None
     if comm.rank == 0:
         try:
-            recorded = json.loads(path.read_text()).get("conductivity")
-            if isinstance(recorded, dict):
-                found = {k: float(recorded[k]) for k in ("g_il", "g_it", "g_el", "g_et")}
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            recorded = io4dolfinx.read_attributes(
+                path,
+                MPI.COMM_SELF,
+                CONDUCTIVITY_ATTRIBUTES,
+                backend=IO_BACKEND,
+            )
+            found = {k: float(np.ravel(recorded[k])[0]) for k in ("g_il", "g_it", "g_el", "g_et")}
+        except Exception:  # noqa: BLE001 - any failure to read means "not recorded", below
             found = None
     found = comm.bcast(found, root=0)
     if found is None:

@@ -6,7 +6,7 @@ import toml
 from cli_helpers import minimal_config_dict
 
 import beat
-from beat.cli.cellmodel import build_cell_model, build_region_markers
+from beat.cli.cellmodel import build_cell_model, build_regions
 from beat.cli.config import Config, ConfigError
 from beat.cli.fields import Field
 from beat.cli.geometry import build_conductivity, build_geometry
@@ -42,8 +42,8 @@ def tmp_path(tmp_path):
 def assemble(tmp_path, solver=None, cell=None, field=None):
     """Build the PDE and ODE solver of the minimal config.
 
-    ``field``, a function of the coordinates, becomes the per-node field ``f`` that
-    ``cell.parameters`` may name.
+    ``field``, a function of the coordinates, becomes the categorical field ``f`` (legend
+    ``low`` 0, ``high`` 1) that ``cell.layers`` may name.
     """
     data = minimal_config_dict(tmp_path)
     if solver:
@@ -57,20 +57,14 @@ def assemble(tmp_path, solver=None, cell=None, field=None):
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
     stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
     pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
-    fields = None
+    region_field = None
     if field is not None:
         f = dolfinx.fem.Function(ode_space(geo.mesh))
         f.interpolate(field)
-        fields = {"f": Field(function=f, values=None, source="config")}
-    model = build_cell_model(
-        conf.cell,
-        tmp_path / "c",
-        MPI.COMM_WORLD,
-        fields=fields,
-        V=ode_space(geo.mesh) if fields else None,
-    )
-    markers = build_region_markers(conf.cell, geo, ode_space(geo.mesh))
-    ode = build_ode(conf.solver, model, markers, pde, time, monitor=None)
+        region_field = Field(function=f, values={"low": 0, "high": 1}, source="config")
+    regions = build_regions(conf.cell, geo, ode_space(geo.mesh), region_field)
+    model = build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD, region_ids=regions.ids)
+    ode = build_ode(conf.solver, model, regions.markers, pde, time, monitor=None)
     return pde, ode
 
 
@@ -83,7 +77,7 @@ def test_default_backends(tmp_path):
 def test_multi_region_uses_multi_solver(tmp_path):
     _, ode = assemble(
         tmp_path,
-        cell={"layers": {"method": "transmural", "endo_markers": ["X0"], "epi_marker": "X1"}},
+        cell={"layers": {"source": "rule", "endo_markers": ["X0"], "epi_marker": "X1"}},
     )
     assert isinstance(ode, beat.odesolver.DolfinMultiODESolver)
 
@@ -292,27 +286,30 @@ def test_c_step_matches_numpy(tmp_path):
 
 
 @requires_cc
-def test_c_step_matches_numpy_with_per_node_parameters(tmp_path):
-    """Task 4's (n, num_points) parameter array reaches the C step as it reaches numpy's."""
-    cell = {"parameters": {"tau_close": {"field": "f"}}}
+def test_c_step_matches_numpy_in_the_regions_of_a_field(tmp_path):
+    """Each region of a field steps with its own parameters, in C as in numpy."""
+    cell = {
+        "layers": {"source": "field", "field": "f"},
+        "regions": {"high": {"parameters": {"tau_close": 50.0}}},
+    }
 
     def field(x):
-        return 100.0 + 50.0 * x[0]
+        return np.where(x[0] > 0.5, 1.0, 0.0)
 
-    ref, numpy_ode = _ode_run(tmp_path, "numpy", cell=cell, field=field)
+    ref, _ = _ode_run(tmp_path, "numpy", cell=cell, field=field)
     got, ode = _ode_run(tmp_path, "c", cell=cell, field=field)
-    assert type(ode._ode.fun).__name__ == "CScheme"
-    assert ode._ode.parameters.ndim == 2
+    assert isinstance(ode, beat.odesolver.DolfinMultiODESolver)
+    assert all(type(f).__name__ == "CScheme" for f in ode.fun.values())
     np.testing.assert_allclose(got, ref, rtol=1e-12)
-    # the field matters: a uniform tau_close steps to other states
-    uniform, _ = _ode_run(tmp_path / "uniform", "c")
-    assert not np.allclose(got, uniform)
+    # the region's parameter matters: without it the states differ
+    plain, _ = _ode_run(tmp_path / "plain", "c", cell={"layers": cell["layers"]}, field=field)
+    assert not np.allclose(got, plain)
 
 
 @requires_cc
 def test_c_step_matches_numpy_in_every_region(tmp_path):
     """Several regions share one compiled step (DolfinMultiODESolver)."""
-    layers = {"layers": {"method": "transmural", "endo_markers": ["X0"], "epi_marker": "X1"}}
+    layers = {"layers": {"source": "rule", "endo_markers": ["X0"], "epi_marker": "X1"}}
     ref, _ = _ode_run(tmp_path, "numpy", cell=layers)
     got, ode = _ode_run(tmp_path, "c", cell=layers)
     assert isinstance(ode, beat.odesolver.DolfinMultiODESolver)

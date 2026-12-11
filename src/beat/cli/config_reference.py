@@ -38,8 +38,8 @@ SECTIONS: list[tuple[str, list[type[BaseModel]]]] = [
     ),
     ("[geometry.fibers]", [c.FromGeometryFibers, c.AxisFibers, c.IsotropicFibers]),
     ("[ep]", [c.EPConfig, c.ConductivityConfig, c.CalibrateConfig]),
-    ("[cell]", [c.CellConfig, c.FieldRef, c.SteadyStateConfig, c.RegionConfig]),
-    ("[cell.layers]", [c.NoLayers, c.TransmuralLayers, c.CellMarkerLayers]),
+    ("[cell]", [c.CellConfig, c.SteadyStateConfig, c.RegionConfig]),
+    ("[cell.layers]", [c.FieldLayers, c.RuleLayers, c.CellTagLayers]),
     ("[[stimulus]]", [c.MarkerStimulus, c.BoxStimulus, c.RandomEndocardialStimulus]),
     ("[solver]", [c.SolverConfig]),
     ("[solver.pde]", [c.ThetaPDE, c.IrksomePDE]),
@@ -151,7 +151,8 @@ def render_reference() -> str:
     for section, models in SECTIONS:
         lines += [f"## `{section}`", ""]
         for model in models:
-            type_field = model.model_fields.get("type") or model.model_fields.get("method")
+            fields = model.model_fields
+            type_field = fields.get("type") or fields.get("method") or fields.get("source")
             tag = f" (`{type_field.default}`)" if type_field is not None else ""
             lines += [f"### {model.__name__}{tag}", ""]
             if model.__doc__:

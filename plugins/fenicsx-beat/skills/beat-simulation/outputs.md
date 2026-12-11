@@ -29,7 +29,7 @@ The electrodes come from exactly one of the inline `[postprocess.ecg.electrodes]
 `postprocess.ecg.file` (CSV with a `name,x,y,z` header, or header-less with
 `postprocess.ecg.names`; three coordinates in `postprocess.ecg.unit`), or, with neither, the
 geometry file's own electrodes. `postprocess.ecg.conductivity = "identity"` recovers with the unit
-tensor and `C_m = 1` (a scaled potential) instead of the run's conductivity (`"run"`, the default).
+tensor and `C_m = 1` (a scaled potential) instead of the run's monodomain conductivity (`"monodomain"`, the default).
 
 ## How often to save
 

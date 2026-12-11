@@ -2,10 +2,10 @@
 # Equivalent to demos/pvc.py.
 #
 # Deviation: the demo reduces g_Kr/g_Ks to zero in the right half of the cable (via a per-DOF
-# parameter array) to create a heterogeneous repolarization-reserve region; [cell.layers] on an
-# `interval` geometry has no facet/cell markers to key that heterogeneity off (`cell_markers`
-# needs geometry cell tags, `transmural` needs endo/epi facet markers), so this template uses the
-# homogeneous cable instead -- no PVC will emerge, but the periodic whole-cable pacing and cell
+# parameter array) to create a heterogeneous repolarization-reserve region; [cell.layers] on the
+# generated `interval` geometry has nothing to key that heterogeneity off (the transmural rule
+# needs endo/epi facet markers, `cell_tags` cell tags, and `field` a geometry file holding the
+# field), so this template uses the homogeneous cable instead -- no PVC will emerge, but the periodic whole-cable pacing and cell
 # model match the demo. The demo also sets a raw scalar diffusion coefficient D=0.0005 cm**2/ms
 # directly (not through chi/conductivities); harmonic_mean(a, a) = a / 2, so setting every
 # sigma_* below to the same value `a` reproduces D exactly: (a / 2 / chi) = 0.14 / 2 / 1400 =

@@ -341,12 +341,12 @@ def test_validate_config_accepts_a_recipe_without_its_file(cfg, tmp_path):
     assert main([*argv, 'geometry={type="file", path="slab.h5", recipe="slab.toml"}']) == 0
 
 
-# --- a restart with the file geometry, a field parameter and calibrated conductivities ---------
+# --- a restart with the file geometry, regions from a field and calibrated conductivities ------
 
 
-def test_restart_with_a_file_geometry_a_field_parameter_and_calibration(tmp_path, monkeypatch):
+def test_restart_with_a_file_geometry_field_regions_and_calibration(tmp_path, monkeypatch):
     """The new features restart: the calibration is read back from its cache, not redone, and
-    run.json still records the conductivities."""
+    results.h5 still records the conductivities."""
     import json
 
     from test_cli_calibration import Recorder, num_calls
@@ -361,8 +361,11 @@ def test_restart_with_a_file_geometry_a_field_parameter_and_calibration(tmp_path
     data = minimal_config_dict(tmp_path) if comm.rank == 0 else None
     data = comm.bcast(data, root=0)
     data["geometry"] = {"type": "file", "path": "g.h5"}
-    data["fields"] = {"f": {"file": "g.h5", "name": "celltype", "element": "P_1", "unit": "ms"}}
-    data["cell"]["parameters"] = {"tau_close": {"field": "f"}}
+    data["fields"] = {
+        "f": {"file": "g.h5", "name": "celltype", "element": "P_1", "values": {"slow": 120}},
+    }
+    data["cell"]["layers"] = {"source": "field", "field": "f"}
+    data["cell"]["regions"] = {"slow": {"parameters": {"tau_close": 120.0}}}
     data["ep"] = {"conductivity": {"calibrate": {"longitudinal": 0.6, "transverse": 0.3}}}
     data["stimulus"] = [
         {**data["stimulus"][0], "min": [0.0, 0.0, 0.0], "max": [0.0005, 0.0005, 0.0005]},
@@ -379,6 +382,8 @@ def test_restart_with_a_file_geometry_a_field_parameter_and_calibration(tmp_path
     assert num_calls(stub) == 1  # the restart read the calibration from its cache
     record = json.loads((tmp_path / "out" / "run.json").read_text())
     assert record["restart"] is True and record["status"] == "finished"
-    assert record["conductivity"] == pytest.approx(
+    from test_cli_calibration import recorded_conductivities
+
+    assert recorded_conductivities(tmp_path / "out") == pytest.approx(
         {"g_il": 0.31, "g_it": 0.051, "g_el": 0.71, "g_et": 0.29},
     )

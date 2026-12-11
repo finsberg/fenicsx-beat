@@ -37,8 +37,8 @@ from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
 from .calibration import FOLDER as CALIBRATION_FOLDER
 from .calibration import conductivities as resolve_conductivities
-from .cellmodel import CellModel, build_cell_model, build_region_markers, state_index
-from .config import Config, ConfigError, FieldRef, config_warnings, ms
+from .cellmodel import CellModel, build_cell_model, build_regions, state_index
+from .config import Config, ConfigError, config_warnings, ms
 from .fields import lookup_field
 from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 #: The io4dolfinx backend of results.h5 and restart.h5.
 IO_BACKEND = "h5py"
 RESULTS = "results.h5"
+#: The attributes of ``results.h5`` holding the calibrated conductivities (S/m)
+CONDUCTIVITY_ATTRIBUTES = "conductivity"
 RESTART = "restart.h5"
 RESTART_META = "restart.json"
 #: Key of beat's entry in restart.json, as pulse's is ``"mechanics"``, so that one driver can
@@ -280,16 +282,13 @@ def build_simulation(
     # The geometry first: the cell model's caches go into the output folder, which a run that
     # `--no-prepare` refuses must not create.
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
-    wanted = sorted({v.field for v in conf.cell.parameters.values() if isinstance(v, FieldRef)})
-    fields = {name: lookup_field(name, conf, geo, comm) for name in wanted}
     V_ode = ode_space(geo.mesh)
-    cell = build_cell_model(
-        conf.cell,
-        conf.output.folder,
-        comm,
-        fields=fields,
-        V=V_ode if fields else None,
-    )
+    layers = conf.cell.layers
+    field = None
+    if layers is not None and layers.source == "field":
+        field = lookup_field(layers.field, conf, geo, comm)
+    regions = build_regions(conf.cell, geo, V_ode, field)
+    cell = build_cell_model(conf.cell, conf.output.folder, comm, region_ids=regions.ids)
     for name in conf.output.fields:
         state_index(cell, name)
     unit = mesh_unit(conf, geo)
@@ -299,8 +298,7 @@ def build_simulation(
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers, g)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
     pde: Any = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
-    markers = build_region_markers(conf.cell, geo, V_ode)
-    ode = build_ode(conf.solver, cell, markers, pde, time, monitor=monitor)
+    ode = build_ode(conf.solver, cell, regions.markers, pde, time, monitor=monitor)
     # SolverConfig's validator always resolves merge_half_steps to a bool
     assert conf.solver.merge_half_steps is not None
     solver = SplittingSolver(
@@ -456,6 +454,34 @@ def run(
         remove_logfile_handlers()
 
 
+def _write_conductivities(path: Path, conductivities: dict[str, Any], comm) -> None:
+    """Write the calibrated conductivities (S/m) as the attributes of ``path``.
+
+    io4dolfinx's h5py backend opens the file "w" or "a" by whether each rank sees it, so whether
+    it exists is decided on rank 0: a missing file is created there alone.
+    """
+    values = {k: np.array([float(v.to("S/m").magnitude)]) for k, v in conductivities.items()}
+    exists = comm.bcast(path.exists() if comm.rank == 0 else None, root=0)
+    if exists:
+        io4dolfinx.write_attributes(path, comm, CONDUCTIVITY_ATTRIBUTES, values, backend=IO_BACKEND)
+        return
+    error: str | None = None
+    if comm.rank == 0:
+        try:
+            io4dolfinx.write_attributes(
+                path,
+                MPI.COMM_SELF,
+                CONDUCTIVITY_ATTRIBUTES,
+                values,
+                backend=IO_BACKEND,
+            )
+        except Exception as e:  # noqa: BLE001 - raised on every rank below
+            error = f"could not write the calibrated conductivities into {path}: {e}"
+    error = comm.bcast(error, root=0)
+    if error is not None:
+        raise OSError(error)
+
+
 def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
     conf = sim.conf
     folder = conf.output.folder
@@ -471,10 +497,9 @@ def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
         "status": "running",
     }
     if conf.ep.conductivity.calibrate is not None and sim.conductivities is not None:
-        # the calibrated conductivities (S/m), which the config does not hold
-        record["conductivity"] = {
-            k: float(v.to("S/m").magnitude) for k, v in sim.conductivities.items()
-        }
+        # the calibrated conductivities (S/m), which the config does not hold, beside the
+        # results they produced, where `beat post` reads them
+        _write_conductivities(folder / RESULTS, sim.conductivities, comm)
     _write_json(folder / RUN_META, record, comm)
 
     try:
@@ -511,7 +536,10 @@ def _time_loop(sim: Simulation, restart: bool) -> None:
         step0, _, checkpoints = _load_restart(sim)
         results = conf.output.folder / RESULTS
         if results.exists():
-            last_saved = float(read_result_times(results, comm).max())
+            # a file the calibration's attributes created holds no `v` yet
+            saved = read_result_times(results, comm)
+            if saved.size:
+                last_saved = float(saved.max())
         if step0 >= n_steps:
             logger.info("Nothing to do: the restart point is at or beyond the end time")
             return

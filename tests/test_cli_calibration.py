@@ -185,12 +185,16 @@ def test_calibration_key(shared, stub):
         }
 
 
-def test_field_parameters_calibrate_at_the_model_default(shared, stub):
-    """A field-valued parameter takes the model default; a plain one its value."""
+def test_region_parameters_calibrate_at_the_base_values(shared, stub):
+    """A region's override is left out; a plain parameter takes its value."""
     comm = MPI.COMM_WORLD
     conf = write_cfg(
         shared / "a",
-        cell={"parameters": {"tau_out": 5.0, "tau_close": {"field": "celltype"}}},
+        cell={
+            "parameters": {"tau_out": 5.0},
+            "layers": {"source": "rule", "endo_markers": ["X0"], "epi_marker": "X1"},
+            "regions": {"endo": {"parameters": {"tau_close": 50.0}}},
+        },
     )
     # the calibration reads only the cell model's module, step and v index
     plain = conf.cell.model_copy(update={"parameters": {}})
@@ -296,14 +300,42 @@ def test_calibrated_conductivities_reach_the_pde(shared, stub, monkeypatch):
     )
 
     out = run(conf)
-    meta = json.loads((out / "run.json").read_text())
-    assert meta["conductivity"] == pytest.approx(STUB)
+    assert recorded_conductivities(out) == pytest.approx(STUB)
+    assert "conductivity" not in json.loads((out / "run.json").read_text())
     assert num_calls(stub) == 1  # the run hit the cache build_simulation wrote
 
     # --overwrite leaves the cache alone
     run(conf, overwrite=True)
     assert num_calls(stub) == 1
     assert len(list((out / "calibration").glob("*.json"))) == 1
+
+
+def recorded_conductivities(folder) -> dict[str, float]:
+    """The calibrated conductivities (S/m) the run wrote into results.h5's attributes."""
+    import io4dolfinx
+
+    attrs = io4dolfinx.read_attributes(
+        folder / "results.h5",
+        MPI.COMM_WORLD,
+        "conductivity",
+        backend="h5py",
+    )
+    return {k: float(np.ravel(v)[0]) for k, v in attrs.items()}
+
+
+def test_a_calibrated_restart_without_its_results_file_finishes(shared, stub):
+    """A restart writes the attributes into a fresh results.h5, which holds no `v` yet."""
+    from beat.cli.runner import run
+
+    comm = MPI.COMM_WORLD
+    conf = write_cfg(shared / "a")
+    out = run(conf)
+    if comm.rank == 0:
+        (out / "results.h5").unlink()
+    comm.barrier()
+    run(conf, restart=True)
+    assert json.loads((out / "run.json").read_text())["status"] == "finished"
+    assert recorded_conductivities(out) == pytest.approx(STUB)
 
 
 def _post_run(shared, monkeypatch):
@@ -339,18 +371,17 @@ def _ecg_conductivity(conf, monkeypatch):
     return seen["M"]
 
 
-def test_post_ecg_uses_the_conductivities_in_run_json(shared, stub, monkeypatch):
+def test_post_ecg_uses_the_conductivities_in_the_results_file(shared, stub, monkeypatch):
+    import io4dolfinx
+
     from beat.conductivities import get_harmonic_mean_conductivity
 
     comm = MPI.COMM_WORLD
     conf = _post_run(shared, monkeypatch)
-    # run.json is what post reads: change it, and post follows
-    if comm.rank == 0:
-        path = conf.output.folder / "run.json"
-        meta = json.loads(path.read_text())
-        meta["conductivity"]["g_il"] = 0.5
-        path.write_text(json.dumps(meta))
-    comm.barrier()
+    # results.h5's attributes are what post reads: change them, and post follows
+    changed = {k: np.array([v]) for k, v in {**STUB, "g_il": 0.5}.items()}
+    path = conf.output.folder / "results.h5"
+    io4dolfinx.write_attributes(path, comm, "conductivity", changed, backend="h5py")
     expected, _ = get_harmonic_mean_conductivity(
         conf.ep.chi,
         **{k: v * ureg("S/m") for k, v in {**STUB, "g_il": 0.5}.items()},
@@ -360,16 +391,16 @@ def test_post_ecg_uses_the_conductivities_in_run_json(shared, stub, monkeypatch)
     assert np.isfinite(M)
 
 
-def test_post_refuses_a_run_json_without_the_conductivities(shared, stub, monkeypatch):
+def test_post_refuses_a_results_file_without_the_conductivities(shared, stub, monkeypatch):
+    import h5py  # type: ignore[import-untyped]
+
     comm = MPI.COMM_WORLD
     conf = _post_run(shared, monkeypatch)
     if comm.rank == 0:
-        path = conf.output.folder / "run.json"
-        meta = json.loads(path.read_text())
-        del meta["conductivity"]
-        path.write_text(json.dumps(meta))
+        with h5py.File(conf.output.folder / "results.h5", "a") as f:
+            del f["conductivity"]
     comm.barrier()
-    with pytest.raises(ConfigError, match="not recorded in .*run.json.*beat run"):
+    with pytest.raises(ConfigError, match="not recorded in .*results.h5.*beat run"):
         _ecg_conductivity(conf, monkeypatch)
 
 

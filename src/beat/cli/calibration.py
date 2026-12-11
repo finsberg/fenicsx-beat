@@ -31,7 +31,7 @@ from pint import Quantity
 
 from ..units import ureg
 from .cellmodel import CellModel
-from .config import Config, ConfigError, FieldRef, ms
+from .config import Config, ConfigError, ms
 from .geometry import CLIGeometry, mean_edge_length, mesh_unit
 
 logger = logging.getLogger(__name__)
@@ -44,16 +44,17 @@ KEYS = ("g_il", "g_it", "g_el", "g_et")
 def _key(conf: Config, cell: CellModel, dx_mm: float) -> dict[str, Any]:
     """Everything the calibration depends on, JSON-able.
 
-    The slab runs the cell's base parameters (``[cell] parameters``; one given as a field at the
-    model default, region overrides left out) and the model's default states, with the numpy
-    step.
+    The slab runs the cell's base parameters (``[cell] parameters``, region overrides left out)
+    and the model's default states, with the numpy step.
     """
     from ..conductivities import default_conductivities
 
     calibrate = conf.ep.conductivity.calibrate
     assert calibrate is not None
-    plain = {p: v for p, v in conf.cell.parameters.items() if not isinstance(v, FieldRef)}
-    parameters = np.asarray(cell.module["init_parameter_values"](**plain), dtype=float)
+    parameters = np.asarray(
+        cell.module["init_parameter_values"](**conf.cell.parameters),
+        dtype=float,
+    )
     states = np.asarray(cell.module["init_state_values"](), dtype=float)
     start = default_conductivities(calibrate.start)
     key: dict[str, Any] = {
