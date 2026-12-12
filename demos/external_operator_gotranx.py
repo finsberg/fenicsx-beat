@@ -1,4 +1,18 @@
+# ---
+# jupyter:
+#   kernelspec:
+#     display_name: Python 3
+#     language: python
+#     name: python3
+# ---
+
 # # Cell-model stepping via dolfinx-external-operator
+#
+# ```{note}
+# The documentation build does not run this demo, so the page shows no output:
+# `dolfinx-external-operator` does not support dolfinx 0.12 yet. To run it, use dolfinx 0.11 with
+# `python3 -m pip install "fenicsx-beat[external_operator]"`.
+# ```
 #
 # This demo introduces `beat.ExternalOperatorODESolver`, an alternative to
 # `beat.odesolver.DolfinODESolver` built on
