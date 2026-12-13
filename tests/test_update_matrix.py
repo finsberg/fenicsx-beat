@@ -4,6 +4,8 @@ The matrix is otherwise only assembled at construction, when dt changes and on a
 model whose conductivity changes in place keeps solving with the old one unless it asks.
 """
 
+import functools
+
 from mpi4py import MPI
 
 import dolfinx
@@ -25,8 +27,21 @@ LU = beat.base_model.BaseModel.default_parameters("direct")["petsc_options"]
 SOLVERS = pytest.mark.parametrize("petsc_options", [LU, CG_AMG], ids=["LU", "CG_AMG"])
 
 
+@functools.cache
 def _mesh():
+    """The unit square, built once for the whole module.
+
+    Tests compare (or copy) ``x.array`` between objects built on it, entry by entry. That holds
+    only on one mesh: in parallel two builds of a mesh can be partitioned and numbered
+    differently (dolfinx 0.12 with OpenMPI does so between calls).
+    """
     return dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _free_shared_meshes():
+    yield
+    _mesh.cache_clear()
 
 
 def _v0(V):
