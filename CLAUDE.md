@@ -68,8 +68,9 @@ Operator-split PDE/ODE solve per timestep:
   `ExternalOperatorODESolver` / `ExternalOperatorMultiODESolver` are drop-in alternatives to
   `DolfinODESolver`/`DolfinMultiODESolver` built on `dolfinx-external-operator`'s
   `FEMExternalOperator`. Same scheme/order as today (still calls `fun(states, t, parameters, dt)` by
-  keyword, unchanged) — only *how* it's evaluated/wired changes, not the numerics. No install gotcha:
-  plain `pip install .[test]` is enough (unlike irksome).
+  keyword, unchanged) — only *how* it's evaluated/wired changes, not the numerics. Needs dolfinx
+  < 0.12: until upstream supports 0.12, CI and the `docs` extra leave it out, its tests skip
+  (`importorskip`) and `_config.yml` excludes its two demos from execution.
 - **C backend** (`c_backend.py`, `c_backend_driver.c`): `compile_scheme`/`from_ode` compile
   gotranx-generated per-cell C plus a point-loop driver (rank 0 compiles into a hash-keyed cache,
   `$BEAT_C_CACHE` or `~/.cache/beat/c_backend`, all ranks load via ctypes) into a drop-in

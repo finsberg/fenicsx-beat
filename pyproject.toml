@@ -96,7 +96,8 @@ docs = [
    "jupytext",
    "fenicsx-beat[demos]",
    "fenicsx-beat[irksome]",
-   "fenicsx-beat[external_operator]",
+   # not fenicsx-beat[external_operator]: dolfinx-external-operator does not support
+   # dolfinx 0.12 yet (_config.yml skips its two demos)
    "ipywidgets",
    "imageio",
    "pyvista[all]>=0.45.0",
