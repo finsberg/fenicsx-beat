@@ -121,12 +121,22 @@ def box_with_bath(comm, n=12, pad=3, split=False):
     """Tissue [0, 1]^3 (tag 1; with split, x > 1/2 is tag 3) inside a bath (tag 2), spacing 1/n"""
     h = 1.0 / n
     mesh = dolfinx.mesh.create_box(comm, [[-pad * h] * 3, [1.0 + pad * h] * 3], [n + 2 * pad] * 3)
+    return mesh, tissue_bath_tags(mesh, split=split)
+
+
+def tissue_bath_tags(mesh, split=False):
+    """The tags of :func:`box_with_bath` on ``mesh``
+
+    Tags must be built on the mesh they are used with: two ``create_box`` calls need not
+    distribute the cells alike (they do not on dolfinx 0.12 with OpenMPI), and tags from another
+    mesh leave cells untagged, i.e. without conductivity, so the operator gets zero rows.
+    """
     cells = all_cells(mesh)
     mid = dolfinx.mesh.compute_midpoints(mesh, 3, cells)
     values = np.where(np.all((mid > 0.0) & (mid < 1.0), axis=1), 1, 2)
     if split:
         values[(values == 1) & (mid[:, 0] > 0.5)] = 3
-    return mesh, dolfinx.mesh.meshtags(mesh, 3, cells, values.astype(np.int32))
+    return dolfinx.mesh.meshtags(mesh, 3, cells, values.astype(np.int32))
 
 
 def smooth(x):
@@ -195,7 +205,7 @@ def test_bath_with_tissue_conductivity_equals_no_bath():
 def test_multiple_tissue_markers():
     comm = MPI.COMM_WORLD
     mesh, tags = box_with_bath(comm)
-    _, split = box_with_bath(comm, split=True)
+    split = tissue_bath_tags(mesh, split=True)
     out = []
     for markers, cell_tags in ((1, tags), ((1, 3), split)):
         conductor = VolumeConductor(mesh, cell_tags, markers, 2, SIGMA_I, SIGMA_E, 1.0)
