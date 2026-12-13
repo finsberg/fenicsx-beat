@@ -109,8 +109,9 @@ Operator-split PDE/ODE solve per timestep:
   `overrides.py` TOML < `BEAT_*` env < `--set` < flags, `runner.py`, `templates/`). Docs:
   `docs/cli.md`, `docs/cli_cluster.md`, `docs/cli_reference.md` (regenerate with
   `python scripts/gen_cli_reference.py` after changing `cli/config.py`). `overrides.py`, `log.py`,
-  `_on_rank0`, the output-folder handling and the geometry cache are **copied into fenicsx-pulse's
-  `pulse.cli`** with identical names — keep them in sync until they are extracted into a shared
+  `_on_rank0`, the output-folder handling, the geometry cache and the io4dolfinx mesh-group helpers
+  (`mesh_name`/`mesh_names`/`result_steps`/`merge_meshes`: each build of the mesh writes its own
+  group, merged when a run finishes) are **copied into fenicsx-pulse's `pulse.cli`** with identical names — keep them in sync until they are extracted into a shared
   package (to be decided when simcardemsx gets its CLI).
 
 Dolfinx API compat: `base_model.py`/`odesolver.py`/`utils.py`/`ecg.py` branch on

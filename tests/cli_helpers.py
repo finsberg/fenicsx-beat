@@ -2,6 +2,8 @@
 
 from typing import Any
 
+import numpy as np
+
 MITCHELL_SCHAEFFER_ODE = """
 parameters(
     tau_in = 0.3,
@@ -47,3 +49,27 @@ def minimal_config_dict(tmp_path, **overrides: Any) -> dict[str, Any]:
     for key, value in overrides.items():
         data[key] = {**data.get(key, {}), **value} if isinstance(value, dict) else value
     return data
+
+
+def in_input_order(function) -> np.ndarray:
+    """The values of ``function`` on the whole mesh, the same on every rank, in an order that
+    does not depend on how the mesh was partitioned.
+
+    Two builds of one mesh in parallel can be partitioned and numbered differently, so
+    ``x.array`` of two runs is not comparable entry by entry. Here every cell's dofs are taken
+    in the cell's own order and the cells in their input order (``original_cell_index``), which
+    is the same for every build of the mesh. A dof shared by several cells appears once per
+    cell. Exact for elements with at most one dof per entity, such as P1, P2, DG and quadrature
+    elements; a space with a single global dof (a real unknown) is returned as it is.
+    """
+    V = function.function_space
+    if V.dofmap.index_map.size_global == 1:
+        return function.x.array.copy()
+    mesh = V.mesh
+    tdim = mesh.topology.dim
+    num_cells = mesh.topology.index_map(tdim).size_local
+    bs = V.dofmap.bs
+    values = function.x.array.reshape(-1, bs)[V.dofmap.list[:num_cells]]
+    cells = np.concatenate(mesh.comm.allgather(mesh.topology.original_cell_index[:num_cells]))
+    values = np.concatenate(mesh.comm.allgather(values))
+    return values[np.argsort(cells, kind="stable")].ravel()

@@ -9,13 +9,24 @@ import io4dolfinx
 import numpy as np
 import pytest
 import toml
-from cli_helpers import minimal_config_dict
+from cli_helpers import in_input_order, minimal_config_dict
 
 from beat.cli.config import ConfigError
 from beat.cli.geometry import build_geometry
 from beat.cli.log import MPIFileHandler
 from beat.cli.overrides import load_config
-from beat.cli.runner import IO_BACKEND, RESTART, RESULTS, read_result_times, run
+from beat.cli.runner import (
+    IO_BACKEND,
+    MESH,
+    RESTART,
+    RESTART_META,
+    RESULTS,
+    mesh_names,
+    read_result_times,
+    result_steps,
+    run,
+    stored_times,
+)
 
 
 @pytest.fixture
@@ -44,9 +55,9 @@ def test_run_writes_results_and_metadata(tmp_path):
     meta = json.loads((out / "run.json").read_text())
     assert meta["status"] == "finished"
     assert meta["n_ranks"] == MPI.COMM_WORLD.size
-    times = read_result_times(out / RESULTS, MPI.COMM_WORLD)
+    times = read_result_times(out, MPI.COMM_WORLD)
     assert np.allclose(times, [0.0, 0.1, 0.2, 0.3])
-    assert len(read_result_times(out / RESULTS, MPI.COMM_WORLD, name="h")) == 4
+    assert len(read_result_times(out, MPI.COMM_WORLD, name="h")) == 4
     assert json.loads((out / "restart.json").read_text())["ep"]["step"] == 3
 
 
@@ -65,18 +76,21 @@ def test_restart_without_checkpoint_errors(tmp_path):
 
 
 def _final_v(conf):
+    """``v`` at the last saved time, in input order (see ``in_input_order``): comparable
+    between runs whose meshes were built, and so possibly partitioned, separately."""
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     V = dolfinx.fem.functionspace(geo.mesh, ("P", 1))
     v = dolfinx.fem.Function(V)
-    times = read_result_times(conf.output.folder / RESULTS, MPI.COMM_WORLD)
+    t, mesh = result_steps(conf.output.folder, MPI.COMM_WORLD)[-1]
     io4dolfinx.read_function(
         conf.output.folder / RESULTS,
         v,
-        time=times[-1],
+        time=t,
         name="v",
         backend=IO_BACKEND,
+        mesh_name=mesh,
     )
-    return v
+    return in_input_order(v)
 
 
 PLAIN = {
@@ -109,7 +123,7 @@ def test_restart_matches_continuous_run(tmp_path, splitting):
         sets=['solver.end_time="0.6 ms"'],
     )
     run(ext, restart=True)
-    times = read_result_times(ext.output.folder / RESULTS, MPI.COMM_WORLD)
+    times = read_result_times(ext.output.folder, MPI.COMM_WORLD)
     assert np.allclose(times, np.arange(7) * 0.1)
     # No duplicate timestamps were appended (io4dolfinx would return the first, stale one).
     raw = io4dolfinx.read_timestamps(
@@ -119,7 +133,7 @@ def test_restart_matches_continuous_run(tmp_path, splitting):
         backend=IO_BACKEND,
     )
     assert len(raw) == 7
-    assert np.array_equal(_final_v(full).x.array, _final_v(ext).x.array)
+    assert np.array_equal(_final_v(full), _final_v(ext))
     assert part_path.is_file()
     meta = json.loads((ext.output.folder / "run.json").read_text())
     assert meta["restart"] is True
@@ -137,7 +151,7 @@ def test_restart_rejects_changed_physics(tmp_path):
 def test_checkpoint_every_writes_intermediate_restart(tmp_path):
     cfg = write_cfg(tmp_path, output={"checkpoint_every": "0.1 ms"})
     out = run(load_config(cfg, environ={}))
-    times = read_result_times(out / "restart.h5", MPI.COMM_WORLD)
+    times = np.unique(stored_times(out / RESTART, MPI.COMM_WORLD, "v"))
     assert np.allclose(times, [0.1, 0.2, 0.3])
 
 
@@ -276,7 +290,7 @@ def test_restart_when_results_are_ahead_of_checkpoint(tmp_path):
         backend=IO_BACKEND,
     )
     assert len(raw_ckpt) == len(np.unique(raw_ckpt))
-    assert np.array_equal(_final_v(full).x.array, _final_v(ext).x.array)
+    assert np.array_equal(_final_v(full), _final_v(ext))
 
 
 class _Killed(BaseException):
@@ -298,14 +312,14 @@ def test_restart_after_a_kill_partway_through_a_checkpoint(tmp_path, monkeypatch
         output={"checkpoint_every": "0.2 ms", "save_every": "0.1 ms"},
     )
     part = load_config(cfg, environ={})
-    write = io4dolfinx.write_function_on_input_mesh
+    write = io4dolfinx.write_function
 
     def killed_after_v(filename, u, *, time, name, **kwargs):
         if Path(filename).name == RESTART and np.isclose(time, 0.4) and name != "v":
             raise _Killed
         write(filename, u, time=time, name=name, **kwargs)
 
-    monkeypatch.setattr(io4dolfinx, "write_function_on_input_mesh", killed_after_v)
+    monkeypatch.setattr(io4dolfinx, "write_function", killed_after_v)
     with pytest.raises(_Killed):
         run(part)
     monkeypatch.undo()
@@ -316,9 +330,9 @@ def test_restart_after_a_kill_partway_through_a_checkpoint(tmp_path, monkeypatch
     folder = ext.output.folder
     names = json.loads((folder / "restart.json").read_text())["ep"]["functions"]
     for name in names:  # the t=0.4 checkpoint is complete again
-        times = read_result_times(folder / RESTART, MPI.COMM_WORLD, name=name)
+        times = np.unique(stored_times(folder / RESTART, MPI.COMM_WORLD, name))
         assert np.allclose(times, [0.2, 0.4, 0.6]), name
-    assert np.array_equal(_final_v(full).x.array, _final_v(ext).x.array)
+    assert np.array_equal(_final_v(full), _final_v(ext))
 
 
 def test_rank0_write_failure_raises_on_every_rank(tmp_path, monkeypatch):
@@ -355,7 +369,7 @@ def test_overwrite_with_invalid_config_keeps_previous_results(tmp_path):
     for name in ("results.h5", "restart.h5", "restart.json", "config.resolved.toml"):
         assert (folder / name).exists(), name
     assert json.loads((folder / "run.json").read_text()) == before
-    assert np.allclose(read_result_times(folder / RESULTS, MPI.COMM_WORLD), [0.0, 0.1, 0.2, 0.3])
+    assert np.allclose(read_result_times(folder, MPI.COMM_WORLD), [0.0, 0.1, 0.2, 0.3])
     run(conf, overwrite=True)  # a valid overwrite still works, reusing the cell-model cache
 
 
@@ -399,7 +413,7 @@ def test_restart_may_switch_end_time_to_num_beats_and_bcl(tmp_path, caplog):
     ext = load_config(beats, environ={}, sets=["solver.num_beats=2"])  # 0.6 ms
     caplog.set_level(logging.WARNING)
     run(ext, restart=True)
-    times = read_result_times(ext.output.folder / RESULTS, MPI.COMM_WORLD)
+    times = read_result_times(ext.output.folder, MPI.COMM_WORLD)
     assert np.allclose(times, np.arange(7) * 0.1)
     # BCL paces nothing: without a stimulus period, warn that only the run length is set.
     if MPI.COMM_WORLD.rank == 0:
@@ -443,10 +457,10 @@ def test_merged_restart_matches_continuous_run(tmp_path):
     ext = load_config(tmp_path / "b" / "config.toml", environ={}, sets=['solver.end_time="0.6 ms"'])
     run(ext, restart=True)
     assert np.allclose(
-        read_result_times(ext.output.folder / RESULTS, MPI.COMM_WORLD),
+        read_result_times(ext.output.folder, MPI.COMM_WORLD),
         [0.0, 0.3, 0.6],
     )
-    assert np.array_equal(_final_v(full).x.array, _final_v(ext).x.array)
+    assert np.array_equal(_final_v(full), _final_v(ext))
 
     plain = load_config(
         write_cfg(
@@ -458,7 +472,7 @@ def test_merged_restart_matches_continuous_run(tmp_path):
     )
     run(plain)
     # merging changed the numerics (it is not silently plain Strang)
-    assert not np.array_equal(_final_v(full).x.array, _final_v(plain).x.array)
+    assert not np.array_equal(_final_v(full), _final_v(plain))
 
 
 def test_merged_run_saving_every_step_is_plain_strang(tmp_path):
@@ -478,7 +492,7 @@ def test_merged_run_saving_every_step_is_plain_strang(tmp_path):
     )
     run(merged)
     run(plain)
-    assert np.array_equal(_final_v(merged).x.array, _final_v(plain).x.array)
+    assert np.array_equal(_final_v(merged), _final_v(plain))
 
 
 def test_restart_rejects_changed_merge_half_steps(tmp_path):
@@ -506,3 +520,131 @@ def test_restart_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
     assert 'scheme = "generalized_rush_larsen" under [cell]' in str(e.value)
     assert 'splitting = "godunov" under [solver]' in str(e.value)
     assert 'linear_solver = "direct" under [solver.pde]' in str(e.value)
+
+
+def _v_at(conf, t, mesh):
+    """``v`` saved at ``t`` under the mesh group ``mesh``, in input order."""
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    v = dolfinx.fem.Function(dolfinx.fem.functionspace(geo.mesh, ("P", 1)))
+    io4dolfinx.read_function(
+        conf.output.folder / RESULTS,
+        v,
+        time=t,
+        name="v",
+        backend=IO_BACKEND,
+        mesh_name=mesh,
+    )
+    return in_input_order(v)
+
+
+def _restart_on_rank0(conf):
+    """Restart ``conf`` on rank 0 alone: that build numbers the mesh differently from a run on
+    several ranks (on one rank this is an ordinary restart). Raises on every rank if it fails."""
+    error = None
+    if MPI.COMM_WORLD.rank == 0:
+        try:
+            run(conf, restart=True, comm=MPI.COMM_SELF)
+        except Exception as e:  # noqa: BLE001 - raised on every rank below
+            error = repr(e)
+    assert MPI.COMM_WORLD.bcast(error, root=0) is None
+
+
+def test_restart_on_another_partition_matches_continuous_run(tmp_path):
+    """A restart whose mesh is partitioned differently must not append to the first build's
+    mesh group: io4dolfinx stores the dofmap once per group and the values of every write in
+    the writer's own dof numbering, so they would be read back scrambled."""
+    solver = {"dt": "0.1 ms"}
+    full = load_config(
+        write_cfg(tmp_path / "a", solver={**solver, "end_time": "0.6 ms"}),
+        environ={},
+    )
+    run(full)
+    cfg = write_cfg(tmp_path / "b", solver={**solver, "end_time": "0.3 ms"})
+    run(load_config(cfg, environ={}))
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.6 ms"'])
+    _restart_on_rank0(ext)
+    steps = [result_steps(c.output.folder, MPI.COMM_WORLD) for c in (full, ext)]
+    assert [t for t, _ in steps[1]] == pytest.approx(np.arange(7) * 0.1)
+    assert {mesh for _, mesh in steps[1]} == {MESH}  # merged at the end of the run
+    for (t, a), (_, b) in zip(*steps):
+        # Not bit for bit: the restart solves on another partition, to the iterative solver's
+        # tolerance (ksp_rtol 1e-8). Scrambled values would be off by the size of v (about 5).
+        np.testing.assert_allclose(_v_at(ext, t, b), _v_at(full, t, a), rtol=0, atol=1e-6)
+
+
+def test_each_restart_writes_its_own_mesh_group_until_merged(tmp_path, monkeypatch):
+    import beat.cli.runner as runner
+
+    full = load_config(
+        write_cfg(tmp_path / "a", solver={"dt": "0.1 ms", "end_time": "0.5 ms"}),
+        environ={},
+    )
+    run(full)
+    cfg = write_cfg(tmp_path / "b", solver={"dt": "0.1 ms", "end_time": "0.3 ms"})
+    conf = load_config(cfg, environ={})
+    run(conf)
+    folder = conf.output.folder
+    comm = MPI.COMM_WORLD
+    # A restart that does not finish (e.g. killed by the wall time) is never merged.
+    monkeypatch.setattr(runner, "_merge_outputs", lambda sim: None)
+    run(load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"']), restart=True)
+    monkeypatch.undo()
+    assert mesh_names(folder / RESULTS, comm) == [MESH, "mesh-1"]
+    assert mesh_names(folder / RESTART, comm) == [MESH, "mesh-1"]
+    assert json.loads((folder / RESTART_META).read_text())["ep"]["mesh"] == "mesh-1"
+    assert [m for _, m in result_steps(folder, comm)] == [MESH] * 4 + ["mesh-1"]
+    t_restart, _ = result_steps(folder, comm)[4]
+    before_merge = _v_at(conf, t_restart, "mesh-1")
+    for name in (RESULTS, RESTART):  # left by a merge that was killed
+        if comm.rank == 0:
+            (folder / name).with_name(f"{Path(name).stem}.merging.h5").write_text("partial")
+    comm.barrier()
+
+    run(load_config(cfg, environ={}, sets=['solver.end_time="0.5 ms"']), restart=True)
+    assert mesh_names(folder / RESULTS, comm) == [MESH]
+    assert mesh_names(folder / RESTART, comm) == [MESH]
+    assert not list(folder.glob("*.merging.h5"))
+    assert json.loads((folder / RESTART_META).read_text())["ep"]["mesh"] == MESH
+    assert np.allclose(read_result_times(folder, comm), np.arange(6) * 0.1)
+    assert np.allclose(np.unique(stored_times(folder / RESTART, comm, "v")), [0.3, 0.4, 0.5])
+    assert np.array_equal(_v_at(conf, t_restart, MESH), before_merge)  # the merge renumbers
+    assert np.array_equal(_final_v(full), _final_v(conf))
+
+
+@pytest.mark.parametrize("mesh", [None, "mesh-1"])
+def test_restart_finds_the_checkpoint_in_the_default_mesh_group(tmp_path, mesh):
+    """beat <= 0.17 did not name the mesh group in restart.json (None), and a run killed between
+    merging restart.h5 and rewriting restart.json names a group the merge removed."""
+    full = load_config(
+        write_cfg(tmp_path / "a", solver={"dt": "0.1 ms", "end_time": "0.5 ms"}),
+        environ={},
+    )
+    run(full)
+    cfg = write_cfg(tmp_path / "b", solver={"dt": "0.1 ms", "end_time": "0.3 ms"})
+    run(load_config(cfg, environ={}))
+    folder = load_config(cfg, environ={}).output.folder
+    if MPI.COMM_WORLD.rank == 0:
+        meta = json.loads((folder / RESTART_META).read_text())
+        assert meta["ep"].pop("mesh") == MESH
+        if mesh is not None:
+            meta["ep"]["mesh"] = mesh
+        (folder / RESTART_META).write_text(json.dumps(meta))
+    MPI.COMM_WORLD.barrier()
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.5 ms"'])
+    run(ext, restart=True)
+    assert np.allclose(read_result_times(folder, MPI.COMM_WORLD), np.arange(6) * 0.1)
+    assert np.array_equal(_final_v(full), _final_v(ext))
+
+
+def test_overwrite_after_an_unmerged_restart_starts_from_one_mesh_group(tmp_path, monkeypatch):
+    import beat.cli.runner as runner
+
+    cfg = write_cfg(tmp_path)
+    conf = load_config(cfg, environ={})
+    run(conf)
+    monkeypatch.setattr(runner, "_merge_outputs", lambda sim: None)
+    run(load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"']), restart=True)
+    monkeypatch.undo()
+    run(conf, overwrite=True)
+    assert mesh_names(conf.output.folder / RESULTS, MPI.COMM_WORLD) == [MESH]
+    assert json.loads((conf.output.folder / RESTART_META).read_text())["ep"]["mesh"] == MESH

@@ -85,6 +85,12 @@ with `--overwrite` (without it, `beat` refuses to touch the existing `results.h5
 restart checkpoint exists yet). `--overwrite` is safe here: it only deletes `beat`'s own
 artifacts, and only after the config has been validated.
 
+Each resubmission writes `results.h5`/`restart.h5` under a mesh group of its own (its rebuild of
+the mesh may be partitioned differently), and the job that finishes merges them all into one
+group, rewriting both files once: budget the time and the temporary disk space (the size of the
+two files) for that in the last job. Until then, read the results with `beat post` or through
+`beat.cli.runner.result_steps` (see [`--overwrite` and `--restart`](cli.md)).
+
 **What may change across a restart, and what may not:** `beat` refuses `--restart` if the run's
 *physics* has changed since the last checkpoint, comparing a hash of the whole resolved config
 except the run length (`solver.end_time`/`solver.num_beats`/`solver.BCL`) and everything under
