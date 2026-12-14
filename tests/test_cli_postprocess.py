@@ -117,7 +117,7 @@ def _expected_potentials(conf, electrodes) -> list[list[float]]:
     import io4dolfinx
 
     from beat.cli.geometry import build_conductivity, build_geometry
-    from beat.cli.runner import RESULTS, read_result_times
+    from beat.cli.runner import RESULTS, result_steps
     from beat.ecg import ECGRecovery, ElectrodePotentials
 
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
@@ -131,8 +131,8 @@ def _expected_potentials(conf, electrodes) -> list[list[float]]:
     probe = ElectrodePotentials(recovery, electrodes)
     path = conf.output.folder / RESULTS
     rows = []
-    for t in read_result_times(path, MPI.COMM_WORLD):
-        io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND)
+    for t, mesh in result_steps(conf.output.folder, MPI.COMM_WORLD):
+        io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND, mesh_name=mesh)
         rows.append([float(t), *probe().values()])
     return rows
 
@@ -442,7 +442,7 @@ def test_visualize_warns_previews_are_rank0_partition_only(finished, caplog):
 
     from beat.cli.geometry import build_geometry
     from beat.cli.postprocess import _visualize
-    from beat.cli.runner import RESULTS, read_result_times
+    from beat.cli.runner import RESULTS, result_steps
 
     class _TwoRanks:  # pretend to run on 2 ranks: only size is consulted for the warning
         size = 2
@@ -459,8 +459,8 @@ def test_visualize_warns_previews_are_rank0_partition_only(finished, caplog):
     if MPI.COMM_WORLD.rank == 0:
         post.mkdir(exist_ok=True)
     MPI.COMM_WORLD.barrier()
-    times = read_result_times(path, MPI.COMM_WORLD)
-    _visualize(finished, v=v, tact=tact, path=path, times=times, post=post, comm=_TwoRanks())
+    steps = result_steps(finished.output.folder, MPI.COMM_WORLD)
+    _visualize(finished, v=v, tact=tact, path=path, steps=steps, post=post, comm=_TwoRanks())
     if MPI.COMM_WORLD.rank == 0:
         assert "only rank 0's" in caplog.text
 
@@ -503,6 +503,44 @@ def test_post_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
     assert 'linear_solver = "direct" under [solver.pde]' in str(e.value)
 
 
+@pytest.mark.postprocess
+def test_post_reads_every_mesh_group_of_an_unmerged_restart(tmp_path, monkeypatch):
+    """A restart killed before its end leaves results.h5 in several mesh groups (one per build of
+    the mesh); post reads each saved time through its own group, so the ECG matches a run that
+    was never restarted."""
+    import beat.cli.runner as runner
+
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    _run_config(tmp_path / "b", postprocess={})
+    if MPI.COMM_WORLD.rank == 0:
+        data = minimal_config_dict(tmp_path / "a", solver={"dt": "0.1 ms", "end_time": "0.5 ms"})
+        (tmp_path / "a" / "config.toml").write_text(toml.dumps(data))
+    MPI.COMM_WORLD.barrier()
+    continuous = load_config(tmp_path / "a" / "config.toml", environ={})
+    restarted = load_config(
+        tmp_path / "b" / "config.toml",
+        environ={},
+        sets=['solver.end_time="0.5 ms"'],
+    )
+    run(continuous)
+    monkeypatch.setattr(runner, "_merge_outputs", lambda sim: None)
+    error = None
+    if MPI.COMM_WORLD.rank == 0:  # rank 0 alone numbers the mesh differently
+        try:
+            run(restarted, restart=True, comm=MPI.COMM_SELF)
+        except Exception as e:  # noqa: BLE001 - raised on every rank below
+            error = repr(e)
+    assert MPI.COMM_WORLD.bcast(error, root=0) is None
+    monkeypatch.undo()
+    header, rows = _post_ecg(restarted, electrodes=_ELECTRODES)
+    expected_header, expected = _post_ecg(continuous, electrodes=_ELECTRODES)
+    assert header == expected_header
+    assert [r[0] for r in rows] == pytest.approx([0.0, 0.1, 0.2, 0.3, 0.4, 0.5])
+    # Not bit for bit: the restart solved on another partition (ksp_rtol 1e-8); scrambled values
+    # would change the potentials completely.
+    np.testing.assert_allclose(rows, expected, rtol=1e-6, atol=1e-9)
+
+
 # --- the ECG's conductivity and electrodes from a file or the geometry file -----------------
 def _three(electrodes, scale=1.0):
     return {name: [*(x * scale for x in pos), 0.0] for name, pos in electrodes.items()}
@@ -526,7 +564,7 @@ def test_ecg_identity_equals_a_unit_recovery(finished):
     import io4dolfinx
 
     from beat.cli.geometry import build_geometry
-    from beat.cli.runner import RESULTS, read_result_times
+    from beat.cli.runner import RESULTS, result_steps
     from beat.ecg import ECGRecovery, ElectrodePotentials
 
     _, run_rows = _post_ecg(finished, electrodes=_ELECTRODES)
@@ -541,8 +579,8 @@ def test_ecg_identity_equals_a_unit_recovery(finished):
     )
     path = finished.output.folder / RESULTS
     expected = []
-    for t in read_result_times(path, MPI.COMM_WORLD):
-        io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND)
+    for t, mesh in result_steps(finished.output.folder, MPI.COMM_WORLD):
+        io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND, mesh_name=mesh)
         expected.append([float(t), *probe().values()])
     np.testing.assert_allclose(rows, expected, rtol=1e-12)
     assert not np.allclose(rows, run_rows, rtol=1e-6)  # the run's conductivity is another one

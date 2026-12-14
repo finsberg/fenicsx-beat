@@ -37,7 +37,8 @@ jobs:
       - name: Install package
         run: |
           python3 -m pip install scifem --no-build-isolation
-          python3 -m pip install -e .[test,external_operator]
+          # No external_operator extra: dolfinx-external-operator does not support dolfinx 0.12 yet
+          python3 -m pip install -e .[test]
           # PyPI's irksome release has a bug in its dolfinx backend (it always
           # resolves to the firedrake backend internally), so pull the fix from
           # git HEAD. Keep the [dolfinx] extra so firedrake-fiat (required by

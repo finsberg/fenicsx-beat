@@ -79,6 +79,13 @@ releases are not listed.
   reassembles when given the PDE's metadata (`metadata["pde"]`); no call is needed after it
   (without that metadata, call it after).
 
+### Changed
+
+- The `docs` extra (and so `dev` and `all`) no longer installs `dolfinx-external-operator`, which
+  does not support dolfinx 0.12 yet. CI no longer installs it either, so its tests skip, and the
+  documentation shows the two external-operator demos without running them. Install it yourself
+  with `fenicsx-beat[external_operator]` on dolfinx 0.11.
+
 ## 0.17.0 (2026-12-08)
 
 ### Changed

@@ -10,6 +10,11 @@ only_build_toc_files: true
 execute:
   execute_notebooks: cache
   timeout: 3000
+  # dolfinx-external-operator does not support dolfinx 0.12 yet, so the docs build does not
+  # install it (see the `docs` extra) and cannot run these two demos.
+  exclude_patterns:
+    - "demos/external_operator_gotranx.py"
+    - "demos/monolithic_external_operator.py"
 
 # Information about where the book exists on the web
 repository:

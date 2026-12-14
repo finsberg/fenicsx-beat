@@ -57,7 +57,10 @@ output/
   post/             # written by `beat post`
 ```
 
-`beat post config.toml` reads `results.h5` and writes `post/`. Change `[postprocess]` (points, ECG
+`beat post config.toml` reads `results.h5` and writes `post/`. A `--restart` writes under a mesh
+group of its own (`mesh-<k>`, since a rebuilt mesh can be numbered differently), merged into the
+default group when the run finishes; read an unfinished run's `results.h5` through
+`beat.cli.runner.result_steps(folder, comm)`, which gives each time with its mesh group. Change `[postprocess]` (points, ECG
 electrodes, leads, `postprocess.make_gif`, `postprocess.vtx`) or `[output]` and run `beat post`
 again — no new simulation. It runs on any number of ranks, independent of the run (images show only
 rank 0's part of the mesh on more than one rank, so render them serially). `beat post` refuses a

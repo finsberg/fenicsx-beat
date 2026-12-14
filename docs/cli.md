@@ -370,7 +370,7 @@ output/
   calibration/<hash>.json   # cached calibrated conductivities (only with ep.conductivity.calibrate); kept by --overwrite
   results.h5               # io4dolfinx: v (+ output.fields), every output.save_every; the calibrated conductivities (S/m) as the attributes "conductivity", which `beat post` reads
   restart.h5                # io4dolfinx: v and every ODE state, every output.checkpoint_every and at the end
-  restart.json              # {"ep": {t, step, physics_hash, functions, state_names, solver}}: the latest complete checkpoint and a hash of the run's physics (beat <= 0.7.2 wrote these keys at the top level; still read)
+  restart.json              # {"ep": {t, step, mesh, physics_hash, functions, state_names, solver}}: the latest complete checkpoint, the mesh group of restart.h5 holding it, and a hash of the run's physics (beat <= 0.7.2 wrote these keys at the top level, beat <= 0.17 no mesh; still read)
   performance.json          # timing summary (only with output.performance = true)
   post/                     # written by `beat post`, see below
 ```
@@ -512,6 +512,20 @@ by hand) is refused by default -- `beat` never silently deletes anything:
   backend refuses a second write at a stored timestamp, so the runner skips it. Likewise, a
   checkpoint skips the functions `restart.h5` already holds at its time, which a run killed
   partway through writing that checkpoint leaves behind.
+- A restart writes `results.h5` and `restart.h5` under a **mesh group of its own**: the first run
+  writes io4dolfinx's default group `mesh`, the k-th restart `mesh-<k>`, and `restart.json` names
+  the group holding its checkpoint. io4dolfinx stores a function's dofmap once per group and the
+  values of every write in the writer's own numbering of the mesh, and a restart builds the mesh
+  again -- partitioned and numbered differently on another number of ranks, and often on the
+  same number too. Appended to the first run's group, its values would be read back scrambled,
+  without an error. When the run **finishes**, `beat run` gathers every group of both files into
+  `mesh` (writing `results.merging.h5`/`restart.merging.h5` and then replacing the originals; the
+  values are only renumbered), so a finished run's files look like those of a run that was never
+  restarted. A run killed before it finishes -- by a wall time, say -- keeps several groups
+  until a later `--restart` finishes. `beat post` reads every group, as does
+  `beat.cli.runner.result_steps(folder, comm)`, which lists every saved time with the group
+  holding it; read `results.h5` yourself with `io4dolfinx.read_function(..., mesh_name=...)`
+  if it has more than one.
 
 ## Units
 
