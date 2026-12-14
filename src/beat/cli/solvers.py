@@ -3,7 +3,7 @@
 import importlib
 import logging
 import shutil
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from mpi4py import MPI
 
@@ -217,7 +217,7 @@ def build_ode(
     kind = solver.ode.type
     fun = cell.fun
     if isinstance(solver.ode, DolfinODE) and solver.ode.backend == "c":
-        fun = c_step(cell, solver.ode.threads, pde.mesh.comm)
+        fun = c_step(cell, solver.ode.threads, cast(MPI.Intracomm, pde.mesh.comm))
 
     if not multi:
         states, params = cell.init_states[0], cell.parameters[0]

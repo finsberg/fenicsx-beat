@@ -289,7 +289,9 @@ def _p1_values(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> np.nd
     fs = field.function.function_space
     try:
         element = fs.element.basix_element
-    except RuntimeError as e:  # a quadrature (or mixed) element has no Basix element
+    # a quadrature (or mixed) element has no Basix element: RuntimeError as documented, but
+    # dolfinx 0.12's binding raises ValueError
+    except (RuntimeError, ValueError) as e:
         raise ConfigError(
             f"cell.layers: field {name!r} must be a scalar P1 field; it is not a Lagrange field "
             f"({e})",
@@ -400,7 +402,7 @@ def _transmural_regions(cell: CellConfig, geo: CLIGeometry, V) -> Regions:
     return Regions(markers=markers, ids={n: i for i, n in enumerate(names)})
 
 
-def _warn_empty(regions: Regions, comm: MPI.Intracomm) -> None:
+def _warn_empty(regions: Regions, comm: MPI.Comm) -> None:
     """Log a warning naming the regions no node is in (they are still paced)."""
     assert regions.markers is not None
     n = regions.markers.function_space.dofmap.index_map.size_local
