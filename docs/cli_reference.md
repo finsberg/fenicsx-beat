@@ -182,7 +182,8 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 ### CalibrateConfig
 
 Conductivities tuned so that plane waves along and across the fibres travel at the
-target velocities on a slab of the mesh's mean edge length, with
+target velocities on a slab with the mesh's resolution (cubes as large as those of a
+structured mesh of the same mean edge length), with
 beat.conduction_velocity.calibrate_conductivities. The result is cached in
 `<output.folder>/calibration/`, keyed by everything it depends on.
 

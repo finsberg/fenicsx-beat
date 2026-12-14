@@ -277,12 +277,15 @@ needs it beside the keys above. A PETSc built without hypre is refused when the 
 On a coarse mesh the conduction velocity of the standard conductivities is wrong. With
 `ep.conductivity.calibrate`, `beat run` tunes the conductivities until a plane wave in a slab has
 the wanted velocities, with `beat.conduction_velocity.calibrate_conductivities`. The slab shares
-with the run the element size (the mesh's mean edge length), the time step, `C_m`, `chi`, the cell
+with the run the element size, the time step, `C_m`, `chi`, the cell
 model and its scheme. The rest is beat's default, not the run's: a 3-D slab of tetrahedra, Strang
 splitting with plain half-steps, the theta PDE at theta = 0.5 and a consistent mass matrix. A run
 that differs there (a lumped mass, Godunov splitting, another theta or PDE type, a 1-D or 2-D
 mesh) gets a warning naming each difference, since its velocities may then miss the targets.
 Merged Strang half-steps (the default with Strang) are second order too, and are not warned about.
+The slab is made of cubes cut into six tetrahedra, as large as the cubes (or squares) of a
+structured mesh of the run's cell type with the run's mean edge length: about 0.78 times the mean
+edge length for tetrahedra, 0.88 times for triangles.
 
 ```toml
 [ep.conductivity]

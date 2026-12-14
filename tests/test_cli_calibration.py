@@ -16,7 +16,7 @@ import toml
 from cli_helpers import MITCHELL_SCHAEFFER_ODE, minimal_config_dict
 
 import beat.conduction_velocity as cv
-from beat.cli.calibration import calibrated_conductivities
+from beat.cli.calibration import calibrated_conductivities, cube_side
 from beat.cli.cellmodel import build_cell_model
 from beat.cli.config import ConfigError
 from beat.cli.geometry import build_geometry, mean_edge_length
@@ -117,6 +117,31 @@ def test_mean_edge_length():
     assert mean_edge_length(mesh, comm) == pytest.approx(square_edge_mean(4), rel=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("dim", "cell_type"),
+    [
+        (2, dolfinx.mesh.CellType.triangle),
+        (2, dolfinx.mesh.CellType.quadrilateral),
+        (3, dolfinx.mesh.CellType.tetrahedron),
+        (3, dolfinx.mesh.CellType.hexahedron),
+    ],
+)
+def test_the_slab_has_the_cubes_of_a_structured_mesh(dim, cell_type):
+    """The slab's cube side is the side of the cubes (squares) of a structured mesh with the
+    mesh's mean edge length, not the mean edge length (a tetrahedral mesh's is ~1.28 times its
+    cube side, so a slab of cubes that size would be coarser than the mesh)."""
+    from beat.geometry import get_2D_slab_mesh, get_3D_slab_mesh
+
+    comm = MPI.COMM_WORLD
+    h = 0.25
+    if dim == 2:
+        mesh = get_2D_slab_mesh(comm, dx=h, Lx=20.0, Ly=7.0, cell_type=cell_type)
+    else:
+        mesh = get_3D_slab_mesh(comm, dx=h, Lx=20.0, Ly=7.0, Lz=3.0, cell_type=cell_type)
+    # the boundary's cells have fewer diagonals than the lattice, so slightly finer
+    assert cube_side(mean_edge_length(mesh, comm), cell_type) == pytest.approx(h, rel=0.01)
+
+
 def test_calibration_is_cached(shared, stub):
     comm = MPI.COMM_WORLD
     conf = write_cfg(shared / "a", geometry={"unit": "cm"})
@@ -135,9 +160,11 @@ def test_calibration_is_cached(shared, stub):
 
     if comm.rank == 0:
         (call,) = stub.calls
-        # the mesh's mean edge length, in mm (the geometry is in cm)
-        # to the 12 significant digits of the cache key
-        assert call["dx"] == pytest.approx(10 * square_edge_mean(4), rel=1e-11)
+        # the side of the squares of a structured triangle mesh with the mesh's mean edge
+        # length, in mm (the geometry is in cm), to the 12 significant digits of the cache key
+        side = square_edge_mean(4) / ((2 + math.sqrt(2)) / 3)
+        assert call["dx"] == pytest.approx(10 * side, rel=1e-11)
+        assert call["dx"] == pytest.approx(2.5, rel=0.03)  # the unit square's 0.25 cm squares
         assert call["dt"] == pytest.approx(0.1)
         assert call["targets"][0].to("mm/ms").magnitude == pytest.approx(0.6)
         assert call["targets"][1].to("mm/ms").magnitude == pytest.approx(0.3)

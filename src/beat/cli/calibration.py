@@ -2,7 +2,7 @@
 
 The conductivities are scaled by :func:`beat.conduction_velocity.calibrate_conductivities` until
 plane waves along and across the fibres of a slab travel at the targets. The slab shares with the
-run its element size ``dx`` (the mesh's mean edge length), the time step ``dt``, ``C_m``, ``chi``,
+run its element size ``dx`` (see :func:`cube_side`), the time step ``dt``, ``C_m``, ``chi``,
 the cell model and its scheme (the numpy step). The rest is beat's default, whatever the run
 uses: a 3-D slab of tetrahedra, Strang splitting with plain (not merged) half-steps, the theta
 PDE at theta = 0.5 and a consistent mass matrix. A run that differs from it there (another PDE
@@ -26,6 +26,7 @@ from typing import Any
 
 from mpi4py import MPI
 
+import dolfinx
 import numpy as np
 from pint import Quantity
 
@@ -39,6 +40,33 @@ logger = logging.getLogger(__name__)
 #: The folder (under the cache directory, the output folder) of the cached calibrations
 FOLDER = "calibration"
 KEYS = ("g_il", "g_it", "g_el", "g_et")
+
+#: The mean edge length of a structured mesh of each cell type over the side of its cubes
+#: (squares), in the limit of many cells: a cube cut into six tetrahedra has 3 sides, 3 face
+#: diagonals and 1 body diagonal of its own, a square cut into two triangles 2 sides and 1
+#: diagonal.
+EDGE_PER_SIDE = {
+    dolfinx.mesh.CellType.interval: 1.0,
+    dolfinx.mesh.CellType.triangle: (2 + np.sqrt(2)) / 3,
+    dolfinx.mesh.CellType.quadrilateral: 1.0,
+    dolfinx.mesh.CellType.tetrahedron: (3 + 3 * np.sqrt(2) + np.sqrt(3)) / 7,
+    dolfinx.mesh.CellType.hexahedron: 1.0,
+}
+
+
+def cube_side(mean_edge: float, cell_type: dolfinx.mesh.CellType) -> float:
+    """The side of the cubes of the calibration's slab for a mesh of ``cell_type`` cells with
+    the mean edge length ``mean_edge``: the side of the cubes (squares) of a structured mesh of
+    such cells with that mean edge length.
+
+    :func:`beat.conduction_velocity.measure_conduction_velocity` builds its slab of cubes of
+    side ``dx``, each cut into six tetrahedra, whose edges are on average about 1.28 ``dx``
+    long: a slab of cubes of the mean edge length would be coarser than the mesh, conduct
+    slower and give too high conductivities.
+    """
+    if cell_type not in EDGE_PER_SIDE:
+        raise ConfigError(f"ep.conductivity.calibrate does not support {cell_type.name} cells")
+    return mean_edge / EDGE_PER_SIDE[cell_type]
 
 
 def _key(conf: Config, cell: CellModel, dx_mm: float) -> dict[str, Any]:
@@ -172,12 +200,14 @@ def calibrated_conductivities(
     """The conductivities ``g_il``, ``g_it``, ``g_el``, ``g_et`` of ``[ep.conductivity]
     calibrate``, from ``<cache_dir>/calibration/`` when they are cached.
 
-    Collective: the mesh's mean edge length is taken on every rank, the calibration (or the
+    The slab's cubes have the side :func:`cube_side` gives for the mesh. Collective: the mesh's
+    mean edge length is taken on every rank, the calibration (or the
     cache read) runs on rank 0 alone and its result, or its error, is broadcast, so that every
     rank returns the same values or raises together.
     """
     unit = mesh_unit(conf, geo)
-    dx_mm = float(ureg.Quantity(mean_edge_length(geo.mesh, comm), unit).to("mm").magnitude)
+    side = cube_side(mean_edge_length(geo.mesh, comm), geo.mesh.topology.cell_type)
+    dx_mm = float(ureg.Quantity(side, unit).to("mm").magnitude)
     differences = numerics_differences(conf, geo.mesh.topology.dim)
     if differences and comm.rank == 0:
         logger.warning(
