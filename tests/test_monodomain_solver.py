@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import gc
 import logging
 import warnings
@@ -11,6 +12,28 @@ import pytest
 import ufl
 
 import beat
+
+
+@functools.cache
+def _unit_square(n: int) -> dolfinx.mesh.Mesh:
+    """The unit square with ``n`` x ``n`` cells, built once for the whole module.
+
+    Tests compare (or copy) ``x.array`` between solvers built by the helpers below, entry by
+    entry. That holds only on one mesh: in parallel two builds of a mesh can be partitioned and
+    numbered differently (dolfinx 0.12 with OpenMPI does so between calls).
+    """
+    return dolfinx.mesh.create_unit_square(
+        MPI.COMM_WORLD,
+        n,
+        n,
+        dolfinx.cpp.mesh.CellType.triangle,
+    )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _free_shared_meshes():
+    yield
+    _unit_square.cache_clear()
 
 
 def v_exact_func(x, t):
@@ -310,8 +333,7 @@ def _strang_mms_final_v(module, scheme, splitting, dt, N=16, M=0.01, T=1.0, merg
     s solves ds/dt = v - s exactly; the stimulus closes the v equation
     dv/dt = M lap v + I_s - v - s.
     """
-    comm = MPI.COMM_WORLD
-    mesh = dolfinx.mesh.create_unit_square(comm, N, N, dolfinx.cpp.mesh.CellType.triangle)
+    mesh = _unit_square(N)  # one mesh for the reference and every dt (see _unit_square)
     time = dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(0.0))
     x = ufl.SpatialCoordinate(mesh)
     phi = ufl.cos(2 * ufl.pi * x[0]) * ufl.cos(2 * ufl.pi * x[1])
@@ -555,7 +577,7 @@ def build_restart_solver(
 ):
     """A splitting solver on the unit square. ``M`` is the conductivity, or a callable that
     builds it from the mesh (for a conductivity holding a Constant on that mesh)."""
-    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8, dolfinx.cpp.mesh.CellType.triangle)
+    mesh = _unit_square(8)  # solvers a test compares share it (see _unit_square)
     time = dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(0.0))
     x = ufl.SpatialCoordinate(mesh)
     pde = beat.MonodomainModel(time=time, mesh=mesh, M=M(mesh) if callable(M) else M)
@@ -987,7 +1009,7 @@ ODE_ONLY_DT = 0.125  # a power of two, so t1 - t0 == dt exactly
 
 def build_ode_only(splitting="godunov", monitor=None, merge_half_steps=False):
     """A pde=None solver over a 2-state forward-Euler ODE on P1, and its initial states"""
-    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8, dolfinx.cpp.mesh.CellType.triangle)
+    mesh = _unit_square(8)  # solvers a test compares share it (see _unit_square)
     V = dolfinx.fem.functionspace(mesh, ("P", 1))
     x = V.tabulate_dof_coordinates()
     init_states = np.zeros((2, x.shape[0]))

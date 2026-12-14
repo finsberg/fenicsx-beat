@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import gc
 import logging
 
@@ -327,9 +328,26 @@ def test_irksome_model_honours_a_bcs_factory():
     assert np.allclose(pde.state.x.array[dofs], 1.0)
 
 
+@functools.cache
+def _unit_square_8():
+    """The unit square that ``_irksome_model`` builds on, built once for the whole module.
+
+    Tests compare (or copy) ``x.array`` between objects built on it, entry by entry. That holds
+    only on one mesh: in parallel two builds of a mesh can be partitioned and numbered
+    differently (dolfinx 0.12 with OpenMPI does so between calls).
+    """
+    return dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _free_shared_meshes():
+    yield
+    _unit_square_8.cache_clear()
+
+
 def _irksome_model(c_value):
     """A 1-stage Radau IIA model with conductivity ``c * I``, and its Constant ``c``."""
-    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8)
+    mesh = _unit_square_8()
     c = dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(c_value))
     model = IrksomeMonodomainModel(
         time=dolfinx.fem.Constant(mesh, 0.0),

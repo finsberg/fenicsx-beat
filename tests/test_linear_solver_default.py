@@ -52,12 +52,15 @@ def test_lu_stays_where_cg_does_not_apply():
         assert Model.default_parameters()["petsc_options"] == LU, Model
 
 
-def slab_activation_times(params, comm=MPI.COMM_WORLD, dt=0.05, t_max=40.0):
+def slab_activation_times(params, comm=MPI.COMM_WORLD, dt=0.05, t_max=40.0, domain=None):
     """Activation times of a plane wave along a slab, and whether every node activated.
 
     The wave reaches the far end at about 33.1 ms (about 0.12 mm/ms), so ``t_max`` is 40 ms.
+    Pass ``domain`` (the slab) to compare two runs node by node: in parallel two builds of the
+    slab can be partitioned and numbered differently (dolfinx 0.12 with OpenMPI).
     """
-    domain = get_3D_slab_mesh(comm, 0.25, 5.0, 0.5, 0.5)
+    if domain is None:
+        domain = get_3D_slab_mesh(comm, 0.25, 5.0, 0.5, 0.5)
     conductivities = beat.conductivities.default_conductivities("Bishop")
     f0 = dolfinx.fem.Constant(domain, np.array([1.0, 0.0, 0.0]))
     M = define_conductivity_tensor(f0=f0, **conductivities)
@@ -118,8 +121,9 @@ def test_cg_amg_matches_lu_on_a_slab():
     7.1e-7 ms on 2 ranks (2026-12-08).
     """
     comm = MPI.COMM_WORLD
-    t_default, done_default = slab_activation_times(None, comm=comm)
-    t_lu, done_lu = slab_activation_times({"petsc_options": LU}, comm=comm)
+    slab = get_3D_slab_mesh(comm, 0.25, 5.0, 0.5, 0.5)  # one numbering for both runs
+    t_default, done_default = slab_activation_times(None, comm=comm, domain=slab)
+    t_lu, done_lu = slab_activation_times({"petsc_options": LU}, comm=comm, domain=slab)
     assert done_default and done_lu
     assert np.array_equal(np.isnan(t_default), np.isnan(t_lu))
     difference = comm.allreduce(float(np.max(np.abs(t_default - t_lu), initial=0.0)), op=MPI.MAX)

@@ -81,7 +81,7 @@ cli = [
     "toml",
     "cardiac-geometriesx>=0.24.0",
     "gotranx>=2.10.0",
-    "io4dolfinx[h5py]",
+    "io4dolfinx[h5py]>=2.3",  # mesh_name: a mesh group per build (beat.cli.runner)
 ]
 demos = [
    "cardiac-geometriesx>=0.24.0",
@@ -146,6 +146,7 @@ module = [
     "scipy.*",
     "numba.*",
     "scifem.*",
+    "h5py.*",
     "irksome.*",
     "dolfinx_external_operator.*",
     "docutils.*",

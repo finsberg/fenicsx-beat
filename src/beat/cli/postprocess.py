@@ -31,7 +31,7 @@ from .runner import (
     RESULTS,
     _on_rank0,
     read_restart_meta,
-    read_result_times,
+    result_steps,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,8 +77,8 @@ def _open_results(conf: Config, comm):
     """Load the geometry (via ``build_geometry``) and a ``v`` Function on *that same mesh
     object*, ready to be filled from the ``results.h5`` written by `beat run`.
 
-    ``results.h5`` is written with ``io4dolfinx.write_function_on_input_mesh``, which pairs with
-    a Function built directly on the mesh from ``build_geometry`` (rather than a freshly
+    ``results.h5`` is written with ``io4dolfinx.write_function(..., on_input_mesh=True)``, which
+    pairs with a Function built directly on the mesh from ``build_geometry`` (rather than a freshly
     ``read_mesh``'d one) - required so that ``v`` can be combined in one UFL form with M (built
     from that same geometry's fiber field) for the ECG recovery.
     """
@@ -89,10 +89,18 @@ def _open_results(conf: Config, comm):
     geo = build_geometry(conf.geometry, comm)
     V = dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1))
     v = dolfinx.fem.Function(V, name="v")
-    times = read_result_times(path, comm)  # unique + sorted (restart-safe)
+    steps = result_steps(conf.output.folder, comm)  # unique + sorted, over every mesh group
     post = conf.output.folder / "post"
     _on_rank0(comm, OSError, lambda: post.mkdir(parents=True, exist_ok=True))
-    return path, geo, v, times, post
+    return path, geo, v, steps, post
+
+
+#: The saved times and the mesh group of results.h5 holding each, from :func:`result_steps`.
+Steps = list[tuple[float, str]]
+
+
+def _read_v(path: Path, v: dolfinx.fem.Function, t: float, mesh: str) -> None:
+    io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND, mesh_name=mesh)
 
 
 def _ecg_setup(
@@ -286,15 +294,16 @@ def run_post(conf: Config, comm=MPI.COMM_WORLD) -> Path:
     and (if pyvista is installed) render PNG/GIF visualizations. Everything is written into
     ``post/``.
     """
-    path, geo, v, times, post = _open_results(conf, comm)
+    path, geo, v, steps, post = _open_results(conf, comm)
+    times = np.array([t for t, _ in steps])
     ecg = _ecg_setup(conf, geo, v)  # every [postprocess.ecg] refusal, before any time is read
 
     threshold = conf.postprocess.activation_threshold
     tact = dolfinx.fem.Function(v.function_space, name="activation_time")
     tact.x.array[:] = -1.0
     potentials: list[dict[str, float]] = []
-    for t in times:
-        io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND)
+    for t, mesh in steps:
+        _read_v(path, v, t, mesh)
         pending = tact.x.array < 0.0
         tact.x.array[pending & (v.x.array >= threshold)] = t
         if ecg is not None:
@@ -334,18 +343,18 @@ def run_post(conf: Config, comm=MPI.COMM_WORLD) -> Path:
         _write_ecg(potentials, system, names, times, post, comm)
 
     if conf.postprocess.vtx:
-        _convert_to_vtx(path, v, times, post, comm)
+        _convert_to_vtx(path, v, steps, post, comm)
 
-    _visualize(conf, v=v, tact=tact, path=path, times=times, post=post, comm=comm)
+    _visualize(conf, v=v, tact=tact, path=path, steps=steps, post=post, comm=comm)
 
     return activation_path
 
 
-def _convert_to_vtx(path: Path, v: dolfinx.fem.Function, times, post: Path, comm) -> None:
+def _convert_to_vtx(path: Path, v: dolfinx.fem.Function, steps: Steps, post: Path, comm) -> None:
     out = post / "v.bp"
     with dolfinx.io.VTXWriter(comm, out, [v], engine="BP4") as vtx:
-        for t in times:
-            io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND)
+        for t, mesh in steps:
+            _read_v(path, v, t, mesh)
             vtx.write(float(t))
     logger.info(f"VTX output for ParaView written to {out}")
 
@@ -377,7 +386,7 @@ def _visualize(
     v: dolfinx.fem.Function,
     tact: dolfinx.fem.Function,
     path: Path,
-    times,
+    steps: Steps,
     post: Path,
     comm,
 ) -> None:
@@ -419,7 +428,7 @@ def _visualize(
 
     pyvista.OFF_SCREEN = True
 
-    io4dolfinx.read_function(path, v, time=times[-1], name="v", backend=IO_BACKEND)
+    _read_v(path, v, *steps[-1])
 
     # Rank-0-only pyvista state (grid/plotter), threaded between the guarded steps below via
     # this dict rather than plain local variables/asserts - `ok` becoming False mid-way means
@@ -462,7 +471,7 @@ def _visualize(
     if not ok or not conf.postprocess.make_gif:
         return
 
-    io4dolfinx.read_function(path, v, time=times[0], name="v", backend=IO_BACKEND)
+    _read_v(path, v, *steps[0])
     gif_path = post / "voltage.gif"
 
     def start_gif() -> None:
@@ -482,10 +491,10 @@ def _visualize(
 
     ok = _rank0_guarded(comm, ok, "GIF setup", start_gif)
 
-    for t in times:
+    for t, mesh in steps:
         if not ok:
             break
-        io4dolfinx.read_function(path, v, time=t, name="v", backend=IO_BACKEND)
+        _read_v(path, v, t, mesh)
 
         def write_frame(t=t) -> None:
             state["grid"].point_data["v"] = v.x.array
