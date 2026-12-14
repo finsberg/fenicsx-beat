@@ -211,9 +211,11 @@ def run_benchmark(lump_mass: bool) -> tuple[dolfinx.fem.Function, float]:
         tracker.update((k + 1) * dt)
         if (k + 1) % steps_per_ms == 0:
             not_activated = comm.allreduce(int(np.isnan(tracker.t_a.x.array).sum()), op=MPI.SUM)
-            logger.info(f"t = {(k + 1) * dt:.0f} ms, {not_activated} nodes not activated yet")
             if not_activated == 0:
+                logger.info(f"t = {(k + 1) * dt:.0f} ms, every node has activated")
                 break
+            if (k + 1) % (10 * steps_per_ms) == 0:
+                logger.info(f"t = {(k + 1) * dt:.0f} ms, {not_activated} nodes not activated yet")
     return tracker.t_a, time.perf_counter() - t0
 
 
@@ -351,7 +353,7 @@ with dolfinx.io.VTXWriter(
 #   is coarsened (to about 35 ms at $\Delta x = 0.5$ mm), unlike every other code.
 #
 # The benchmark therefore does not have a single converged answer at $\Delta x = 0.1$ mm: the
-# consistent and the lumped codes still differ by 7–12 ms at $P_8$, 20–30 %.
+# consistent and the lumped codes still differ by 7–12 ms at $P_8$, about 20–30 %.
 
 #
 # ```{bibliography}
