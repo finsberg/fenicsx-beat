@@ -1,4 +1,5 @@
 import ctypes
+import functools
 import threading
 from pathlib import Path
 
@@ -339,13 +340,32 @@ def test_target_signature_changes_key(cache_dir, monkeypatch):
     assert lib_a.library_path != lib_b.library_path
 
 
+@functools.cache
+def _unit_square(n):
+    """The unit square with ``n`` x ``n`` triangles, built once for the whole module.
+
+    Tests compare (or copy) ``x.array`` between objects built on it, entry by entry. That holds
+    only on one mesh: in parallel two builds of a mesh can be partitioned and numbered
+    differently (dolfinx 0.12 with OpenMPI does so between calls).
+    """
+    import dolfinx
+
+    return dolfinx.mesh.create_unit_square(comm, n, n, dolfinx.mesh.CellType.triangle)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _free_shared_meshes():
+    yield
+    _unit_square.cache_clear()
+
+
 def run_monodomain(fun, model, num_states):
     import dolfinx
     import ufl
 
     import beat
 
-    mesh = dolfinx.mesh.create_unit_square(comm, 10, 10, dolfinx.mesh.CellType.triangle)
+    mesh = _unit_square(10)  # the runs a test compares share it (see _unit_square)
     time = dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(0.0))
     tdim = mesh.topology.dim
     cells = dolfinx.mesh.locate_entities(
@@ -910,7 +930,7 @@ def _split_ode_solver(split_model, fun):
     import beat
 
     ep, model, _ = split_model
-    mesh = dolfinx.mesh.create_unit_square(comm, 8, 8)
+    mesh = _unit_square(8)  # the solvers a test compares share it (see _unit_square)
     V = dolfinx.fem.functionspace(mesh, ("P", 1))
     values = {"za": lambda x: np.sin(3 * x[0]) + x[1], "zb": lambda x: np.cos(2 * x[1]) - x[0]}
     missing = np.zeros((2, V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts))

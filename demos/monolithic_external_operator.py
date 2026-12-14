@@ -1,4 +1,18 @@
+# ---
+# jupyter:
+#   kernelspec:
+#     display_name: Python 3
+#     language: python
+#     name: python3
+# ---
+
 # # Monolithic implicit PDE+ODE coupling with dolfinx-external-operator
+#
+# ```{note}
+# The documentation build does not run this demo, so the page shows no output (the error plot below is precomputed):
+# `dolfinx-external-operator` does not support dolfinx 0.12 yet. To run it, use dolfinx 0.11 with
+# `python3 -m pip install "fenicsx-beat[external_operator]"`.
+# ```
 #
 # The [external-operator ODE demo](external_operator_gotranx.py) uses `beat.ExternalOperatorODESolver`
 # as a drop-in replacement for `beat.odesolver.DolfinODESolver` inside the *same* operator-splitting
@@ -472,7 +486,7 @@ ax.legend()
 ax.grid(True, which="both", alpha=0.3)
 fig.savefig("monolithic_external_operator_error.png")
 
-# ![_](monolithic_external_operator_error.png)
+# ![_](../docs/_static/monolithic_external_operator_error.png)
 #
 # At every timestep tested, removing the operator-splitting error reduces the total error — by roughly
 # 3-10x at these resolutions, though both schemes are still first order overall (backward Euler, and

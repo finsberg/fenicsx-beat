@@ -1,5 +1,7 @@
 """Mass lumping in the PDE models (the ``lump_mass`` parameter)."""
 
+import functools
+
 from mpi4py import MPI
 from petsc4py import PETSc
 
@@ -120,8 +122,25 @@ def test_consistent_mass_is_the_default():
     assert off_diagonal > 0.1 * diagonal
 
 
+@functools.cache
+def _unit_square_8():
+    """The unit square of ``stimulated_square``, built once for the whole module.
+
+    Tests compare (or copy) ``x.array`` between objects built on it, entry by entry. That holds
+    only on one mesh: in parallel two builds of a mesh can be partitioned and numbered
+    differently (dolfinx 0.12 with OpenMPI does so between calls).
+    """
+    return dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _free_shared_meshes():
+    yield
+    _unit_square_8.cache_clear()
+
+
 def stimulated_square():
-    mesh = dolfinx.mesh.create_unit_square(MPI.COMM_WORLD, 8, 8)
+    mesh = _unit_square_8()
     time = dolfinx.fem.Constant(mesh, 0.0)
     x = ufl.SpatialCoordinate(mesh)
     # Smooth: a discontinuous stimulus is integrated differently by the two right-hand side paths

@@ -6,21 +6,36 @@ Output folder layout (``conf.output.folder``)::
     run.json               run metadata (versions, ranks, status: running/finished/failed)
     results.h5             io4dolfinx: ``v`` (+ ``output.fields``) every ``output.save_every``
     restart.h5             io4dolfinx: ``v`` and every ODE state (``state_<name>``)
-    restart.json           the latest checkpoint, under the key ``"ep"``: t, step, physics hash, ...
+    restart.json           the latest checkpoint, under the key ``"ep"``: t, step, mesh (the
+                           mesh group of restart.h5 holding it), physics hash, ...
     output.log             log file (``output_all_cpus.log`` too when running on >1 rank)
     performance.json       timing summary (only with ``output.performance = true``)
 
 Both files are HDF5, written and read with io4dolfinx's h5py backend (:data:`IO_BACKEND`),
 named in every call: io4dolfinx 2.0 changed its default from adios2 to h5py, and neither
-reads the other's files. The h5py backend refuses a function written at a timestamp it already
-holds. So a restarted run never writes a ``results.h5`` timestamp ``<=`` the last one already
-there, and a checkpoint skips the functions ``restart.h5`` already holds at its time.
+reads the other's files.
+
+Each build of the mesh writes under a mesh group of its own (see :func:`mesh_name`): a fresh run
+under io4dolfinx's default, :data:`MESH`, the k-th restart under ``mesh-<k>``. io4dolfinx stores
+a function's dofmap (and the mesh's cell permutations) once per mesh group, with its first write,
+and the values of every write in the writer's own dof numbering. A restart builds the mesh
+again, and that build can be partitioned and numbered differently (on another number of ranks
+always, on the same number often), so its values appended under the first build's group would
+be read back through the old dofmap: scrambled, without an error. Readers go through
+:func:`result_steps`, and a restart reads the mesh group ``restart.json`` names. A run that
+finishes gathers every group of both files into one, :data:`MESH` (:func:`merge_meshes`), so a
+finished run's files look like those of a run that was never restarted.
+
+The h5py backend refuses a function written at a timestamp it already holds. So a restarted run
+never writes a result at a time ``<=`` the last one already saved, and a checkpoint skips the
+functions its mesh group already holds at its time.
 """
 
 import datetime
 import json
 import logging
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,14 +45,18 @@ from typing import Any, Callable
 from mpi4py import MPI
 
 import dolfinx
+import h5py
 import io4dolfinx
 import numpy as np
 
 from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
-from .cellmodel import CellModel, build_cell_model, build_region_markers, state_index
+from .calibration import FOLDER as CALIBRATION_FOLDER
+from .calibration import conductivities as resolve_conductivities
+from .cellmodel import CellModel, build_cell_model, build_regions, state_index
 from .config import Config, ConfigError, config_warnings, ms
-from .geometry import CLIGeometry, build_conductivity, build_geometry
+from .fields import lookup_field
+from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
 from .overrides import dump_config, legacy_defaults_hint, physics_hash
 from .solvers import build_ode, build_pde, check_backends_available, ode_space
@@ -48,6 +67,8 @@ logger = logging.getLogger(__name__)
 #: The io4dolfinx backend of results.h5 and restart.h5.
 IO_BACKEND = "h5py"
 RESULTS = "results.h5"
+#: The attributes of ``results.h5`` holding the calibrated conductivities (S/m)
+CONDUCTIVITY_ATTRIBUTES = "conductivity"
 RESTART = "restart.h5"
 RESTART_META = "restart.json"
 #: Key of beat's entry in restart.json, as pulse's is ``"mechanics"``, so that one driver can
@@ -55,6 +76,8 @@ RESTART_META = "restart.json"
 NAMESPACE = "ep"
 RUN_META = "run.json"
 PERFORMANCE = "performance.json"
+#: io4dolfinx's name for a mesh written without one: the mesh group a fresh run writes.
+MESH = "mesh"
 
 
 class SolverFailure(RuntimeError):
@@ -72,6 +95,10 @@ class Simulation:
     cell: CellModel
     stimuli: StimulusSet
     V_ode: Any
+    #: ``g_il``, ``g_it``, ``g_el``, ``g_et`` the PDE was built with
+    conductivities: dict[str, Any] | None = None
+    #: The mesh group of results.h5 and restart.h5 this build writes (see :func:`mesh_name`).
+    mesh: str = MESH
 
 
 # Everything beat itself writes into an output folder (``beat run``: results, restarts,
@@ -83,16 +110,18 @@ _ARTIFACT_NAMES = (
     RESTART,
     RESTART_META,
     RUN_META,
+    f"{Path(RESULTS).stem}.merging.h5",  # merge_meshes' temporary files, if one was killed
+    f"{Path(RESTART).stem}.merging.h5",
     "config.resolved.toml",
     PERFORMANCE,
     "output.log",
     "output_all_cpus.log",
     "post",
 )
-# The content-hashed cell-model caches (``cell_model_<hash>.py``, ``init_states/``) are beat's
-# too but are *kept* by --overwrite: they are always valid for their hash, and they are built
-# (as part of validating the config) before the old results are wiped.
-_CACHE_NAMES = ("init_states",)
+# The content-hashed caches (``cell_model_<hash>.py``, ``init_states/``, ``calibration/``) are
+# beat's too but are *kept* by --overwrite: they are always valid for their hash, and they are
+# built (as part of validating the config) before the old results are wiped.
+_CACHE_NAMES = ("init_states", CALIBRATION_FOLDER)
 _CACHE_GLOBS = ("cell_model_*.py",)
 
 
@@ -149,16 +178,78 @@ def read_restart_meta(folder: Path) -> dict[str, Any]:
     return data
 
 
-def read_result_times(path: Path, comm, name: str = "v") -> np.ndarray:
-    """Sorted, unique timestamps of ``name`` in the io4dolfinx file ``path``."""
-    return np.unique(_stored_times(path, comm, name))
+_MESH_GROUP = re.compile(rf"^{MESH}(-[1-9][0-9]*)?$")
 
 
-def _stored_times(path: Path, comm, name: str) -> np.ndarray:
-    """Every timestamp of ``name`` in the io4dolfinx file ``path``, as stored.
+def mesh_name(index: int) -> str:
+    """The mesh group the ``index``-th restart writes; 0, a fresh run, writes :data:`MESH`.
 
-    None if the file does not hold ``name``: the h5py backend raises ``KeyError`` for a name it
-    never wrote, where adios2 returned no timestamps. Any other failure propagates.
+    See the module docstring for why a restart never appends to an earlier build's group.
+    """
+    return MESH if index == 0 else f"{MESH}-{index}"
+
+
+def _mesh_index(name: str) -> int:
+    return 0 if name == MESH else int(name.removeprefix(f"{MESH}-"))
+
+
+def mesh_names(path: Path, comm) -> list[str]:
+    """The mesh groups (:func:`mesh_name`) of the io4dolfinx file ``path``, in the order they
+    were written, as rank 0 sees them; none if there is no such file.
+
+    io4dolfinx has no call that lists them, so they are read from the file's top-level groups,
+    which its h5py backend names after the meshes.
+    """
+
+    def local() -> list[str]:
+        if not path.exists():
+            return []
+        with h5py.File(path, "r") as f:
+            names = [name for name in f.keys() if _MESH_GROUP.match(name)]
+        return sorted(names, key=_mesh_index)
+
+    result: tuple[list[str], str | None] = ([], None)
+    if comm.rank == 0:
+        try:
+            result = (local(), None)
+        except Exception as e:  # noqa: BLE001 - raised on every rank below
+            result = ([], f"Cannot read the meshes in {path}: {e!r}")
+    names, error = comm.bcast(result, root=0)
+    if error is not None:
+        raise OSError(error)
+    return names
+
+
+def _next_mesh_index(folder: Path, comm) -> int:
+    """The index (:func:`mesh_name`) a restart in ``folder`` writes under: one past every mesh
+    group already in results.h5 and restart.h5. A restart killed before writing anything leaves
+    no group, and the next one reuses its index."""
+    used = [_mesh_index(m) for f in (RESULTS, RESTART) for m in mesh_names(folder / f, comm)]
+    return max(used, default=-1) + 1
+
+
+def result_steps(folder: Path, comm, name: str = "v") -> list[tuple[float, str]]:
+    """Every saved time of ``name`` in the output ``folder``'s results.h5, sorted, each with the
+    mesh group holding it (a later group wins, should two hold the same time)."""
+    path = folder / RESULTS
+    steps: dict[float, str] = {}
+    for mesh in mesh_names(path, comm):
+        for t in np.unique(stored_times(path, comm, name, mesh)):
+            steps[float(t)] = mesh
+    return sorted(steps.items())
+
+
+def read_result_times(folder: Path, comm, name: str = "v") -> np.ndarray:
+    """Sorted, unique saved times of ``name`` in the output ``folder``, over every mesh group."""
+    return np.array([t for t, _ in result_steps(folder, comm, name)], dtype=float)
+
+
+def stored_times(path: Path, comm, name: str, mesh: str = MESH) -> np.ndarray:
+    """Every timestamp of ``name`` under the mesh group ``mesh`` of the io4dolfinx file
+    ``path``, as stored.
+
+    Empty if that group does not hold ``name``: the h5py backend raises ``KeyError`` for a name
+    (or mesh) it never wrote, where adios2 returned no timestamps. Any other failure propagates.
     """
     try:
         times = io4dolfinx.read_timestamps(
@@ -166,10 +257,74 @@ def _stored_times(path: Path, comm, name: str) -> np.ndarray:
             comm=comm,
             function_name=name,
             backend=IO_BACKEND,
+            mesh_name=mesh,
         )
     except KeyError:
         return np.zeros(0)
     return np.asarray(times, dtype=float)
+
+
+def merging_path(path: Path) -> Path:
+    """The temporary file :func:`merge_meshes` writes before it replaces ``path``."""
+    return path.with_name(f"{path.stem}.merging.h5")
+
+
+def merge_meshes(
+    path: Path,
+    comm,
+    function: Callable[[str], dolfinx.fem.Function],
+) -> bool:
+    """Gather every mesh group of the io4dolfinx file ``path`` into one, :data:`MESH`.
+
+    ``function(name)`` gives a Function on the current build of the mesh to read ``name`` into.
+    Every stored time of every function is read through the group that wrote it (a later group
+    wins a time two hold) and written, in this build's numbering, to :func:`merging_path`,
+    which then replaces ``path``. The values are only renumbered, so they stay bit for bit the
+    same. A merge killed partway leaves ``path`` as it was. Returns whether ``path`` had more
+    than one group to merge.
+    """
+    meshes = mesh_names(path, comm)
+    if len(meshes) <= 1:
+        return False
+    tmp = merging_path(path)
+    _on_rank0(comm, OSError, lambda: tmp.unlink(missing_ok=True))
+    names = sorted(
+        {
+            name
+            for mesh in meshes
+            for name in io4dolfinx.read_function_names(
+                path,
+                comm,
+                backend=IO_BACKEND,
+                mesh_name=mesh,
+            )
+        },
+    )
+    for name in names:
+        steps: dict[float, str] = {}
+        for mesh in meshes:
+            for t in np.unique(stored_times(path, comm, name, mesh)):
+                steps[float(t)] = mesh
+        f = function(name)
+        for t, mesh in sorted(steps.items()):
+            io4dolfinx.read_function(
+                path,
+                f,
+                time=t,
+                name=name,
+                backend=IO_BACKEND,
+                mesh_name=mesh,
+            )
+            io4dolfinx.write_function(
+                tmp,
+                f,
+                time=t,
+                name=name,
+                backend=IO_BACKEND,
+                on_input_mesh=True,
+            )
+    _on_rank0(comm, OSError, lambda: os.replace(tmp, path))
+    return True
 
 
 def _output_decision(conf: Config, restart: bool, overwrite: bool) -> tuple[str, str]:
@@ -255,27 +410,43 @@ def prepare_output(conf: Config, restart: bool, overwrite: bool, comm) -> None:
     apply_output(conf, decide_output(conf, restart, overwrite, comm), comm)
 
 
-def build_simulation(conf: Config, comm=MPI.COMM_WORLD, monitor=None) -> Simulation:
+def build_simulation(
+    conf: Config,
+    comm=MPI.COMM_WORLD,
+    monitor=None,
+    *,
+    prepare: bool = True,
+) -> Simulation:
     """Build every model/solver the run needs.
+
+    ``prepare=False`` refuses a ``type = "file"`` geometry whose file is missing or older than
+    its recipe, instead of building it.
 
     ``check_backends_available`` must run before *any* UFL form is processed: Irksome has to be
     imported before UFL forms are built (import-order requirement), and a missing optional
     backend should surface as a ConfigError before any expensive set-up.
     """
-    check_backends_available(conf.solver)
-    cell = build_cell_model(conf.cell, conf.output.folder, comm)
+    check_backends_available(conf.solver, comm)
+    # The geometry first: the cell model's caches go into the output folder, which a run that
+    # `--no-prepare` refuses must not create.
+    geo = build_geometry(conf.geometry, comm, prepare=prepare)
+    V_ode = ode_space(geo.mesh)
+    layers = conf.cell.layers
+    field = None
+    if layers is not None and layers.source == "field":
+        field = lookup_field(layers.field, conf, geo, comm)
+    regions = build_regions(conf.cell, geo, V_ode, field)
+    cell = build_cell_model(conf.cell, conf.output.folder, comm, region_ids=regions.ids)
     for name in conf.output.fields:
         state_index(cell, name)
-    geo = build_geometry(conf.geometry, comm)
-    unit = conf.geometry.unit
+    unit = mesh_unit(conf, geo)
     time = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(0.0))
     stimuli = build_stimuli(conf.stimulus, geo, conf.ep, time, unit, conf.solver.t_end_ms())
-    M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
+    g = resolve_conductivities(conf, geo, comm, cell)
+    M = build_conductivity(conf.ep, geo, conf.geometry.fibers, g)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
     pde: Any = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
-    V_ode = ode_space(geo.mesh)
-    markers = build_region_markers(conf.cell, geo, V_ode)
-    ode = build_ode(conf.solver, cell, markers, pde, time, monitor=monitor)
+    ode = build_ode(conf.solver, cell, regions.markers, pde, time, monitor=monitor)
     # SolverConfig's validator always resolves merge_half_steps to a bool
     assert conf.solver.merge_half_steps is not None
     solver = SplittingSolver(
@@ -285,34 +456,39 @@ def build_simulation(conf: Config, comm=MPI.COMM_WORLD, monitor=None) -> Simulat
         merge_half_steps=conf.solver.merge_half_steps,
         monitor=monitor or NullMonitor(),
     )
-    return Simulation(conf, geo, time, pde, ode, solver, cell, stimuli, V_ode)
+    return Simulation(conf, geo, time, pde, ode, solver, cell, stimuli, V_ode, g)
+
+
+def _write(sim: Simulation, path: Path, f: dolfinx.fem.Function, t: float, name: str) -> None:
+    """Write ``f`` at ``t`` to ``path``, under this build's mesh group (see :func:`mesh_name`)."""
+    io4dolfinx.write_function(
+        path,
+        f,
+        time=t,
+        name=name,
+        backend=IO_BACKEND,
+        mesh_name=sim.mesh,
+        on_input_mesh=True,
+    )
 
 
 def _save_results(sim: Simulation, t: float) -> None:
     path = sim.conf.output.folder / RESULTS
-    io4dolfinx.write_function_on_input_mesh(
-        path,
-        sim.pde.state,
-        time=t,
-        name="v",
-        backend=IO_BACKEND,
-    )
+    _write(sim, path, sim.pde.state, t, "v")
     if sim.conf.output.fields:
         funcs = sim.ode.states_to_dolfin(sim.cell.state_names)
         for name in sim.conf.output.fields:
-            f = funcs[sim.cell.state_names.index(name)]
-            io4dolfinx.write_function_on_input_mesh(path, f, time=t, name=name, backend=IO_BACKEND)
+            _write(sim, path, funcs[sim.cell.state_names.index(name)], t, name)
 
 
 def _write_restart(sim: Simulation, t: float, step: int, write_data: bool = True) -> None:
-    """Write a checkpoint at ``t`` and point restart.json at it.
+    """Write a checkpoint at ``t`` under this build's mesh group of restart.h5 and point
+    restart.json at it.
 
-    ``write_data=False`` only updates restart.json: used when restart.h5 already holds a
-    complete checkpoint at ``t`` (a run killed between writing restart.h5 and restart.json, then
-    restarted from the earlier checkpoint). A run killed partway through writing restart.h5 left
-    some of the functions at ``t``: those are skipped, since io4dolfinx's h5py backend refuses a
-    second write at a stored timestamp. Either way the stored data is the same state, recomputed
-    from the same checkpoint with the same physics.
+    ``write_data=False`` only updates restart.json: used when that group already holds a
+    complete checkpoint at ``t``. The functions it already holds at ``t`` are skipped, since
+    io4dolfinx's h5py backend refuses a second write at a stored timestamp. Either way the
+    stored data is the same state.
     """
     folder = sim.conf.output.folder
     functions = sim.solver.restart_functions(sim.cell.state_names)
@@ -321,10 +497,10 @@ def _write_restart(sim: Simulation, t: float, step: int, write_data: bool = True
         comm = sim.geo.mesh.comm
         tol = 1e-9 * ms(sim.conf.solver.dt)
         for name, f in functions:
-            stored = _stored_times(path, comm, name) if path.exists() else np.zeros(0)
+            stored = stored_times(path, comm, name, sim.mesh) if path.exists() else np.zeros(0)
             if np.any(np.abs(stored - t) < tol):
                 continue
-            io4dolfinx.write_function_on_input_mesh(path, f, time=t, name=name, backend=IO_BACKEND)
+            _write(sim, path, f, t, name)
     # restart.json is written last (atomically): it only ever points at a complete checkpoint.
     _write_json(
         folder / RESTART_META,
@@ -332,6 +508,7 @@ def _write_restart(sim: Simulation, t: float, step: int, write_data: bool = True
             NAMESPACE: {
                 "t": t,
                 "step": step,
+                "mesh": sim.mesh,
                 "physics_hash": physics_hash(sim.conf),
                 "functions": [name for name, _ in functions],
                 "state_names": sim.cell.state_names,
@@ -360,31 +537,69 @@ def _load_restart(sim: Simulation) -> tuple[int, float, np.ndarray]:
             f"model's {sim.cell.state_names}",
         )
     t = float(meta["t"])
+    path = folder / RESTART
+    tol = 1e-9 * ms(sim.conf.solver.dt)
     # restart.h5 may hold several checkpoints (checkpoint_every); pick the one restart.json
     # names by its exact stored timestamp (avoids float-equality surprises), but refuse to
     # silently fall back to a *different* checkpoint. Every rank reads the same file, so every
-    # rank raises together.
-    stored = _stored_times(folder / RESTART, comm, "v")
-    tol = 1e-9 * ms(sim.conf.solver.dt)
+    # rank raises together. beat <= 0.17 did not name the mesh group: it wrote only MESH.
+    mesh = meta.get("mesh", MESH)
+    stored = stored_times(path, comm, "v", mesh)
+    if stored.size == 0 and mesh != MESH:
+        # A run killed between merging restart.h5 (merge_meshes) and rewriting restart.json:
+        # the checkpoint is in MESH now.
+        mesh, stored = MESH, stored_times(path, comm, "v", MESH)
     if stored.size == 0 or np.min(np.abs(stored - t)) >= tol:
         raise ConfigError(
-            f"Cannot restart: {folder / RESTART} has no checkpoint at t={t} ms named by "
+            f"Cannot restart: {path} has no checkpoint at t={t} ms named by "
             f"{folder / RESTART_META} (stored: {sorted(set(stored.tolist()))})",
         )
     t_file = float(stored[np.argmin(np.abs(stored - t))])
     functions = sim.solver.restart_functions(sim.cell.state_names)
     for name, f in functions:
-        io4dolfinx.read_function(folder / RESTART, f, time=t_file, name=name, backend=IO_BACKEND)
+        io4dolfinx.read_function(
+            path,
+            f,
+            time=t_file,
+            name=name,
+            backend=IO_BACKEND,
+            mesh_name=mesh,
+        )
         f.x.scatter_forward()
     sim.solver.load_restart(functions, meta.get("solver"))
     logger.info(f"Restarting from t={t} ms (step {meta['step']})")
-    # Checkpoint times whose data is *complete* in restart.h5 (a kill mid-checkpoint can leave
-    # ``v`` written but not every state): only these may be reused instead of rewritten.
-    complete = stored
-    for name in sim.cell.state_names:
-        times = _stored_times(folder / RESTART, comm, f"state_{name}")
-        complete = complete[[bool(np.any(np.abs(times - c) < tol)) for c in complete]]
-    return int(meta["step"]), t, complete
+    # This build may number the mesh differently from the one that wrote the files: write
+    # under a new mesh group, which holds no checkpoint yet.
+    sim.mesh = mesh_name(_next_mesh_index(folder, comm))
+    return int(meta["step"]), t, np.zeros(0)
+
+
+def _merge_outputs(sim: Simulation) -> None:
+    """Gather results.h5 and restart.h5 into one mesh group each (see :func:`merge_meshes`)
+    and point restart.json at the merged checkpoint."""
+    folder = sim.conf.output.folder
+    comm = sim.geo.mesh.comm
+
+    def result(name: str) -> dolfinx.fem.Function:
+        # Everything but v in results.h5 is an ODE state (output.fields), on the ODE space.
+        space = sim.pde.state.function_space if name == "v" else sim.V_ode
+        return dolfinx.fem.Function(space)
+
+    spaces = {
+        name: f.function_space for name, f in sim.solver.restart_functions(sim.cell.state_names)
+    }
+
+    def checkpoint(name: str) -> dolfinx.fem.Function:
+        if name not in spaces:
+            raise SolverFailure(f"Cannot merge {folder / RESTART}: unexpected function {name!r}")
+        return dolfinx.fem.Function(spaces[name])
+
+    merge_meshes(folder / RESULTS, comm, result)
+    if merge_meshes(folder / RESTART, comm, checkpoint) and (folder / RESTART_META).exists():
+        meta = read_restart_meta(folder)
+        meta["mesh"] = MESH
+        _write_json(folder / RESTART_META, {NAMESPACE: meta}, comm)
+    sim.mesh = MESH
 
 
 def run(
@@ -392,8 +607,12 @@ def run(
     comm=MPI.COMM_WORLD,
     restart: bool = False,
     overwrite: bool = False,
+    prepare: bool = True,
 ) -> Path:
     """Run the simulation described by ``conf``; return the output folder.
+
+    ``prepare=False`` (``--no-prepare``) refuses a geometry file that is missing or stale with
+    respect to its recipe instead of building it.
 
     Raises :class:`ConfigError` (exit code 1) for configuration problems and
     :class:`SolverFailure` (exit code 2) for anything failing at runtime.
@@ -414,7 +633,7 @@ def run(
         logger.warning(warning)
     monitor = PerformanceMonitor(comm=comm) if conf.output.performance else None
     try:
-        sim = build_simulation(conf, comm, monitor=monitor)
+        sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare)
     except (ConfigError, SolverFailure):
         raise
     except Exception as e:
@@ -427,10 +646,44 @@ def run(
         remove_logfile_handlers()
 
 
+def _write_conductivities(path: Path, conductivities: dict[str, Any], comm) -> None:
+    """Write the calibrated conductivities (S/m) as the attributes of ``path``.
+
+    io4dolfinx's h5py backend opens the file "w" or "a" by whether each rank sees it, so whether
+    it exists is decided on rank 0: a missing file is created there alone.
+    """
+    values = {k: np.array([float(v.to("S/m").magnitude)]) for k, v in conductivities.items()}
+    exists = comm.bcast(path.exists() if comm.rank == 0 else None, root=0)
+    if exists:
+        io4dolfinx.write_attributes(path, comm, CONDUCTIVITY_ATTRIBUTES, values, backend=IO_BACKEND)
+        return
+    error: str | None = None
+    if comm.rank == 0:
+        try:
+            io4dolfinx.write_attributes(
+                path,
+                MPI.COMM_SELF,
+                CONDUCTIVITY_ATTRIBUTES,
+                values,
+                backend=IO_BACKEND,
+            )
+        except Exception as e:  # noqa: BLE001 - raised on every rank below
+            error = f"could not write the calibrated conductivities into {path}: {e}"
+    error = comm.bcast(error, root=0)
+    if error is not None:
+        raise OSError(error)
+
+
 def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
     conf = sim.conf
     folder = conf.output.folder
     _on_rank0(comm, OSError, lambda: dump_config(conf, folder / "config.resolved.toml"))
+
+    def remove_stale_merges() -> None:  # left by a run killed while merging (merge_meshes)
+        for name in (RESULTS, RESTART):
+            merging_path(folder / name).unlink(missing_ok=True)
+
+    _on_rank0(comm, OSError, remove_stale_merges)
     from .. import __version__
 
     record: dict[str, Any] = {
@@ -441,10 +694,19 @@ def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
         "restart": restart,
         "status": "running",
     }
+    calibrated = sim.conductivities if conf.ep.conductivity.calibrate is not None else None
+    if calibrated is not None:
+        # the calibrated conductivities (S/m), which the config does not hold, beside the
+        # results they produced, where `beat post` reads them
+        _write_conductivities(folder / RESULTS, calibrated, comm)
     _write_json(folder / RUN_META, record, comm)
 
     try:
         _time_loop(sim, restart)
+        _merge_outputs(sim)
+        if calibrated is not None:
+            # merge_meshes rewrites results.h5 with the functions alone
+            _write_conductivities(folder / RESULTS, calibrated, comm)
     except Exception as e:
         record["status"] = "failed"
         record["error"] = str(e) if isinstance(e, ConfigError) else repr(e)
@@ -459,7 +721,7 @@ def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
     if monitor is not None:
         monitor.display_summary()
         monitor.save_summary(folder / PERFORMANCE)
-    logger.info(f"Simulation finished. Results in {folder / RESULTS}")
+    logger.info(f"Simulation finished. Results in {folder}")
     return folder
 
 
@@ -475,9 +737,9 @@ def _time_loop(sim: Simulation, restart: bool) -> None:
     step0, last_saved, checkpoints = 0, -np.inf, np.zeros(0)
     if restart:
         step0, _, checkpoints = _load_restart(sim)
-        results = conf.output.folder / RESULTS
-        if results.exists():
-            last_saved = float(read_result_times(results, comm).max())
+        saved = result_steps(conf.output.folder, comm)
+        if saved:
+            last_saved = saved[-1][0]
         if step0 >= n_steps:
             logger.info("Nothing to do: the restart point is at or beyond the end time")
             return

@@ -363,26 +363,39 @@ def test_function_source_on_another_space_raises(space, message):
 
 
 def test_function_source_partition_independence():
-    """t0 = k*x on the face y = 0, which the partition cuts, so some source vertices are ghosts.
+    """t0 = k*(x + y + z) on a box face the partition cuts, so some source vertices are ghosts.
 
     Their ghost values are made stale and earlier than their owners' before the solve: the
-    solver must update them from the owners, or the result is off by about 100 ms.
+    solver must update them from the owners, or the result is off by about 100 ms. Which faces
+    a partition cuts depends on the platform (dolfinx 0.12 with OpenMPI), so the run on
+    ``COMM_WORLD`` picks the face with the most ghost vertices and the serial run reuses it.
     """
     k = 0.3
+    lengths = (10.0, 10.0, 6.0)
+    faces = [(axis, side) for axis in range(3) for side in (0.0, lengths[axis])]
 
-    def face(x):
-        return x[1] < 1e-9
+    def on(axis, side):
+        return lambda x: np.abs(x[axis] - side) < 1e-9
 
     results = []
+    face = None
     for comm in (MPI.COMM_WORLD, MPI.COMM_SELF):
-        mesh = box(comm, 0.5)
+        mesh = box(comm, 0.5, lengths)
         V = dolfinx.fem.functionspace(mesh, ("P", 1))
         t0 = dolfinx.fem.Function(V)
-        t0.interpolate(lambda x: k * x[0])
+        t0.interpolate(lambda x: k * (x[0] + x[1] + x[2]))
         n_owned = V.dofmap.index_map.size_local
-        if comm.size > 1:
-            ghosts = int((dolfinx.fem.locate_dofs_geometrical(V, face) >= n_owned).sum())
-            assert comm.allreduce(ghosts, op=MPI.SUM) > 0
+        if face is None:
+            ghosts = [
+                comm.allreduce(
+                    int((dolfinx.fem.locate_dofs_geometrical(V, on(*f)) >= n_owned).sum()),
+                    op=MPI.SUM,
+                )
+                for f in faces
+            ]
+            if comm.size > 1:
+                assert max(ghosts) > 0
+            face = on(*faces[int(np.argmax(ghosts))])
         t0.x.array[n_owned:] = -100.0
         t = solve_eikonal(mesh, speeds(mesh), fibers(mesh, 30.0), [Source(face, t0=t0)])
         results.append(gather_sorted(t))

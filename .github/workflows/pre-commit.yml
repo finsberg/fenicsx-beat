@@ -68,10 +68,10 @@ jobs:
           python3 -m pip install scifem --no-build-isolation
           python3 -m pip install .[dev,test]
 
-      # dolfinx-external-operator does not yet support nightly dolfinx, and `dev` pulls it
-      # in through `docs`. Install what the hooks need without it instead; mypy then treats
-      # `dolfinx_external_operator` as a missing import (see [tool.mypy] in pyproject.toml).
-      - name: Install package (without dolfinx-external-operator)
+      # Neither leg installs dolfinx-external-operator (it does not support dolfinx 0.12 yet, and
+      # `dev` no longer pulls it in): mypy treats `dolfinx_external_operator` as a missing import
+      # (see [tool.mypy] in pyproject.toml).
+      - name: Install package (nightly)
         if: ${{ matrix.container == 'ghcr.io/fenics/dolfinx/dolfinx:nightly' }}
         run: |
           python3 -m pip install scifem --no-build-isolation
