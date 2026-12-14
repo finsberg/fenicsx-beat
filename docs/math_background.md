@@ -246,7 +246,8 @@ Niederer slab is about five times larger with the lumped than with the consisten
 N-version benchmark
 {cite}`niederer2011verification` (Section 6) the two codes that did not lump were much closer to the
 converged activation times at coarse resolution, and with lumping "activation times increased
-substantially for coarser resolutions". It is available for P1 Lagrange (row-sum lumping of
+substantially for coarser resolutions". The [Niederer benchmark demo](../demos/niederer_benchmark.py)
+solves the benchmark both ways and tabulates the difference. It is available for P1 Lagrange (row-sum lumping of
 higher-degree elements gives zero or negative diagonal entries), also on curved (higher-order
 geometry) meshes, in `beat.MonodomainModel` and `beat.BidomainModel`; the Irksome PDE backend does
 not support it.

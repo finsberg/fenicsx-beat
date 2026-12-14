@@ -180,7 +180,7 @@ phi_e = record()["P_E"]
 |---|---|---|---|
 | `BaseMonitor` | timing interface threaded through `step()` | ABC | — |
 | `NullMonitor` | the default: records nothing | `BaseMonitor` | — |
-| `PerformanceMonitor` | timings and Krylov statistics, with a summary | `BaseMonitor` | [c_backend](../demos/c_backend.py), [niederer_benchmark](../demos/niederer_benchmark.py) |
+| `PerformanceMonitor` | timings and Krylov statistics, with a summary | `BaseMonitor` | [c_backend](../demos/c_backend.py) |
 | `NumbaWarning`, `PlottingWarning` | warnings from `beat.single_cell` (single-cell pacing to steady state) | `UserWarning` | — |
 
 The `beat` command-line interface (`beat.cli`) builds these same objects from a TOML file; see
