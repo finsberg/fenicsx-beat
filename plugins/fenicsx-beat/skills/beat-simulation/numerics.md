@@ -51,6 +51,9 @@ PETSc's default, 1e-5, is too loose.
   and on coarse meshes it delays activation (Niederer et al. 2011, Section 6).
 - **Stiff states** (a few very fast gates) → `cell.scheme = "hybrid_rush_larsen_2"` (second order) with
   `cell.stiff_states`; the first-order `hybrid_rush_larsen` triggers the Strang order warning.
+- **Cell step cost** → `solver.ode.backend = "c"` steps the cell model with beat's compiled C code
+  (needs a C compiler; agrees with numpy to round-off, not physics), and `solver.ode.threads` > 1
+  adds OpenMP threads (needs `backend = "c"`; same result for any count). Not with `cell.stiff_states`.
 - **First-order scheme with Strang** → the CLI warns: Strang is only second order with a second-order
   cell scheme and theta 0.5.
 
@@ -72,8 +75,9 @@ PETSc's default, 1e-5, is too loose.
 - Whole hearts in the demos: about 1 mm with conductivities calibrated for that mesh
   (`scripts/durrer_activation_full.py`), or 3 mm with calibration for a quick look (the Durrer demo).
 - Coarser meshes (0.5–1 mm and above): calibrate the conductivities so the wave has the wanted speed
-  on that mesh (`beat.conduction_velocity.calibrate_conductivities`), or use reaction-eikonal, which
-  is built for coarse meshes.
+  on that mesh (`beat.conduction_velocity.calibrate_conductivities`; in the CLI
+  `ep.conductivity.calibrate = { longitudinal = "0.6 mm/ms", transverse = "0.3 mm/ms" }`, cached
+  per mesh size), or use reaction-eikonal, which is built for coarse meshes.
 - Always check propagation in a smoke run, and say which mesh size the result is valid for.
 
 ## Conductivities and units

@@ -6,8 +6,8 @@
 # work (`parameter_schedule`, see the design doc's non-goals). This template instead uses a PDE
 # stimulus box with a fixed `period`/`num_pulses`-less pulse train that simply runs for the whole
 # simulation. As in demos/pvc.py, the demo's heterogeneous g_Kr/g_Ks region (right half of the
-# cable) is not reproducible via [cell.layers] on an `interval` geometry, so this template is
-# homogeneous. The demo also sets a raw scalar diffusion coefficient D=0.0005 cm**2/ms directly
+# cable) is not reproducible via [cell.layers] on the generated `interval` geometry, so this
+# template is homogeneous. The demo also sets a raw scalar diffusion coefficient D=0.0005 cm**2/ms directly
 # (not through chi/conductivities); harmonic_mean(a, a) = a / 2, so setting every sigma_* below to
 # the same value `a` reproduces D exactly (as in the pvc template; see its header comment). The
 # stimulus amplitude is a physical current density (chi-scaled), unlike the demo's raw, unscaled

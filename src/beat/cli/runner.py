@@ -51,9 +51,12 @@ import numpy as np
 
 from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
-from .cellmodel import CellModel, build_cell_model, build_region_markers, state_index
+from .calibration import FOLDER as CALIBRATION_FOLDER
+from .calibration import conductivities as resolve_conductivities
+from .cellmodel import CellModel, build_cell_model, build_regions, state_index
 from .config import Config, ConfigError, config_warnings, ms
-from .geometry import CLIGeometry, build_conductivity, build_geometry
+from .fields import lookup_field
+from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
 from .overrides import dump_config, legacy_defaults_hint, physics_hash
 from .solvers import build_ode, build_pde, check_backends_available, ode_space
@@ -64,6 +67,8 @@ logger = logging.getLogger(__name__)
 #: The io4dolfinx backend of results.h5 and restart.h5.
 IO_BACKEND = "h5py"
 RESULTS = "results.h5"
+#: The attributes of ``results.h5`` holding the calibrated conductivities (S/m)
+CONDUCTIVITY_ATTRIBUTES = "conductivity"
 RESTART = "restart.h5"
 RESTART_META = "restart.json"
 #: Key of beat's entry in restart.json, as pulse's is ``"mechanics"``, so that one driver can
@@ -90,6 +95,8 @@ class Simulation:
     cell: CellModel
     stimuli: StimulusSet
     V_ode: Any
+    #: ``g_il``, ``g_it``, ``g_el``, ``g_et`` the PDE was built with
+    conductivities: dict[str, Any] | None = None
     #: The mesh group of results.h5 and restart.h5 this build writes (see :func:`mesh_name`).
     mesh: str = MESH
 
@@ -111,10 +118,10 @@ _ARTIFACT_NAMES = (
     "output_all_cpus.log",
     "post",
 )
-# The content-hashed cell-model caches (``cell_model_<hash>.py``, ``init_states/``) are beat's
-# too but are *kept* by --overwrite: they are always valid for their hash, and they are built
-# (as part of validating the config) before the old results are wiped.
-_CACHE_NAMES = ("init_states",)
+# The content-hashed caches (``cell_model_<hash>.py``, ``init_states/``, ``calibration/``) are
+# beat's too but are *kept* by --overwrite: they are always valid for their hash, and they are
+# built (as part of validating the config) before the old results are wiped.
+_CACHE_NAMES = ("init_states", CALIBRATION_FOLDER)
 _CACHE_GLOBS = ("cell_model_*.py",)
 
 
@@ -403,27 +410,43 @@ def prepare_output(conf: Config, restart: bool, overwrite: bool, comm) -> None:
     apply_output(conf, decide_output(conf, restart, overwrite, comm), comm)
 
 
-def build_simulation(conf: Config, comm=MPI.COMM_WORLD, monitor=None) -> Simulation:
+def build_simulation(
+    conf: Config,
+    comm=MPI.COMM_WORLD,
+    monitor=None,
+    *,
+    prepare: bool = True,
+) -> Simulation:
     """Build every model/solver the run needs.
+
+    ``prepare=False`` refuses a ``type = "file"`` geometry whose file is missing or older than
+    its recipe, instead of building it.
 
     ``check_backends_available`` must run before *any* UFL form is processed: Irksome has to be
     imported before UFL forms are built (import-order requirement), and a missing optional
     backend should surface as a ConfigError before any expensive set-up.
     """
-    check_backends_available(conf.solver)
-    cell = build_cell_model(conf.cell, conf.output.folder, comm)
+    check_backends_available(conf.solver, comm)
+    # The geometry first: the cell model's caches go into the output folder, which a run that
+    # `--no-prepare` refuses must not create.
+    geo = build_geometry(conf.geometry, comm, prepare=prepare)
+    V_ode = ode_space(geo.mesh)
+    layers = conf.cell.layers
+    field = None
+    if layers is not None and layers.source == "field":
+        field = lookup_field(layers.field, conf, geo, comm)
+    regions = build_regions(conf.cell, geo, V_ode, field)
+    cell = build_cell_model(conf.cell, conf.output.folder, comm, region_ids=regions.ids)
     for name in conf.output.fields:
         state_index(cell, name)
-    geo = build_geometry(conf.geometry, comm)
-    unit = conf.geometry.unit
+    unit = mesh_unit(conf, geo)
     time = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(0.0))
     stimuli = build_stimuli(conf.stimulus, geo, conf.ep, time, unit, conf.solver.t_end_ms())
-    M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
+    g = resolve_conductivities(conf, geo, comm, cell)
+    M = build_conductivity(conf.ep, geo, conf.geometry.fibers, g)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
     pde: Any = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
-    V_ode = ode_space(geo.mesh)
-    markers = build_region_markers(conf.cell, geo, V_ode)
-    ode = build_ode(conf.solver, cell, markers, pde, time, monitor=monitor)
+    ode = build_ode(conf.solver, cell, regions.markers, pde, time, monitor=monitor)
     # SolverConfig's validator always resolves merge_half_steps to a bool
     assert conf.solver.merge_half_steps is not None
     solver = SplittingSolver(
@@ -433,7 +456,7 @@ def build_simulation(conf: Config, comm=MPI.COMM_WORLD, monitor=None) -> Simulat
         merge_half_steps=conf.solver.merge_half_steps,
         monitor=monitor or NullMonitor(),
     )
-    return Simulation(conf, geo, time, pde, ode, solver, cell, stimuli, V_ode)
+    return Simulation(conf, geo, time, pde, ode, solver, cell, stimuli, V_ode, g)
 
 
 def _write(sim: Simulation, path: Path, f: dolfinx.fem.Function, t: float, name: str) -> None:
@@ -584,8 +607,12 @@ def run(
     comm=MPI.COMM_WORLD,
     restart: bool = False,
     overwrite: bool = False,
+    prepare: bool = True,
 ) -> Path:
     """Run the simulation described by ``conf``; return the output folder.
+
+    ``prepare=False`` (``--no-prepare``) refuses a geometry file that is missing or stale with
+    respect to its recipe instead of building it.
 
     Raises :class:`ConfigError` (exit code 1) for configuration problems and
     :class:`SolverFailure` (exit code 2) for anything failing at runtime.
@@ -606,7 +633,7 @@ def run(
         logger.warning(warning)
     monitor = PerformanceMonitor(comm=comm) if conf.output.performance else None
     try:
-        sim = build_simulation(conf, comm, monitor=monitor)
+        sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare)
     except (ConfigError, SolverFailure):
         raise
     except Exception as e:
@@ -617,6 +644,34 @@ def run(
         return _run(sim, comm, restart, monitor)
     finally:
         remove_logfile_handlers()
+
+
+def _write_conductivities(path: Path, conductivities: dict[str, Any], comm) -> None:
+    """Write the calibrated conductivities (S/m) as the attributes of ``path``.
+
+    io4dolfinx's h5py backend opens the file "w" or "a" by whether each rank sees it, so whether
+    it exists is decided on rank 0: a missing file is created there alone.
+    """
+    values = {k: np.array([float(v.to("S/m").magnitude)]) for k, v in conductivities.items()}
+    exists = comm.bcast(path.exists() if comm.rank == 0 else None, root=0)
+    if exists:
+        io4dolfinx.write_attributes(path, comm, CONDUCTIVITY_ATTRIBUTES, values, backend=IO_BACKEND)
+        return
+    error: str | None = None
+    if comm.rank == 0:
+        try:
+            io4dolfinx.write_attributes(
+                path,
+                MPI.COMM_SELF,
+                CONDUCTIVITY_ATTRIBUTES,
+                values,
+                backend=IO_BACKEND,
+            )
+        except Exception as e:  # noqa: BLE001 - raised on every rank below
+            error = f"could not write the calibrated conductivities into {path}: {e}"
+    error = comm.bcast(error, root=0)
+    if error is not None:
+        raise OSError(error)
 
 
 def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
@@ -639,11 +694,19 @@ def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
         "restart": restart,
         "status": "running",
     }
+    calibrated = sim.conductivities if conf.ep.conductivity.calibrate is not None else None
+    if calibrated is not None:
+        # the calibrated conductivities (S/m), which the config does not hold, beside the
+        # results they produced, where `beat post` reads them
+        _write_conductivities(folder / RESULTS, calibrated, comm)
     _write_json(folder / RUN_META, record, comm)
 
     try:
         _time_loop(sim, restart)
         _merge_outputs(sim)
+        if calibrated is not None:
+            # merge_meshes rewrites results.h5 with the functions alone
+            _write_conductivities(folder / RESULTS, calibrated, comm)
     except Exception as e:
         record["status"] = "failed"
         record["error"] = str(e) if isinstance(e, ConfigError) else repr(e)
