@@ -1,3 +1,4 @@
+import importlib
 import os
 import subprocess
 import sys
@@ -12,7 +13,8 @@ from beat.cli.config import InvLength
 from beat.conductivities import default_conductivities
 
 try:
-    import pulse.units  # noqa: F401
+    # not a plain import: pulse is optional, and mypy (in CI, without it) must not resolve it
+    importlib.import_module("pulse.units")
 
     have_pulse = True
 except ImportError:  # pragma: no cover
