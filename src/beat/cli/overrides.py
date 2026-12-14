@@ -244,17 +244,38 @@ def file_hash(path: Path) -> str:
         raise ConfigError(f"{path}: file not found") from e
 
 
+def _file_unit(path: Path) -> str | None:
+    """The unit the geometry file ``path`` records, read on this rank alone: ``None`` if it
+    records none (format 0), is missing or cannot be read as a geometry file (which reading
+    the mesh then reports)."""
+    from mpi4py import MPI
+
+    from cardiac_geometries.geometry import infer_io_backend
+    from cardiac_geometries.metadata import read_metadata
+
+    if not Path(path).is_file():
+        return None
+    try:
+        metadata = read_metadata(Path(path), MPI.COMM_SELF, infer_io_backend(Path(path)))
+    except Exception:  # noqa: BLE001 - not a geometry file: no unit recorded
+        return None
+    return (metadata or {}).get("unit")
+
+
 def _file_geometry_physics(geometry: Any, dumped: dict[str, Any]) -> dict[str, Any]:
     """The `[geometry]` entries of a `type = "file"` that are physics.
 
-    Neither the paths nor the unit (the file's own) are: with a recipe the file is what the
-    recipe, and the files it reads, make (cardiac-geometriesx records both in the built file,
-    and `resolve` gives them without building it), without one it is the file's contents.
-    Not collective (the recipe is read on this rank, on `COMM_SELF`), so it can be taken on
-    rank 0 alone.
+    The paths are not: with a recipe the file is what the recipe, and the files it reads, make
+    (cardiac-geometriesx records both in the built file, and `resolve` gives them without
+    building it), without one it is the file's contents. Nor is `unit` when the file records
+    one, which is then used instead; when it records none (or is not built yet), `unit` is the
+    mesh's unit, and so physics. Not collective (the recipe and the file's metadata are read on
+    this rank, on `COMM_SELF`), so it can be taken on rank 0 alone.
     """
-    for key in ("path", "recipe", "folder", "unit"):
+    for key in ("path", "recipe", "folder"):
         dumped.pop(key, None)
+    if dumped.get("unit") is None or _file_unit(geometry.path) is not None:
+        dumped.pop("unit", None)
     if geometry.recipe is None:
         dumped["file"] = file_hash(geometry.path)
         return dumped

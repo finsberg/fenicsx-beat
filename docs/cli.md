@@ -82,7 +82,8 @@ missing or out of date with the recipe (or with a file the recipe reads), and re
 `beat run --no-prepare` and `beat post` build nothing and refuse a missing or stale file, naming
 `beat geometry`. Without a recipe the file must exist. The file records its own length unit, which
 is the mesh unit everywhere (stimulus and conductivity scaling, the ECG electrodes): a differing
-`geometry.unit` only gives a warning. With a recipe the physics hash follows the recipe and the
+`geometry.unit` only gives a warning. A file that records no unit takes `geometry.unit`, which
+is then part of the physics hash. With a recipe the physics hash follows the recipe and the
 files it reads, not the built file or the paths.
 
 The points in `[postprocess.points]` are where `beat post` reports activation times; the

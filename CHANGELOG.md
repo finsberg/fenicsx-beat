@@ -14,7 +14,8 @@ releases are not listed.
   (`beat post` never builds); the error names the file, the recipe and `beat geometry`. The
   mesh unit comes from the file: `geometry.unit` defaults to it, and a differing value gives a
   warning and the file's unit is used wherever the mesh unit matters. The physics hash holds the
-  resolved recipe and the hashes of its inputs, or the file's sha256 without a recipe.
+  resolved recipe and the hashes of its inputs, or the file's sha256 without a recipe, and
+  `geometry.unit` when the file records no unit.
   `build_geometry` takes `prepare=True`.
 - `[fields.<name>]` tables (`file`, `name`, `element`, and optionally `unit`, `values` and
   `description`) name fields by file. A field is found by name in the table or in the geometry

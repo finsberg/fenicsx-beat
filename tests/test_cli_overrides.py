@@ -551,11 +551,36 @@ def test_physics_hash_of_a_file_without_recipe_follows_its_contents(shared):
     assert physics_hash(_file_conf(shared, path="c.h5")) != a
 
 
-def test_the_unit_of_a_file_is_not_hashed(shared):
-    _write_files(shared, **{"a.h5": b"one"})
-    assert physics_hash(_file_conf(shared, path="a.h5", unit="cm")) == physics_hash(
-        _file_conf(shared, path="a.h5"),
-    )
+def _geometry_file(folder, name, unit):
+    """A geometry file ``name`` (a slab built from ``slab.toml``) recording ``unit``."""
+    from mpi4py import MPI
+
+    import cardiac_geometries as cg
+
+    comm = MPI.COMM_WORLD
+    _slab_recipe(folder)
+    cg.build(folder / "slab.toml", folder / f"raw-{name}", comm)
+    g = cg.geometry.Geometry.from_file(comm=comm, path=folder / f"raw-{name}")
+    g.unit = unit
+    g.save(folder / name)
+    comm.barrier()
+
+
+def test_the_unit_of_a_file_that_records_one_is_not_hashed(shared):
+    """The file's unit is used, whatever geometry.unit says (with a warning)."""
+    _geometry_file(shared, "a.h5", "m")
+    plain = physics_hash(_file_conf(shared, path="a.h5"))
+    assert physics_hash(_file_conf(shared, path="a.h5", unit="cm")) == plain
+    assert physics_hash(_file_conf(shared, path="a.h5", unit="mm")) == plain
+
+
+def test_the_unit_of_a_file_that_records_none_is_hashed(shared):
+    """geometry.unit is then the mesh's unit: a restart or `beat post` with another one would
+    read the mesh 10 times too large or small."""
+    _geometry_file(shared, "a.h5", None)
+    mm = physics_hash(_file_conf(shared, path="a.h5", unit="mm"))
+    assert physics_hash(_file_conf(shared, path="a.h5", unit="mm")) == mm
+    assert physics_hash(_file_conf(shared, path="a.h5", unit="cm")) != mm
 
 
 def test_the_hash_of_a_file_with_a_recipe_never_waits_for_other_ranks(shared):
