@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 #: The folder (under the cache directory, the output folder) of the cached calibrations
 FOLDER = "calibration"
 KEYS = ("g_il", "g_it", "g_el", "g_et")
+#: The sheet normal's pair, which an orthotropic calibration (``calibrate.normal``) adds
+NORMAL_KEYS = ("g_in", "g_en")
 
 #: The mean edge length of a structured mesh of each cell type over the side of its cubes
 #: (squares), in the limit of many cells: a cube cut into six tetrahedra has 3 sides, 3 face
@@ -102,6 +104,8 @@ def _key(conf: Config, cell: CellModel, dx_mm: float) -> dict[str, Any]:
         "C_m": float(conf.ep.C_m.to("uF/cm**2").magnitude),
         "chi": float(conf.ep.chi.to("1/cm").magnitude),
     }
+    if calibrate.normal is not None:
+        key["targets"]["normal"] = float(calibrate.normal.to("mm/ms").magnitude)
     if conf.cell.stiff_states:  # the generated step differs (as for the cell-model cache)
         key["stiff_states"] = conf.cell.stiff_states
     return key
@@ -133,7 +137,8 @@ def _read_cached(path: Path, key: dict[str, Any]) -> dict[str, float] | None:
         record = json.loads(path.read_text())
         if record.get("key") != key:
             return None
-        return {k: float(record["conductivities"][k]) for k in KEYS}
+        keys = KEYS + (NORMAL_KEYS if "normal" in key["targets"] else ())
+        return {k: float(record["conductivities"][k]) for k in keys}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -147,12 +152,14 @@ def _calibrate(conf: Config, cell: CellModel, key: dict[str, Any], path: Path) -
     assert calibrate is not None
     start = {**default_conductivities(calibrate.start), "chi": conf.ep.chi}
     logger.info(
-        f"Calibrating the conductivities to {key['targets']['longitudinal']:g} / "
-        f"{key['targets']['transverse']:g} mm/ms (dx {key['dx']} mm, dt {key['dt']:g} ms)",
+        "Calibrating the conductivities to "
+        + " / ".join(f"{v:g}" for v in key["targets"].values())
+        + f" mm/ms (dx {key['dx']} mm, dt {key['dt']:g} ms)",
     )
     result = conduction_velocity.calibrate_conductivities(
         calibrate.longitudinal,
         calibrate.transverse,
+        target_normal=calibrate.normal,  # None: transversely isotropic
         conductivities=start,
         rtol=calibrate.rtol,
         fun=cell.fun,
@@ -164,7 +171,8 @@ def _calibrate(conf: Config, cell: CellModel, key: dict[str, Any], path: Path) -
         C_m=conf.ep.C_m,
         comm=MPI.COMM_SELF,
     )
-    values = {k: float(ureg.Quantity(result.conductivities[k]).to("S/m").magnitude) for k in KEYS}
+    keys = KEYS + (NORMAL_KEYS if calibrate.normal is not None else ())
+    values = {k: float(ureg.Quantity(result.conductivities[k]).to("S/m").magnitude) for k in keys}
     record = {
         "key": key,
         "conductivities": values,
@@ -197,8 +205,9 @@ def calibrated_conductivities(
     comm: MPI.Intracomm,
     cache_dir: Path,
 ) -> dict[str, Quantity]:
-    """The conductivities ``g_il``, ``g_it``, ``g_el``, ``g_et`` of ``[ep.conductivity]
-    calibrate``, from ``<cache_dir>/calibration/`` when they are cached.
+    """The conductivities ``g_il``, ``g_it``, ``g_el``, ``g_et`` (and ``g_in``, ``g_en`` with
+    ``calibrate.normal``) of ``[ep.conductivity] calibrate``, from
+    ``<cache_dir>/calibration/`` when they are cached.
 
     The slab's cubes have the side :func:`cube_side` gives for the mesh. Collective: the mesh's
     mean edge length is taken on every rank, the calibration (or the
@@ -236,7 +245,7 @@ def calibrated_conductivities(
         raise ConfigError(payload) from original
     if status == "error":
         raise RuntimeError(f"Calibrating the conductivities failed: {payload}") from original
-    return {k: payload[k] * ureg("S/m") for k in KEYS}
+    return {k: value * ureg("S/m") for k, value in payload.items()}
 
 
 def conductivities(

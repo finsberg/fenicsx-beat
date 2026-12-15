@@ -150,6 +150,28 @@ $$
 with $M$ and $I_{stim}$ already expressed "per unit membrane area" rather
 than "per unit tissue volume".
 
+`beat.conductivities.define_conductivity_tensor` builds $M$ from the intra-
+and extracellular conductivities in each direction, combined by their
+harmonic mean $m = g_i g_e / (g_i + g_e)$ and divided by $\chi$. By default
+it is transversely isotropic, with one conductivity along the fibers $f_0$ and
+one across them:
+
+$$
+M = m_l\, f_0 f_0^\top + m_t \left(I - f_0 f_0^\top\right).
+$$
+
+Given the conductivities along the sheet normal as well (`g_in`, `g_en`),
+it is orthotropic, with the transverse conductivity along the sheets $s_0$ and
+a third one along the sheet normal $n_0$ (by default $f_0 \times s_0$):
+
+$$
+M = m_l\, f_0 f_0^\top + m_t\, s_0 s_0^\top + m_n\, n_0 n_0^\top.
+$$
+
+`beat.conduction_velocity.calibrate_conductivities` scales each direction's
+pair until plane waves travel at target velocities; with `target_normal` it
+calibrates the three directions of an orthotropic tensor.
+
 ## 5. Ionic current models
 
 $I_{ion}(v, s)$ describes the current flowing through the ion channels,

@@ -25,6 +25,8 @@ from beat.units import ureg
 
 #: What the stub "calibrates" to, in S/m
 STUB = {"g_il": 0.31, "g_it": 0.051, "g_el": 0.71, "g_et": 0.29}
+#: The sheet normal's pair the stub returns for an orthotropic calibration
+STUB_NORMAL = {"g_in": 0.021, "g_en": 0.13}
 
 
 class Recorder:
@@ -33,18 +35,29 @@ class Recorder:
     def __init__(self):
         self.calls: list[dict] = []
 
-    def __call__(self, target_longitudinal, target_transverse, *, conductivities, rtol, **kw):
+    def __call__(
+        self,
+        target_longitudinal,
+        target_transverse,
+        target_normal=None,
+        *,
+        conductivities,
+        rtol,
+        **kw,
+    ):
         self.calls.append(
             {
                 "targets": (target_longitudinal, target_transverse),
+                "target_normal": target_normal,
                 "conductivities": conductivities,
                 "rtol": rtol,
                 **kw,
             },
         )
+        values = dict(STUB) if target_normal is None else {**STUB, **STUB_NORMAL}
         return cv.CalibrationResult(
             conductivities={
-                **{k: v * ureg("S/m") for k, v in STUB.items()},
+                **{k: v * ureg("S/m") for k, v in values.items()},
                 "chi": conductivities["chi"],
             },
             scales={"longitudinal": 1.5, "transverse": 2.0},
@@ -210,6 +223,24 @@ def test_calibration_key(shared, stub):
             0.17,
             0.34,
         }
+
+
+def test_a_normal_target_calibrates_orthotropic_conductivities(shared, stub):
+    """calibrate.normal reaches beat as target_normal, keys its own cache entry, and the
+    result carries the sheet normal's pair; without it beat is called as before."""
+    cache = shared / "cache"
+    plain = calibrate(write_cfg(shared / "plain"), cache)
+    normal = calibrate(
+        write_cfg(shared / "normal", calibrate={**CALIBRATE, "normal": "0.17 mm/ms"}),
+        cache,
+    )
+    assert num_calls(stub) == 2
+    assert "g_in" not in plain
+    assert normal["g_in"].to("S/m").magnitude == pytest.approx(STUB_NORMAL["g_in"])
+    assert normal["g_en"].to("S/m").magnitude == pytest.approx(STUB_NORMAL["g_en"])
+    if MPI.COMM_WORLD.rank == 0:
+        assert stub.calls[0]["target_normal"] is None
+        assert stub.calls[1]["target_normal"].to("mm/ms").magnitude == pytest.approx(0.17)
 
 
 def test_region_parameters_calibrate_at_the_base_values(shared, stub):

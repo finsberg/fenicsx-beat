@@ -67,7 +67,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `ly` | float | `7.0` |  |
 | `lz` | float | `3.0` |  |
 | `dx` | float | `0.5` |  |
-| `fibers` | FromGeometryFibers \| AxisFibers \| IsotropicFibers | `AxisFibers(type='axis', direction='x')` |  |
+| `fibers` | FromGeometryFibers \| AxisFibers \| IsotropicFibers | `AxisFibers(type='axis', direction='x', sheet=None)` |  |
 
 ### SlabGeometry (`slab`)
 
@@ -151,6 +151,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 |---|---|---|---|
 | `type` | 'axis' | `'axis'` |  |
 | `direction` | 'x' \| 'y' \| 'z' | `'x'` |  |
+| `sheet` | 'x' \| 'y' \| 'z' (optional) | – | Sheet direction, for orthotropic conductivities (ep.conductivity sigma_in/sigma_en or calibrate.normal); the sheet normal is fibers x sheet |
 
 ### IsotropicFibers (`isotropic`)
 
@@ -166,7 +167,7 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 |---|---|---|---|
 | `chi` | Quantity | `'1400 cm**-1'` | Surface to volume ratio |
 | `C_m` | Quantity | `'1 uF/cm**2'` | Membrane capacitance |
-| `conductivity` | ConductivityConfig | `ConductivityConfig(preset=None, sigma_il=None, sigma_it=None, sigma_el=None, sigma_et=None, calibrate=None)` |  |
+| `conductivity` | ConductivityConfig | `ConductivityConfig(preset=None, sigma_il=None, sigma_it=None, sigma_el=None, sigma_et=None, sigma_in=None, sigma_en=None, calibrate=None)` |  |
 
 ### ConductivityConfig
 
@@ -177,6 +178,8 @@ Structured tetrahedral box (beat.geometry.get_3D_slab_mesh); no gmsh needed.
 | `sigma_it` | Quantity (optional) | – |  |
 | `sigma_el` | Quantity (optional) | – |  |
 | `sigma_et` | Quantity (optional) | – |  |
+| `sigma_in` | Quantity (optional) | – | Intracellular conductivity along the sheet normal: with sigma_en, the conductivities are orthotropic and sigma_it/sigma_et act along the sheets |
+| `sigma_en` | Quantity (optional) | – | Extracellular conductivity along the sheet normal (with sigma_in) |
 | `calibrate` | CalibrateConfig (optional) | – | Tune the conductivities to target velocities instead (excludes preset and sigma_*) |
 
 ### CalibrateConfig
@@ -190,7 +193,8 @@ beat.conduction_velocity.calibrate_conductivities. The result is cached in
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `longitudinal` | Quantity | **required** | Target conduction velocity along the fibres (a bare number is mm/ms) |
-| `transverse` | Quantity | **required** | Target conduction velocity across the fibres (a bare number is mm/ms) |
+| `transverse` | Quantity | **required** | Target conduction velocity across the fibres, along the sheets if normal is given (a bare number is mm/ms) |
+| `normal` | Quantity (optional) | – | Target conduction velocity along the sheet normal (a bare number is mm/ms): the conductivities become orthotropic. Without it the velocity across the fibres is the same in every direction |
 | `start` | 'Niederer' \| 'Bishop' | `'Niederer'` | Literature set the calibration starts from and scales |
 | `rtol` | float | `0.02` | Relative tolerance on the velocities |
 
