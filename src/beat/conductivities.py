@@ -1,5 +1,5 @@
 import logging
-from typing import NamedTuple
+from typing import NamedTuple, overload
 
 import dolfinx
 import pint
@@ -149,6 +149,42 @@ def conductivity_tensor(
         return M
     n = ufl.cross(f0, s0) if n0 is None else n0
     return M + s_n * ufl.outer(n, n)
+
+
+_Direction = dolfinx.fem.Constant | dolfinx.fem.Function
+
+
+# Two overloads, so that a call passing the conductivities as ``**dict[str, Quantity]`` (as
+# ``default_conductivities`` returns them) type-checks: mypy would otherwise assume the dict could
+# also fill ``s0``/``n0``, which are not quantities.
+@overload
+def define_conductivity_tensor(
+    chi: pint.Quantity,
+    f0: _Direction | None,
+    g_il: float | pint.Quantity = ...,
+    g_it: float | pint.Quantity = ...,
+    g_el: float | pint.Quantity = ...,
+    g_et: float | pint.Quantity = ...,
+    *,
+    g_in: float | pint.Quantity | None = ...,
+    g_en: float | pint.Quantity | None = ...,
+): ...
+
+
+@overload
+def define_conductivity_tensor(
+    chi: pint.Quantity,
+    f0: _Direction | None,
+    g_il: float | pint.Quantity = ...,
+    g_it: float | pint.Quantity = ...,
+    g_el: float | pint.Quantity = ...,
+    g_et: float | pint.Quantity = ...,
+    *,
+    g_in: float | pint.Quantity | None = ...,
+    g_en: float | pint.Quantity | None = ...,
+    s0: _Direction | None,
+    n0: _Direction | None = ...,
+): ...
 
 
 def define_conductivity_tensor(
