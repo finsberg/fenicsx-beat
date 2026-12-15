@@ -75,6 +75,17 @@ class FromGeometryFibers(_Base):
 class AxisFibers(_Base):
     type: Literal["axis"] = "axis"
     direction: Literal["x", "y", "z"] = "x"
+    sheet: Literal["x", "y", "z"] | None = Field(
+        default=None,
+        description="Sheet direction, for orthotropic conductivities (ep.conductivity "
+        "sigma_in/sigma_en or calibrate.normal); the sheet normal is fibers x sheet",
+    )
+
+    @model_validator(mode="after")
+    def _sheet_across(self) -> "AxisFibers":
+        if self.sheet is not None and self.sheet == self.direction:
+            raise ValueError("geometry.fibers.sheet must differ from geometry.fibers.direction")
+        return self
 
 
 class IsotropicFibers(_Base):
@@ -248,7 +259,14 @@ class CalibrateConfig(_Base):
         description="Target conduction velocity along the fibres (a bare number is mm/ms)",
     )
     transverse: Velocity = Field(
-        description="Target conduction velocity across the fibres (a bare number is mm/ms)",
+        description="Target conduction velocity across the fibres, along the sheets if normal "
+        "is given (a bare number is mm/ms)",
+    )
+    normal: Velocity | None = Field(
+        default=None,
+        description="Target conduction velocity along the sheet normal (a bare number is "
+        "mm/ms): the conductivities become orthotropic. Without it the velocity across the "
+        "fibres is the same in every direction",
     )
     start: Literal["Niederer", "Bishop"] = Field(
         default="Niederer",
@@ -267,6 +285,15 @@ class ConductivityConfig(_Base):
     sigma_it: SigmaQ | None = None
     sigma_el: SigmaQ | None = None
     sigma_et: SigmaQ | None = None
+    sigma_in: SigmaQ | None = Field(
+        default=None,
+        description="Intracellular conductivity along the sheet normal: with sigma_en, the "
+        "conductivities are orthotropic and sigma_it/sigma_et act along the sheets",
+    )
+    sigma_en: SigmaQ | None = Field(
+        default=None,
+        description="Extracellular conductivity along the sheet normal (with sigma_in)",
+    )
     calibrate: CalibrateConfig | None = Field(
         default=None,
         description="Tune the conductivities to target velocities instead (excludes preset "
@@ -279,7 +306,15 @@ class ConductivityConfig(_Base):
             return self
         given = [
             name
-            for name in ("preset", "sigma_il", "sigma_it", "sigma_el", "sigma_et")
+            for name in (
+                "preset",
+                "sigma_il",
+                "sigma_it",
+                "sigma_el",
+                "sigma_et",
+                "sigma_in",
+                "sigma_en",
+            )
             if getattr(self, name) is not None
         ]
         if given:
@@ -289,8 +324,15 @@ class ConductivityConfig(_Base):
             )
         return self
 
+    @model_validator(mode="after")
+    def _normal_pair(self) -> "ConductivityConfig":
+        if (self.sigma_in is None) != (self.sigma_en is None):
+            raise ValueError("ep.conductivity: give both sigma_in and sigma_en, or neither")
+        return self
+
     def resolved(self) -> dict[str, Quantity]:
-        """The conductivities ``g_il``, ``g_it``, ``g_el``, ``g_et`` of the preset and sigma_*.
+        """The conductivities ``g_il``, ``g_it``, ``g_el``, ``g_et`` of the preset and sigma_*,
+        and ``g_in``, ``g_en`` when sigma_in and sigma_en are given (orthotropic).
 
         Not for a calibrated set: those are computed
         (:func:`beat.cli.calibration.conductivities`).
@@ -304,7 +346,7 @@ class ConductivityConfig(_Base):
             )
         values = default_conductivities(self.preset or "Niederer")
         out = {k: values[k] for k in ("g_il", "g_it", "g_el", "g_et")}
-        for short in ("il", "it", "el", "et"):
+        for short in ("il", "it", "el", "et", "in", "en"):
             explicit = getattr(self, f"sigma_{short}")
             if explicit is not None:
                 out[f"g_{short}"] = explicit

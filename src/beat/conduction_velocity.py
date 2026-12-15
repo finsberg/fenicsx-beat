@@ -26,7 +26,7 @@ import numpy.typing as npt
 import pint
 
 from .activation import ActivationTracker
-from .conductivities import define_conductivity_tensor
+from .conductivities import define_conductivity_tensor, is_orthotropic
 from .geometry import get_3D_slab_mesh
 from .monodomain_model import MonodomainModel
 from .monodomain_solver import SplittingSolver
@@ -36,12 +36,22 @@ from .units import ureg
 
 logger = logging.getLogger(__name__)
 
-Direction = Literal["longitudinal", "transverse"]
+Direction = Literal["longitudinal", "transverse", "normal"]
 #: The conductivities that each direction scales: the longitudinal velocity depends only on the
-#: conductivities along the fibres, the transverse velocity only on those across them
+#: conductivities along the fibres, the transverse velocity only on those across them (along
+#: the sheets, when the conductivities are orthotropic), the normal velocity only on those
+#: along the sheet normal (``g_in``, ``g_en``, orthotropic conductivities only)
 SCALED_KEYS: dict[str, tuple[str, str]] = {
     "longitudinal": ("g_il", "g_el"),
     "transverse": ("g_it", "g_et"),
+    "normal": ("g_in", "g_en"),
+}
+#: The fibre and sheet directions of the slab, whose length is along x, for a wave along the
+#: fibres, the sheets and the sheet normal (``f0 x s0``)
+SLAB_DIRECTIONS: dict[str, tuple[list[float], list[float]]] = {
+    "longitudinal": ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    "transverse": ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    "normal": ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
 }
 
 
@@ -68,16 +78,17 @@ def measure_conduction_velocity(
     t_max: float | None = None,
     comm: MPI.Intracomm = MPI.COMM_WORLD,
 ) -> float:
-    """Conduction velocity (mm/ms) of a plane wave along or across the fibres of a slab
+    """Conduction velocity (mm/ms) of a plane wave along, across or normal to the fibres of a slab
 
     The slab is a box of cubes of side ``dx``, each split into six tetrahedra
     (:func:`beat.geometry.get_3D_slab_mesh`), of length ``length`` and cross-section
-    ``2 dx x 2 dx``, with the fibres along its length
-    (``"longitudinal"``) or across it (``"transverse"``). The cells within ``max(1 mm, dx)`` of
-    one end are stimulated for 2 ms, and the velocity is the slope of a least-squares fit of
-    position against activation time (``threshold`` crossing) of the nodes between 40 % and
-    90 % of the length. The splitting is the :class:`beat.SplittingSolver` default (Strang since
-    beat 0.14).
+    ``2 dx x 2 dx``, with the fibres along its length (``"longitudinal"``) or across it
+    (``"transverse"``). With orthotropic conductivities (``g_in`` and ``g_en`` given), the
+    sheets lie along the length for ``"transverse"``, and the sheet normal for ``"normal"``.
+    The cells within ``max(1 mm, dx)`` of one end are stimulated for 2 ms, and the velocity
+    is the slope of a least-squares fit of position against activation time (``threshold``
+    crossing) of the nodes between 40 % and 90 % of the length. The splitting is the
+    :class:`beat.SplittingSolver` default (Strang since beat 0.14).
 
     Parameters
     ----------
@@ -86,13 +97,15 @@ def measure_conduction_velocity(
         cell, shape ``(num_states,)``)
     conductivities
         ``g_il``, ``g_it``, ``g_el``, ``g_et`` and ``chi``, as returned by
-        :func:`beat.conductivities.default_conductivities`
+        :func:`beat.conductivities.default_conductivities`, and optionally ``g_in`` and
+        ``g_en`` along the sheet normal (orthotropic)
     dx
         Mesh size, a float in mm or a pint quantity. Use the mesh size of the simulation.
     dt
         Time step (ms). Use the time step of the simulation.
-    direction : {"longitudinal", "transverse"}
-        Whether the wave travels along or across the fibres
+    direction : {"longitudinal", "transverse", "normal"}
+        Whether the wave travels along the fibres, across them (along the sheets, if the
+        conductivities are orthotropic) or along the sheet normal (orthotropic only)
     C_m
         Membrane capacitance, a float in uF/cm² or a pint quantity
     amplitude
@@ -115,14 +128,25 @@ def measure_conduction_velocity(
         the slab within ``t_max`` (conduction block)
     """
     if direction not in SCALED_KEYS:
-        raise ValueError(f"direction must be 'longitudinal' or 'transverse', got {direction!r}")
+        raise ValueError(
+            f"direction must be 'longitudinal', 'transverse' or 'normal', got {direction!r}",
+        )
+    orthotropic = is_orthotropic(conductivities)
+    if direction == "normal" and not orthotropic:
+        raise ValueError(
+            "direction 'normal' needs orthotropic conductivities (g_in and g_en): without "
+            "them the normal velocity is the transverse one",
+        )
     h = _magnitude(dx, "mm")
     L = max(10.0, 10.0 * h) if length is None else _magnitude(length, "mm")
     t_end = L / 0.05 if t_max is None else t_max
     domain = get_3D_slab_mesh(comm, h, L, 2.0 * h, 2.0 * h)
-    fibre = [1.0, 0.0, 0.0] if direction == "longitudinal" else [0.0, 1.0, 0.0]
+    fibre, sheet = SLAB_DIRECTIONS[direction]
     f0 = dolfinx.fem.Constant(domain, np.array(fibre))
-    M = define_conductivity_tensor(f0=f0, **conductivities)
+    tensor_args = dict(conductivities)
+    if orthotropic:
+        tensor_args["s0"] = dolfinx.fem.Constant(domain, np.array(sheet))
+    M = define_conductivity_tensor(f0=f0, **tensor_args)
 
     chi = conductivities["chi"]
     if not isinstance(chi, pint.Quantity):
@@ -206,15 +230,23 @@ def scale_conductivities(
     conductivities: dict[str, Any],
     longitudinal: float = 1.0,
     transverse: float = 1.0,
+    normal: float = 1.0,
 ) -> dict[str, Any]:
     """A copy of ``conductivities`` with the intra- and extracellular conductivities along the
-    fibres multiplied by ``longitudinal`` and those across them by ``transverse``
+    fibres multiplied by ``longitudinal``, those across them (along the sheets, if
+    orthotropic) by ``transverse``, and those along the sheet normal by ``normal``
 
     Scaling the intra- and extracellular conductivity of a direction by the same factor scales
-    their harmonic mean, the monodomain conductivity, by that factor too.
+    their harmonic mean, the monodomain conductivity, by that factor too. ``normal`` other
+    than 1 needs orthotropic conductivities (``g_in`` and ``g_en``).
     """
+    factors = {"longitudinal": longitudinal, "transverse": transverse}
+    if is_orthotropic(conductivities):
+        factors["normal"] = normal
+    elif normal != 1.0:
+        raise ValueError("scaling the normal direction needs orthotropic conductivities")
     scaled = dict(conductivities)
-    for direction, factor in (("longitudinal", longitudinal), ("transverse", transverse)):
+    for direction, factor in factors.items():
         for key in SCALED_KEYS[direction]:
             scaled[key] = factor * conductivities[key]
     return scaled
@@ -231,7 +263,8 @@ class CalibrationResult:
         :func:`beat.conductivities.define_conductivity_tensor`
     scales
         The factors the conductivities along (``"longitudinal"``) and across
-        (``"transverse"``) the fibres were multiplied by
+        (``"transverse"``) the fibres, and along the sheet normal (``"normal"``, for an
+        orthotropic calibration), were multiplied by
     velocities
         The conduction velocities (mm/ms) with the calibrated conductivities
     history
@@ -247,14 +280,15 @@ class CalibrationResult:
 def calibrate_conductivities(
     target_longitudinal: float | pint.Quantity,
     target_transverse: float | pint.Quantity,
+    target_normal: float | pint.Quantity | None = None,
     *,
     conductivities: dict[str, Any],
     rtol: float = 0.02,
     max_iterations: int = 10,
     **kwargs,
 ) -> CalibrationResult:
-    """Scale the conductivities so that plane waves along and across the fibres travel at the
-    target velocities
+    """Scale the conductivities so that plane waves along and across the fibres (and, with
+    ``target_normal``, along the sheet normal) travel at the target velocities
 
     Each iteration measures both velocities with :func:`measure_conduction_velocity` and updates
     the scale ``k`` of each direction's conductivities by ``k <- k (c_target / c)^(1/p)``, until
@@ -270,6 +304,11 @@ def calibrate_conductivities(
     ----------
     target_longitudinal, target_transverse
         Target velocities along and across the fibres, floats in mm/ms or pint quantities
+    target_normal
+        Target velocity along the sheet normal, for orthotropic conductivities; the
+        transverse target is then the velocity along the sheets. Conductivities without
+        ``g_in`` and ``g_en`` start from the transverse ones (``g_it``, ``g_et``). By default
+        None: transversely isotropic.
     conductivities
         The conductivities to scale, as returned by
         :func:`beat.conductivities.default_conductivities`; they are also the first guess
@@ -291,6 +330,14 @@ def calibrate_conductivities(
         "longitudinal": _magnitude(target_longitudinal, "mm/ms"),
         "transverse": _magnitude(target_transverse, "mm/ms"),
     }
+    if target_normal is not None:
+        targets["normal"] = _magnitude(target_normal, "mm/ms")
+        if not is_orthotropic(conductivities):
+            conductivities = {
+                **conductivities,
+                "g_in": conductivities["g_it"],
+                "g_en": conductivities["g_et"],
+            }
     scales = {direction: 1.0 for direction in targets}
     previous: dict[str, tuple[float, float]] = {}
     history: list[tuple[dict[str, float], dict[str, float]]] = []

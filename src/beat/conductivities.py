@@ -110,10 +110,45 @@ def get_harmonic_mean_conductivity(
     return Conductivities(s_l, s_t)
 
 
-def conductivity_tensor(s_l: float, s_t: float, f0: dolfinx.fem.Constant | dolfinx.fem.Function):
+def is_orthotropic(conductivities: dict) -> bool:
+    """Whether ``conductivities`` give the sheet-normal direction its own conductivities
+    (``g_in`` and ``g_en``), so that the tensor is orthotropic; without them the conductivity
+    across the fibres is the same in every direction (transversely isotropic)."""
+    given = [key for key in ("g_in", "g_en") if conductivities.get(key) is not None]
+    if len(given) == 1:
+        raise ValueError(f"{given[0]} needs its partner: give both g_in and g_en, or neither")
+    return len(given) == 2
+
+
+def conductivity_tensor(
+    s_l: float,
+    s_t: float,
+    f0: dolfinx.fem.Constant | dolfinx.fem.Function,
+    s_n: float | None = None,
+    s0: dolfinx.fem.Constant | dolfinx.fem.Function | None = None,
+    n0: dolfinx.fem.Constant | dolfinx.fem.Function | None = None,
+):
+    r"""The conductivity tensor from the (monodomain) conductivities along the fibres ``s_l``,
+    across them ``s_t`` and, optionally, along the sheet normal ``s_n``
+
+    Without ``s_n`` it is transversely isotropic,
+    :math:`s_l f_0 \otimes f_0 + s_t (I - f_0 \otimes f_0)`. With ``s_n`` it is orthotropic,
+    :math:`s_l f_0 \otimes f_0 + s_t s_0 \otimes s_0 + s_n n_0 \otimes n_0`, with ``s_t``
+    along the sheets ``s0`` (required) and ``s_n`` along ``n0``, by default
+    :math:`f_0 \times s_0`. In 2D there is no sheet normal and ``s_n`` is not used.
+    """
     dim = get_dimension(f0)
-    logger.info(f"Define conductivity tensor {s_l=} {s_t=} {dim=}")
-    return s_l * ufl.outer(f0, f0) + s_t * (ufl.Identity(dim) - ufl.outer(f0, f0))
+    if s_n is None:
+        logger.info(f"Define conductivity tensor {s_l=} {s_t=} {dim=}")
+        return s_l * ufl.outer(f0, f0) + s_t * (ufl.Identity(dim) - ufl.outer(f0, f0))
+    if s0 is None:
+        raise ValueError("an orthotropic conductivity tensor needs the sheet direction s0")
+    logger.info(f"Define orthotropic conductivity tensor {s_l=} {s_t=} {s_n=} {dim=}")
+    M = s_l * ufl.outer(f0, f0) + s_t * ufl.outer(s0, s0)
+    if dim == 2:
+        return M
+    n = ufl.cross(f0, s0) if n0 is None else n0
+    return M + s_n * ufl.outer(n, n)
 
 
 def define_conductivity_tensor(
@@ -123,8 +158,26 @@ def define_conductivity_tensor(
     g_it: float | pint.Quantity = 0.019,
     g_el: float | pint.Quantity = 0.62,
     g_et: float | pint.Quantity = 0.24,
+    *,
+    g_in: float | pint.Quantity | None = None,
+    g_en: float | pint.Quantity | None = None,
+    s0: dolfinx.fem.Constant | dolfinx.fem.Function | None = None,
+    n0: dolfinx.fem.Constant | dolfinx.fem.Function | None = None,
 ):
+    """The monodomain conductivity tensor, divided by ``chi``.
+
+    The intra- (``g_i*``) and extracellular (``g_e*``) conductivities are combined by their
+    harmonic mean in each direction: along the fibres ``f0`` (``*l``) and across them
+    (``*t``). With ``g_in`` and ``g_en``, the conductivities along the sheet normal, the tensor
+    is orthotropic: ``g_it``/``g_et`` then act along the sheets ``s0`` (required) and
+    ``g_in``/``g_en`` along ``n0`` (by default ``f0 x s0``); see :func:`conductivity_tensor`.
+    """
     if f0 is None:
         raise ValueError("f0 must be provided")
     s_l, s_t = get_harmonic_mean_conductivity(chi, g_il, g_it, g_el, g_et)
-    return conductivity_tensor(s_l, s_t, f0)
+    if not is_orthotropic({"g_in": g_in, "g_en": g_en}):
+        return conductivity_tensor(s_l, s_t, f0)
+    assert g_in is not None and g_en is not None
+    # The sheet normal's harmonic mean, computed as the "longitudinal" one of its pair
+    s_n, _ = get_harmonic_mean_conductivity(chi, g_in, g_it, g_en, g_et)
+    return conductivity_tensor(s_l, s_t, f0, s_n=s_n, s0=s0, n0=n0)

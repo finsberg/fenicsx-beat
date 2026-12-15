@@ -85,7 +85,12 @@ PETSc's default, 1e-5, is too loose.
 - CLI presets: only `ep.conductivity = { preset = "Niederer" }` and
   `ep.conductivity = { preset = "Bishop" }`. Otherwise give explicit intra-/extracellular
   longitudinal and transverse values (`sigma_il`, `sigma_it`, `sigma_el`, `sigma_et`), combined into
-  the monodomain $M$ by harmonic mean. Python has more sets (e.g. Potse, Neic2017_wedge) via
+  the monodomain $M$ by harmonic mean. For an orthotropic $M$ add the sheet-normal pair
+  (`sigma_in`, `sigma_en`; the transverse pair then acts along the sheets), or
+  `calibrate.normal = "0.17 mm/ms"`; the sheets come from the geometry (`s0`, `n0`), or from
+  `geometry.fibers.sheet` for axis fibers. In Python: `g_in`/`g_en` with `s0` in
+  `beat.conductivities.define_conductivity_tensor`, and `target_normal` in
+  `calibrate_conductivities`. Python has more sets (e.g. Potse, Neic2017_wedge) via
   `beat.conductivities.default_conductivities`; copy their values into `sigma_*` to use them in the
   CLI.
 - $\chi$ (`ep.chi`, e.g. `"1400 cm**-1"`) and $C_m$ (`ep.C_m`, e.g. `"1 uF/cm**2"`) scale the PDE;
