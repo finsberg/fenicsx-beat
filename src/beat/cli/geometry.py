@@ -18,7 +18,11 @@ import dolfinx
 import numpy as np
 
 from .. import geometry as beat_geometry
-from ..conductivities import define_conductivity_tensor, get_harmonic_mean_conductivity
+from ..conductivities import (
+    define_conductivity_tensor,
+    get_harmonic_mean_conductivity,
+    is_orthotropic,
+)
 from ..units import ureg
 from .config import (
     GENERATED_GEOMETRY_TYPES,
@@ -374,6 +378,36 @@ def build_fibers(geo: CLIGeometry, fibers: FibersConfig) -> Any:
     return dolfinx.fem.Constant(geo.mesh, vec)
 
 
+def build_sheets(geo: CLIGeometry, fibers: FibersConfig) -> tuple[Any, Any]:
+    """The sheet direction and the sheet normal (or None: the fibers cross the sheets) of
+    orthotropic conductivities: the geometry's ``s0`` and ``n0`` for ``from_geometry`` fibers,
+    the ``sheet`` axis (and no normal) for ``axis`` fibers."""
+    if fibers.type == "isotropic":
+        raise ConfigError(
+            "orthotropic conductivities (sigma_in/sigma_en or calibrate.normal) need fibers; "
+            "geometry.fibers.type is 'isotropic'",
+        )
+    if fibers.type == "from_geometry":
+        if geo.s0 is None:
+            raise ConfigError(
+                "orthotropic conductivities need sheets, and the geometry has no sheet field "
+                "(s0); use type = 'axis' with a sheet, or a mesh with sheets",
+            )
+        return geo.s0, geo.n0
+    if fibers.sheet is None:
+        raise ConfigError(
+            "orthotropic conductivities need geometry.fibers.sheet, the sheet axis, for axis "
+            "fibers",
+        )
+    gdim = geo.mesh.geometry.dim
+    axis = "xyz".index(fibers.sheet)
+    if axis >= gdim:
+        raise ConfigError(f"Sheet direction {fibers.sheet!r} not valid for a {gdim}D mesh")
+    vec = np.zeros(gdim, dtype=dolfinx.default_scalar_type)
+    vec[axis] = 1.0
+    return dolfinx.fem.Constant(geo.mesh, vec), None
+
+
 def mean_edge_length(mesh: dolfinx.mesh.Mesh, comm: MPI.Intracomm) -> float:
     """The mean length of the mesh's edges, in mesh units, over every edge (each counted once,
     by the rank that owns it). Collective."""
@@ -398,13 +432,21 @@ def build_conductivity(
 ) -> Any:
     """The conductivity tensor ``M`` (a float without fibers) of ``conductivities``.
 
-    ``conductivities`` (``g_il``, ``g_it``, ``g_el``, ``g_et``) defaults to the preset and
-    ``sigma_*`` of ``[ep.conductivity]``; a calibrated set must be passed
-    (:func:`beat.cli.calibration.conductivities`).
+    ``conductivities`` (``g_il``, ``g_it``, ``g_el``, ``g_et``, and ``g_in``, ``g_en`` when
+    orthotropic) defaults to the preset and ``sigma_*`` of ``[ep.conductivity]``; a calibrated
+    set must be passed (:func:`beat.cli.calibration.conductivities`). Orthotropic
+    conductivities take the sheets from :func:`build_sheets`.
     """
     g = ep.conductivity.resolved() if conductivities is None else conductivities
     f0 = build_fibers(geo, fibers)
+    orthotropic = is_orthotropic(g)
     if f0 is None:
-        s_l, _ = get_harmonic_mean_conductivity(ep.chi, **g)
+        if orthotropic:
+            build_sheets(geo, fibers)  # raises: no fibers
+        pair = {k: g[k] for k in ("g_il", "g_it", "g_el", "g_et")}
+        s_l, _ = get_harmonic_mean_conductivity(ep.chi, **pair)
         return float(s_l)
-    return define_conductivity_tensor(chi=ep.chi, f0=f0, **g)
+    if not orthotropic:
+        return define_conductivity_tensor(chi=ep.chi, f0=f0, **g)
+    s0, n0 = build_sheets(geo, fibers)
+    return define_conductivity_tensor(chi=ep.chi, f0=f0, s0=s0, n0=n0, **g)

@@ -336,6 +336,13 @@ def physics_hash(conf: Config) -> str:
         data["geometry"] = _file_geometry_physics(conf.geometry, data["geometry"])
     _drop_unset(data, "", "fields")  # not in beat <= 0.17
     _drop_unset(data, "ep.conductivity", "calibrate")  # not in beat <= 0.17
+    # Orthotropic conductivities, not in beat <= 0.17.1
+    _drop_unset(data, "ep.conductivity", "sigma_in", "sigma_en")
+    if data["ep"]["conductivity"].get("calibrate"):
+        _drop_unset(data, "ep.conductivity.calibrate", "normal")
+    fibers = data.get("geometry", {}).get("fibers")
+    if isinstance(fibers, dict) and not fibers.get("sheet"):
+        fibers.pop("sheet", None)
     for field in data.get("fields", {}).values():
         field["file"] = file_hash(field["file"])  # the contents, not the path
         field.pop("description", None)  # informational, not physics
