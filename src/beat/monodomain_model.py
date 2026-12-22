@@ -173,7 +173,11 @@ class MonodomainModel(BaseModel):
         B = ufl.algorithms.expand_derivatives(
             ufl.derivative(L, self.v_, ufl.TrialFunction(self.V)),
         )
-        if not ufl.algorithms.expand_derivatives(ufl.derivative(B, self.v_)).empty():
+        dB = ufl.algorithms.expand_derivatives(ufl.derivative(B, self.v_))
+        # A form goes in, so a form comes out: a ZeroBaseForm when the derivative vanishes
+        assert isinstance(B, (ufl.Form, ufl.ZeroBaseForm))
+        assert isinstance(dB, (ufl.Form, ufl.ZeroBaseForm))
+        if not dB.empty():
             logger.warning("The right-hand side is not affine in v_; assembling it every step")
             return
         # B is only re-assembled with the system matrix, so it may depend on nothing the
