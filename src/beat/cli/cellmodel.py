@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 
 from mpi4py import MPI
 
@@ -16,10 +16,8 @@ import numpy as np
 
 from ..utils import expand_layer, expand_layer_biv
 from .config import CellConfig, ConfigError, ms
+from .fields import Field, p1_values
 from .geometry import CLIGeometry, default_endo_markers, get_marker
-
-if TYPE_CHECKING:
-    from .fields import Field
 
 logger = logging.getLogger(__name__)
 
@@ -284,32 +282,7 @@ class Regions:
     ids: dict[str, int]
 
 
-def _p1_values(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> np.ndarray:
-    """The field's values at every dof of the ODE space ``V`` (ghosts included)."""
-    fs = field.function.function_space
-    try:
-        element = fs.element.basix_element
-    # a quadrature (or mixed) element has no Basix element: RuntimeError as documented, but
-    # dolfinx 0.12's binding raises ValueError
-    except (RuntimeError, ValueError) as e:
-        raise ConfigError(
-            f"cell.layers: field {name!r} must be a scalar P1 field; it is not a Lagrange field "
-            f"({e})",
-        ) from e
-    if element.discontinuous or element.degree != 1 or fs.dofmap.index_map_bs != 1:
-        bs = fs.dofmap.index_map_bs
-        shape = f"a vector (block size {bs})" if bs != 1 else "scalar"
-        kind = "discontinuous" if element.discontinuous else "continuous"
-        raise ConfigError(
-            f"cell.layers: field {name!r} must be a scalar P1 field; it is {shape}, {kind}, of "
-            f"degree {element.degree}",
-        )
-    g = dolfinx.fem.Function(V)
-    g.interpolate(field.function)
-    return np.array(g.x.array.real, dtype=float)
-
-
-def _field_regions(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> Regions:
+def _field_regions(name: str, field: Field, V: dolfinx.fem.FunctionSpace) -> Regions:
     """The regions of a categorical field: its legend's names, in the order of their values."""
     legend = field.values
     if not legend:
@@ -321,7 +294,10 @@ def _field_regions(name: str, field: "Field", V: dolfinx.fem.FunctionSpace) -> R
     values = np.array([v for _, v in ordered], dtype=float)
     if len(np.unique(values)) != len(values):
         raise ConfigError(f"cell.layers: field {name!r}'s legend {legend} repeats a value")
-    x = _p1_values(name, field, V)
+    try:
+        x = p1_values(name, field, V)
+    except ConfigError as e:
+        raise ConfigError(f"cell.layers: {e}") from e
     markers = dolfinx.fem.Function(V)
     # The legend check (`lookup_field`) holds the values to their legend: take the nearest.
     markers.x.array[:] = np.argmin(np.abs(x[:, None] - values[None, :]), axis=1)

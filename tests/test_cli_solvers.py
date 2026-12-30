@@ -12,6 +12,7 @@ from beat.cli.fields import Field
 from beat.cli.geometry import build_conductivity, build_geometry
 from beat.cli.overrides import load_config
 from beat.cli.solvers import build_ode, build_pde, check_backends_available, ode_space
+from beat.cli.sources import load_recipe
 from beat.cli.stimulus import build_stimuli
 
 try:
@@ -39,6 +40,12 @@ def tmp_path(tmp_path):
     return MPI.COMM_WORLD.bcast(tmp_path, root=0)
 
 
+def stimuli_of(conf, geo, time):
+    recipe = load_recipe(conf.activation.file)
+    t_end = conf.solver.t_end_ms()
+    return build_stimuli(conf, recipe, geo, time, "mm", t_end, comm=MPI.COMM_WORLD)
+
+
 def assemble(tmp_path, solver=None, cell=None, field=None):
     """Build the PDE and ODE solver of the minimal config.
 
@@ -55,7 +62,7 @@ def assemble(tmp_path, solver=None, cell=None, field=None):
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     time = dolfinx.fem.Constant(geo.mesh, 0.0)
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
-    stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
+    stim = stimuli_of(conf, geo, time)
     pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
     region_field = None
     if field is not None:
@@ -118,7 +125,7 @@ def test_set_linear_solver_direct_gives_lu(tmp_path):
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     time = dolfinx.fem.Constant(geo.mesh, 0.0)
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
-    stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
+    stim = stimuli_of(conf, geo, time)
     pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
     assert pde.parameters["petsc_options"] == LU
 
@@ -159,7 +166,7 @@ def test_irksome_pde_gets_the_monitor(tmp_path):
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     time = dolfinx.fem.Constant(geo.mesh, 0.0)
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
-    stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
+    stim = stimuli_of(conf, geo, time)
     monitor = beat.PerformanceMonitor(comm=MPI.COMM_WORLD)
     pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=monitor)
     assert pde.monitor is monitor
@@ -192,7 +199,7 @@ def test_petsc_options_choosing_lu_drop_the_iterative_keys(tmp_path):
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     time = dolfinx.fem.Constant(geo.mesh, 0.0)
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
-    stim = build_stimuli(conf.stimulus, geo, conf.ep, time, "mm", conf.solver.t_end_ms())
+    stim = stimuli_of(conf, geo, time)
     pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
     options = pde.parameters["petsc_options"]
     assert "ksp_initial_guess_nonzero" not in options

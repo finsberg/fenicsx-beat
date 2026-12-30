@@ -1,8 +1,15 @@
-"""PDE stimuli from ``[[stimulus]]`` entries (marker / box / random_endocardial)."""
+"""PDE stimuli from the sources of ``activation.toml`` (``[activation] method = "stimulus"``).
 
+There are three kinds of source. A ``volume`` of tissue (box, point, random_endocardial, a marker
+on cells) and a ``surface`` (a marker on facets) take a current through the tissue; a ``membrane``
+source (durrer, field) takes a current through the membrane, at a time of each cell's own. One
+amplitude serves every source.
+"""
+
+import contextlib
 import logging
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Iterator, Literal
 
 from mpi4py import MPI
 
@@ -11,6 +18,7 @@ import numpy as np
 import pint
 import ufl
 
+from ..activation_sequence import _amplitude as membrane_current_density
 from ..stimulation import (
     Stimulus,
     compute_stimulus_unit,
@@ -20,18 +28,28 @@ from ..stimulation import (
 )
 from ..units import ureg
 from ..utils import interpolation_points
-from .config import (
-    BoxStimulus,
-    ConfigError,
-    EPConfig,
-    MarkerStimulus,
-    RandomEndocardialStimulus,
-    StimulusConfig,
-    ms,
+from .activation import field_times, random_points, source_cells
+from .config import Config, ConfigError, ms
+from .geometry import CLIGeometry, get_marker
+from .sources import (
+    MEMBRANE_SOURCES,
+    BoxSource,
+    DurrerSource,
+    FieldSource,
+    MarkerSource,
+    PointSource,
+    RandomEndocardialSource,
+    Recipe,
+    Source,
+    source_name,
 )
-from .geometry import CLIGeometry, default_endo_markers, get_marker
 
 logger = logging.getLogger(__name__)
+
+#: The amplitude of the membrane sources without an ``activation.amplitude``
+MEMBRANE_AMPLITUDE = "40 uA/cm**2"
+
+Kind = Literal["volume", "surface", "membrane"]
 
 
 @dataclass
@@ -40,24 +58,53 @@ class StimulusSet:
     updates: list[Callable[[], None]] = field(default_factory=list)
 
 
-def _scaled_amplitude(
-    conf: MarkerStimulus | BoxStimulus | RandomEndocardialStimulus,
-    ep: EPConfig,
-    mesh: dolfinx.mesh.Mesh,
-    entity_dim: int,
-    mesh_unit: str,
-) -> float:
-    """Same scaling as beat.stimulation.define_stimulus: amplitude / chi in mesh units."""
-    effective_dim = entity_dim + (3 - mesh.topology.dim)
-    A = ureg.Quantity(conf.amplitude)
-    unit = compute_stimulus_unit(effective_dim, mesh_unit)
+@contextlib.contextmanager
+def _naming(source: str) -> Iterator[None]:
+    """Name ``source`` in the ConfigErrors of the block."""
     try:
-        return float((A / convert_chi(ep.chi, mesh_unit)).to(unit).magnitude)
-    except pint.DimensionalityError as e:
-        expected = {1: "uA/cm", 2: "uA/cm**2", 3: "uA/cm**3"}[effective_dim]
+        yield
+    except ConfigError as e:
+        raise ConfigError(f"{source}: {e}") from e
+
+
+def _kind(source: Source, geo: CLIGeometry) -> Kind:
+    if source.type in MEMBRANE_SOURCES:
+        return "membrane"
+    if not isinstance(source, MarkerSource):
+        return "volume"
+    _, dim = get_marker(geo, source.marker)
+    tdim = geo.mesh.topology.dim
+    if dim == tdim and geo.cfun is not None:
+        return "volume"
+    if dim == tdim - 1 and geo.ffun is not None:
+        return "surface"
+    raise ConfigError(f"Marker {source.marker!r} (dim {dim}) must be a facet or cell marker")
+
+
+def _check_one_amplitude(names: list[str], kinds: list[Kind]) -> None:
+    """Refuse a marker on facets beside a source of another kind: its uA/cm**2 of tissue
+    surface is not the uA/cm**3 of a volume, nor the uA/cm**2 of membrane."""
+    taken = {"volume": "uA/cm**3 of tissue", "membrane": "a current through the membrane"}
+    other = next((i for i, kind in enumerate(kinds) if kind != "surface"), None)
+    if "surface" in kinds and other is not None:
         raise ConfigError(
-            f"stimulus amplitude {conf.amplitude!r} has the wrong dimension for a "
-            f"{effective_dim}D stimulus domain; expected e.g. {expected}",
+            f"{names[kinds.index('surface')]} is on facets and takes uA/cm**2 of tissue surface, "
+            f"{names[other]} takes {taken[kinds[other]]}: they cannot share activation.amplitude",
+        )
+
+
+def _tissue_amplitude(conf: Config, kind: Kind, mesh_unit: str) -> float:
+    """Same scaling as beat.stimulation.define_stimulus: amplitude / chi in mesh units."""
+    assert conf.activation is not None and conf.activation.amplitude is not None  # check_recipe
+    amplitude = conf.activation.amplitude
+    dim = {"surface": 2, "volume": 3}[kind]
+    try:
+        current: pint.Quantity = ureg.Quantity(amplitude) / convert_chi(conf.ep.chi, mesh_unit)
+        return float(current.to(compute_stimulus_unit(dim, mesh_unit)).magnitude)
+    except pint.DimensionalityError as e:
+        raise ConfigError(
+            f"activation.amplitude {amplitude!r} has the wrong dimension for a source on a "
+            f"{kind} of tissue; expected uA/cm**{dim}",
         ) from e
 
 
@@ -74,101 +121,35 @@ def _pulses(
     return sum(terms[1:], terms[0])
 
 
-def _marker(
-    conf: MarkerStimulus,
-    geo: CLIGeometry,
-    ep: EPConfig,
-    time: dolfinx.fem.Constant,
-    mesh_unit: str,
-    t_end: float,
-) -> Stimulus:
-    value, dim = get_marker(geo, conf.marker)
-    tdim = geo.mesh.topology.dim
-    tags = geo.ffun if dim == tdim - 1 else geo.cfun if dim == tdim else None
-    if tags is None:
-        raise ConfigError(f"Marker {conf.marker!r} (dim {dim}) must be a facet or cell marker")
-    amp = _scaled_amplitude(conf, ep, geo.mesh, dim, mesh_unit)
-    expr = _pulses(time, conf.pulse_starts_ms(t_end), ms(conf.duration), amp)
-    return Stimulus(expr=expr, dZ=get_dZ(geo.mesh, tags), marker=value)
-
-
-def _box(
-    conf: BoxStimulus,
-    geo: CLIGeometry,
-    ep: EPConfig,
-    time: dolfinx.fem.Constant,
-    mesh_unit: str,
-    t_end: float,
-) -> Stimulus:
-    mesh = geo.mesh
-    gdim, tdim = mesh.geometry.dim, mesh.topology.dim
-    if len(conf.min) != gdim:
-        raise ConfigError(f"box stimulus needs {gdim} coordinates for a {gdim}D mesh")
-    lo, hi = np.asarray(conf.min), np.asarray(conf.max)
-
-    def inside(x: np.ndarray) -> np.ndarray:
-        return np.all((x[:gdim].T >= lo - 1e-12) & (x[:gdim].T <= hi + 1e-12), axis=1)
-
-    cells = dolfinx.mesh.locate_entities(mesh, tdim, inside)
-    if mesh.comm.allreduce(len(cells), op=MPI.SUM) == 0:
-        raise ConfigError(f"box stimulus [{conf.min}, {conf.max}] contains no cells of the mesh")
-    tags = dolfinx.mesh.meshtags(
-        mesh,
-        tdim,
-        cells.astype(np.int32),
-        np.ones(len(cells), dtype=np.int32),
-    )
-    amp = _scaled_amplitude(conf, ep, mesh, tdim, mesh_unit)
-    expr = _pulses(time, conf.pulse_starts_ms(t_end), ms(conf.duration), amp)
-    return Stimulus(expr=expr, dZ=get_dZ(mesh, tags), marker=1)
+def _marked_cells(source: MarkerSource, geo: CLIGeometry) -> np.ndarray:
+    assert geo.cfun is not None  # _kind
+    cells = geo.cfun.find(get_marker(geo, source.marker)[0])
+    return cells[cells < geo.mesh.topology.index_map(geo.mesh.topology.dim).size_local]
 
 
 def _random(
-    conf: RandomEndocardialStimulus,
+    source: RandomEndocardialSource,
     geo: CLIGeometry,
-    ep: EPConfig,
     time: dolfinx.fem.Constant,
-    mesh_unit: str,
-    t_end: float,
+    starts: list[float],
+    duration: float,
+    amp: float,
     out: StimulusSet,
 ) -> None:
     mesh = geo.mesh
-    fdim = mesh.topology.dim - 1
-    if geo.ffun is None:
-        raise ConfigError("random_endocardial stimulus requires facet markers")
-    markers = conf.markers or default_endo_markers(geo)
-    facets = np.concatenate([geo.ffun.find(get_marker(geo, m)[0]) for m in markers])
-    num_owned = mesh.topology.index_map(fdim).size_local
-    facets = facets[facets < num_owned]
-    local = dolfinx.mesh.compute_midpoints(mesh, fdim, facets.astype(np.int32))
-    all_mid = np.concatenate(mesh.comm.allgather(local))
-    if len(all_mid) < conf.num_points:
-        raise ConfigError(
-            f"random_endocardial: only {len(all_mid)} facets on {markers}, "
-            f"fewer than num_points={conf.num_points}",
-        )
-    # Choose on rank 0 with a fixed seed and broadcast -> identical on any number of ranks.
-    if mesh.comm.rank == 0:
-        rng = np.random.default_rng(conf.seed)
-        idx = rng.choice(len(all_mid), size=conf.num_points, replace=False)
-        lo, hi = (ms(d) for d in conf.delay_range)
-        payload = (all_mid[idx], rng.uniform(lo, hi, conf.num_points))
-    else:
-        payload = None
-    points, delays = mesh.comm.bcast(payload, root=0)
-    amp = _scaled_amplitude(conf, ep, mesh, mesh.topology.dim, mesh_unit)
+    chosen = random_points(source, geo)
     exprs = [
         generate_random_activation(
             mesh=mesh,
             time=time,
-            points=points[:, : mesh.geometry.dim],
-            delays=delays,
+            points=chosen.points[:, : mesh.geometry.dim],
+            delays=chosen.delays_ms,
             stim_start=s,
-            stim_duration=ms(conf.duration),
+            stim_duration=duration,
             stim_amplitude=amp,
-            tol=conf.tol,
+            tol=source.tol,
         )
-        for s in conf.pulse_starts_ms(t_end)
+        for s in starts
     ]
     # As in demos/ukb_atlas.py: interpolate the (large) expression into DG0 each step instead
     # of assembling it inside the PDE form.
@@ -179,22 +160,120 @@ def _random(
     out.stimuli.append(Stimulus(expr=stim, dZ=ufl.dx(domain=mesh), marker=None))
 
 
-def build_stimuli(
-    confs: list[StimulusConfig],
+def _cell_times(times: dolfinx.fem.Function, name: str) -> dolfinx.fem.Function:
+    """The P1 ``times`` at the midpoint of each cell (DG0); inf, i.e. never, in a cell with a
+    node that has no finite time. ``name`` is the source's, for the log."""
+    mesh = times.function_space.mesh
+    W = dolfinx.fem.functionspace(mesh, ("DG", 0))
+    out = dolfinx.fem.Function(W, name="stimulus_time")
+    at_midpoint = times.x.array[times.function_space.dofmap.list].mean(axis=1)
+    at_midpoint[~np.isfinite(at_midpoint)] = np.inf
+    out.x.array[W.dofmap.list[:, 0]] = at_midpoint
+    cells = mesh.topology.index_map(mesh.topology.dim)
+    never = int(np.sum(np.isinf(at_midpoint[: cells.size_local])))
+    never = mesh.comm.allreduce(never, op=MPI.SUM)
+    if never:
+        logger.warning(
+            f"{name}: {never} of the {cells.size_global} cells have a node without a finite "
+            "time and are not stimulated",
+        )
+    return out
+
+
+def membrane_stimulus(
+    times: dolfinx.fem.Function,
+    conf: Config,
     geo: CLIGeometry,
-    ep: EPConfig,
     time: dolfinx.fem.Constant,
-    mesh_unit: str,
+    unit: str,
+    starts: list[float],
+) -> Stimulus:
+    """The current that switches on each cell at its time in ``times`` (DG0, ms; inf is never)
+    after each of ``starts``.
+
+    As :meth:`beat.activation_sequence.EndocardialActivation.stimulus`, each pulse is averaged
+    over a window of the time step centred on ``time``, so every cell receives the same charge.
+    """
+    assert conf.activation is not None
+    amp = membrane_current_density(
+        ureg.Quantity(conf.activation.amplitude or MEMBRANE_AMPLITUDE),
+        unit,
+        conf.ep.chi,
+    )
+    duration = ms(conf.activation.duration)
+    dt = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(ms(conf.solver.dt)))
+
+    def overlap(start: float) -> ufl.core.expr.Expr:
+        t_on = times + start
+        length = ufl.min_value(time + dt / 2, t_on + duration) - ufl.max_value(time - dt / 2, t_on)
+        return ufl.max_value(length, 0.0)
+
+    on = [overlap(s) for s in starts]
+    return Stimulus(expr=amp * sum(on[1:], on[0]) / dt, dZ=ufl.dx(domain=geo.mesh))
+
+
+def build_stimuli(
+    conf: Config,
+    recipe: Recipe | None,
+    geo: CLIGeometry,
+    time: dolfinx.fem.Constant,
+    unit: str,
     t_end_ms: float,
+    *,
+    comm: MPI.Intracomm,
 ) -> StimulusSet:
+    """The stimuli of the ``recipe``'s sources, for every beat that starts before ``t_end_ms``.
+
+    None without ``[activation]`` or with another method than ``"stimulus"``. ``unit`` is the
+    mesh's. The recipe must have passed :func:`beat.cli.sources.check_recipe`.
+    """
     out = StimulusSet()
-    for conf in confs:
-        if conf.type == "marker":
-            out.stimuli.append(_marker(conf, geo, ep, time, mesh_unit, t_end_ms))
-        elif conf.type == "box":
-            out.stimuli.append(_box(conf, geo, ep, time, mesh_unit, t_end_ms))
-        else:
-            _random(conf, geo, ep, time, mesh_unit, t_end_ms, out)
-    if not out.stimuli:
-        logger.warning("No [[stimulus]] configured: the tissue will not be stimulated by the PDE")
+    activation = conf.activation
+    if activation is None:
+        logger.warning("No [activation] configured: the tissue will not be stimulated by the PDE")
+        return out
+    if activation.method != "stimulus":
+        return out
+    assert recipe is not None
+
+    names = [source_name(i, source) for i, source in enumerate(recipe.source)]
+    kinds: list[Kind] = []
+    for name, source in zip(names, recipe.source):
+        with _naming(name):
+            kinds.append(_kind(source, geo))
+    _check_one_amplitude(names, kinds)
+
+    # One form takes one object as the subdomain data of all its cell integrals, and sources may
+    # overlap: each has its own subdomain of the same list.
+    subdomains: list[tuple[int, np.ndarray]] = []
+    for i, source in enumerate(recipe.source):
+        with _naming(names[i]):
+            if isinstance(source, (BoxSource, PointSource)):
+                subdomains.append((i + 1, source_cells(source, geo, unit)))
+            elif isinstance(source, MarkerSource) and kinds[i] == "volume":
+                subdomains.append((i + 1, _marked_cells(source, geo)))
+    dx = ufl.Measure("dx", domain=geo.mesh, subdomain_data=subdomains)
+
+    duration = ms(activation.duration)
+    beats = activation.starts_ms(t_end_ms)
+    for i, source in enumerate(recipe.source):
+        starts = [beat + ms(source.time) for beat in beats]
+        with _naming(names[i]):
+            if isinstance(source, DurrerSource):
+                raise ConfigError("a durrer source as a stimulus is not available yet")
+            if isinstance(source, FieldSource):
+                times = _cell_times(field_times(source.field, conf, geo, comm), names[i])
+                out.stimuli.append(membrane_stimulus(times, conf, geo, time, unit, starts))
+                continue
+            amp = _tissue_amplitude(conf, kinds[i], unit)
+            if isinstance(source, RandomEndocardialSource):
+                _random(source, geo, time, starts, duration, amp, out)
+                continue
+            pulses = _pulses(time, starts, duration, amp)
+            if kinds[i] == "surface":
+                assert geo.ffun is not None and isinstance(source, MarkerSource)  # _kind
+                value, _ = get_marker(geo, source.marker)
+                out.stimuli.append(Stimulus(pulses, get_dZ(geo.mesh, geo.ffun), value))
+            else:
+                out.stimuli.append(Stimulus(pulses, dx, i + 1))
     return out

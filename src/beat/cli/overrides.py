@@ -11,13 +11,16 @@ import shlex
 import typing
 import warnings
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import toml
 from pint import Quantity
 from pydantic import ValidationError
 
 from .config import ALL_MODELS, ActivationConfig, Config, ConfigError
+
+if TYPE_CHECKING:
+    from .sources import Recipe
 
 ENV_PREFIX = "BEAT_"
 
@@ -333,21 +336,28 @@ _ACTIVATION_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _activation_physics(activation: ActivationConfig, dumped: dict[str, Any]) -> dict[str, Any]:
+def _activation_physics(
+    activation: ActivationConfig,
+    dumped: dict[str, Any],
+    recipe: "Recipe | None",
+) -> dict[str, Any]:
     """The `[activation]` entries that are physics: the keys its method reads and, in place of
-    the recipe's path, what it says (its `[eikonal]` only under that method)."""
+    the recipe's path, what it says. Its `[eikonal]` only if there is something to solve: not
+    under another method, nor for a `field` source, which gives the times itself."""
     from .sources import load_recipe  # it imports this module
 
     keys = ("method", "start", "period", *_ACTIVATION_KEYS[activation.method])
     physics = {key: dumped[key] for key in keys}
     if activation.method != "prescribed":
         assert activation.file is not None  # ActivationConfig requires it
-        exclude = None if activation.method == "eikonal" else {"eikonal"}
-        physics["recipe"] = load_recipe(activation.file).model_dump(mode="json", exclude=exclude)
+        recipe = recipe or load_recipe(activation.file)
+        solved = activation.method == "eikonal" and [s.type for s in recipe.source] != ["field"]
+        exclude = None if solved else {"eikonal"}
+        physics["recipe"] = recipe.model_dump(mode="json", exclude=exclude)
     return physics
 
 
-def physics_hash(conf: Config) -> str:
+def physics_hash(conf: Config, recipe: "Recipe | None" = None) -> str:
     """Hash of everything that must not change across a restart.
 
     Excludes run length (solver.end_time/num_beats/BCL -- BCL only sets the run length, it
@@ -356,7 +366,8 @@ def physics_hash(conf: Config) -> str:
     geometry.folder is kept only for geometry.type == "folder", where it *is* the mesh being
     simulated; for every other (generated) geometry type it's just a cache location, so it's
     dropped like any other non-physics path.
-    activation.file's path is replaced by the recipe's contents (see _activation_physics).
+    activation.file's path is replaced by the recipe's contents (see _activation_physics):
+    ``recipe``, if the caller has loaded it, else what the file holds now.
     """
     data = conf.model_dump(
         mode="json",
@@ -367,7 +378,7 @@ def physics_hash(conf: Config) -> str:
         del data["activation"]
         data["stimulus"] = []  # as beat <= 0.17 without a [[stimulus]]
     else:
-        data["activation"] = _activation_physics(conf.activation, data["activation"])
+        data["activation"] = _activation_physics(conf.activation, data["activation"], recipe)
     # beat <= 0.12 stored the splitting as solver.theta; hash it the old way so a checkpoint
     # written before solver.splitting existed still restarts.
     data["solver"]["theta"] = {"godunov": 1.0, "strang": 0.5}[data["solver"].pop("splitting")]

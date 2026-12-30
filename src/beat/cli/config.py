@@ -1000,8 +1000,8 @@ class FieldConfig(_Base):
     element: str = Field(description='The finite element of the field, e.g. "P_1" or "DG_0"')
     unit: str | None = Field(
         default=None,
-        description="The unit of the values; informational, not applied (a cell parameter takes "
-        "the values in its own unit)",
+        description="The unit of the values. Applied to a field of times (ms without a unit); "
+        "otherwise informational (a cell parameter takes the values in its own unit)",
     )
     values: dict[str, float] | None = Field(
         default=None,

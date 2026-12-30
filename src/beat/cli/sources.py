@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Annotated, Literal, Union
 
 import toml
-from pydantic import Field, ValidationError, model_validator
+from pint import Quantity
+from pydantic import Field, FiniteFloat, ValidationError, field_validator, model_validator
 
 from .config import (
     ENDO_MARKERS_DEFAULT,
@@ -21,6 +22,7 @@ from .config import (
     _Base,
     _check_current_density,
     _q,
+    ms,
 )
 from .overrides import _format_validation_error
 
@@ -36,8 +38,8 @@ class BoxSource(_SourceBase):
     """The cells wholly inside a box."""
 
     type: Literal["box"] = "box"
-    min: list[float] = Field(description="Lower corner, in the mesh unit")
-    max: list[float] = Field(description="Upper corner, in the mesh unit")
+    min: list[FiniteFloat] = Field(min_length=1, description="Lower corner, in the mesh unit")
+    max: list[FiniteFloat] = Field(min_length=1, description="Upper corner, in the mesh unit")
 
     @model_validator(mode="after")
     def _check_box(self) -> "BoxSource":
@@ -52,7 +54,7 @@ class PointSource(_SourceBase):
     """The cells whose midpoint is within `radius` of a point, and always the nearest cell."""
 
     type: Literal["point"] = "point"
-    point: list[float] = Field(description="Position, in the mesh unit")
+    point: list[FiniteFloat] = Field(min_length=1, description="Position, in the mesh unit")
     radius: Length = Field(
         default_factory=lambda: _q("0 mm"),
         description="Radius around the point; 0 is one cell",
@@ -87,13 +89,20 @@ class RandomEndocardialSource(_SourceBase):
         description="Radius around each point, in the mesh unit",
     )
 
+    @field_validator("delay_range")
+    @classmethod
+    def _is_ordered(cls, v: tuple[Quantity, Quantity]) -> tuple[Quantity, Quantity]:
+        if ms(v[0]) > ms(v[1]):
+            raise ValueError(f"the smallest delay comes first, got [{v[0]}, {v[1]}]")
+        return v
+
 
 class AnteriorRegion(_Base):
     region: str = Field(description="Cell marker whose volume centroid is the anterior point")
 
 
 class AnteriorPoint(_Base):
-    point: list[float] = Field(
+    point: list[FiniteFloat] = Field(
         min_length=3,
         max_length=3,
         description="The anterior point, in the mesh unit",
@@ -173,7 +182,11 @@ class EikonalConfig(_Base):
 
 
 class Recipe(_Base):
-    """The whole file."""
+    """The whole file.
+
+    The mesh unit of the coordinates is the one a `type = "file"` geometry records, else
+    `geometry.unit` of the config.
+    """
 
     source: list[Source] = Field(min_length=1, description="The `[[source]]` tables")
     eikonal: EikonalConfig | None = None
@@ -182,7 +195,7 @@ class Recipe(_Base):
 #: Sources that stimulate a volume of tissue: they need an amplitude, in uA/cm**3
 _VOLUME_SOURCES = ("box", "point", "random_endocardial")
 #: Sources that stimulate the membrane: they have a default amplitude
-_MEMBRANE_SOURCES = ("durrer", "field")
+MEMBRANE_SOURCES = ("durrer", "field")
 
 
 def load_recipe(path: Path) -> Recipe:
@@ -215,9 +228,14 @@ def check_recipe(conf: Config, recipe: Recipe) -> None:
         _check_amplitude(activation.amplitude, recipe)
 
 
+def source_name(i: int, source: Source) -> str:
+    """How the errors and the log name the recipe's ``i``-th source."""
+    return f"source.{i} ({source.type})"
+
+
 def _named(recipe: Recipe, types: tuple[str, ...]) -> list[str]:
     """The recipe's sources of these types, as they are named in the errors."""
-    return [f"source.{i} ({s.type})" for i, s in enumerate(recipe.source) if s.type in types]
+    return [source_name(i, s) for i, s in enumerate(recipe.source) if s.type in types]
 
 
 def _check_eikonal(recipe: Recipe) -> None:
@@ -239,7 +257,7 @@ def _check_eikonal(recipe: Recipe) -> None:
 
 def _check_amplitude(amplitude: str | None, recipe: Recipe) -> None:
     volume = _named(recipe, _VOLUME_SOURCES)
-    membrane = _named(recipe, _MEMBRANE_SOURCES)
+    membrane = _named(recipe, MEMBRANE_SOURCES)
     if amplitude is None:
         needing = _named(recipe, (*_VOLUME_SOURCES, "marker"))
         if not needing:
@@ -257,6 +275,6 @@ def _check_amplitude(amplitude: str | None, recipe: Recipe) -> None:
     try:
         _check_current_density(amplitude, (3,))
     except ValueError as e:
-        others = _named(recipe, (*_MEMBRANE_SOURCES, "marker"))
+        others = _named(recipe, (*MEMBRANE_SOURCES, "marker"))
         shared = f", shared with {', '.join(others)}" if others else ""
         raise ConfigError(f"{', '.join(volume)}{shared}: activation.{e}") from e

@@ -484,9 +484,9 @@ def test_the_simulation_gets_the_files_unit(shared, monkeypatch):
     seen = {}
     original = runner.build_stimuli
 
-    def spy(stimuli, geo, ep, time, unit, t_end):
+    def spy(conf, recipe, geo, time, unit, t_end, *, comm):
         seen["unit"] = unit
-        return original(stimuli, geo, ep, time, unit, t_end)
+        return original(conf, recipe, geo, time, unit, t_end, comm=comm)
 
     monkeypatch.setattr(runner, "build_stimuli", spy)
     with pytest.warns(UserWarning, match=r"'cm'.*'m'"):

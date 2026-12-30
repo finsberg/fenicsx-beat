@@ -98,6 +98,12 @@ SIX_TYPES = "'box', 'point', 'marker', 'random_endocardial', 'durrer', 'field'"
         ([{**POINT, "radius": "-1 mm"}], r"source\.0\.point\.radius: .*negative"),
         ([{**POINT, "radius": 1.0}], "units"),
         ([{**RANDOM, "markers": []}], "at least 1 item"),
+        ([{**BOX, "min": [], "max": []}], "at least 1 item"),
+        ([{**BOX, "max": [0.3, float("inf")]}], r"source\.0\.box\.max\.1: .*finite"),
+        ([{**POINT, "point": []}], "at least 1 item"),
+        ([{**POINT, "point": [float("nan"), 0.0]}], r"source\.0\.point\.point\.0: .*finite"),
+        ([{**DURRER, "anterior": {"point": [0.0, 0.0, float("inf")]}}], "finite"),
+        ([{**RANDOM, "delay_range": ["4 ms", "1 ms"]}], r"delay_range: .*smallest delay"),
         # Per-source pulse settings went to [activation]
         ([BOX, {**MARKER, "amplitude": "1 uA/cm**3"}], r"source\.1\.marker\.amplitude"),
     ],
@@ -297,6 +303,27 @@ def test_activation_physics(tmp_path):
     assert hashed(method="prescribed", times="t_a", source=moved_box) == prescribed
     assert hashed(method="prescribed", times="t_b") != prescribed
     assert hashed(method="prescribed", times="t_a", start_parameter="s") != prescribed
+
+
+def test_a_field_source_has_no_eikonal_physics(tmp_path):
+    """Under method = "eikonal" a `field` source gives the times: nothing reads [eikonal]."""
+    faster = {"velocity": {"fibre": "0.7 mm/ms"}}
+
+    def hashed(source, **tables):
+        path = write_recipe(tmp_path / "activation.toml", source, **tables)
+        settings = {"file": str(path), "method": "eikonal"}
+        data = minimal_config_dict(tmp_path / "config", activation=settings)
+        return physics_hash(Config.model_validate(data))
+
+    assert hashed(FIELD, eikonal=faster) == hashed(FIELD, eikonal=EIKONAL) == hashed(FIELD)
+    assert hashed(BOX, eikonal=faster) != hashed(BOX, eikonal=EIKONAL)
+
+
+def test_physics_hash_of_a_loaded_recipe_does_not_read_the_file(tmp_path):
+    conf = Config.model_validate(minimal_config_dict(tmp_path))
+    before, recipe = physics_hash(conf), load_recipe(conf.activation.file)
+    write_recipe(conf.activation.file, {**BOX, "max": [0.5, 0.5]})
+    assert physics_hash(conf, recipe) == before != physics_hash(conf)
 
 
 def test_activation_survives_the_resolved_config(tmp_path):

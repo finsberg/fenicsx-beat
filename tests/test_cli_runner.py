@@ -14,7 +14,7 @@ from cli_helpers import in_input_order, minimal_config_dict
 from beat.cli.config import ConfigError
 from beat.cli.geometry import build_geometry
 from beat.cli.log import MPIFileHandler
-from beat.cli.overrides import load_config
+from beat.cli.overrides import load_config, physics_hash
 from beat.cli.runner import (
     IO_BACKEND,
     MESH,
@@ -45,6 +45,13 @@ def write_cfg(tmp_path, **over):
         path.write_text(toml.dumps(minimal_config_dict(tmp_path, **over)))
     MPI.COMM_WORLD.barrier()
     return path
+
+
+def write_recipe(path, *sources, **tables):
+    """An activation recipe at ``path``, written on rank 0."""
+    if MPI.COMM_WORLD.rank == 0:
+        path.write_text(toml.dumps({"source": list(sources), **tables}))
+    MPI.COMM_WORLD.barrier()
 
 
 def test_run_writes_results_and_metadata(tmp_path):
@@ -358,11 +365,8 @@ def test_overwrite_with_invalid_config_keeps_previous_results(tmp_path):
     bad = load_config(cfg, environ={}, sets=["cell.parameters.nonexistent=1"])
     with pytest.raises(ConfigError, match="nonexistent"):
         run(bad, overwrite=True)
-    bad_marker = load_config(
-        cfg,
-        environ={},
-        sets=['stimulus.0={type="marker", marker="NOPE", amplitude="1 uA/cm**2"}'],
-    )
+    write_recipe(tmp_path / "bad.toml", {"type": "marker", "marker": "NOPE"})
+    bad_marker = load_config(cfg, environ={}, sets=['activation.file="bad.toml"'])
     with pytest.raises(ConfigError, match="NOPE"):
         run(bad_marker, overwrite=True)
     folder = conf.output.folder
@@ -415,7 +419,7 @@ def test_restart_may_switch_end_time_to_num_beats_and_bcl(tmp_path, caplog):
     run(ext, restart=True)
     times = read_result_times(ext.output.folder, MPI.COMM_WORLD)
     assert np.allclose(times, np.arange(7) * 0.1)
-    # BCL paces nothing: without a stimulus period, warn that only the run length is set.
+    # BCL paces nothing: without activation.period, warn that only the run length is set.
     if MPI.COMM_WORLD.rank == 0:
         assert "does not pace" in caplog.text
 
@@ -648,3 +652,90 @@ def test_overwrite_after_an_unmerged_restart_starts_from_one_mesh_group(tmp_path
     run(conf, overwrite=True)
     assert mesh_names(conf.output.folder / RESULTS, MPI.COMM_WORLD) == [MESH]
     assert json.loads((conf.output.folder / RESTART_META).read_text())["ep"]["mesh"] == MESH
+
+
+# --- the activation recipe --------------------------------------------------------------
+
+
+def _after_the_build(monkeypatch, action):
+    """Run ``action`` on rank 0 once the simulation is built and before its first step."""
+    import beat.cli.runner as runner
+
+    apply_output = runner.apply_output
+
+    def then_act(conf, decision, comm):
+        apply_output(conf, decision, comm)
+        if comm.rank == 0:
+            action()
+        comm.barrier()
+
+    monkeypatch.setattr(runner, "apply_output", then_act)
+
+
+MOVED = {"type": "box", "min": [0.0, 0.0], "max": [0.6, 0.6]}
+
+
+@pytest.mark.parametrize("edit", ["rewritten", "deleted"])
+def test_editing_the_recipe_during_a_run_does_not_change_its_checkpoints(
+    tmp_path,
+    monkeypatch,
+    edit,
+):
+    cfg = write_cfg(tmp_path, output={"checkpoint_every": "0.1 ms"})
+    conf = load_config(cfg, environ={})
+    recipe = conf.activation.file
+    original, at_start = recipe.read_text(), physics_hash(conf)
+
+    def change():
+        if edit == "deleted":
+            recipe.unlink()
+        else:
+            recipe.write_text(toml.dumps({"source": [MOVED]}))
+
+    _after_the_build(monkeypatch, change)
+    out = run(conf)
+    assert json.loads((out / "run.json").read_text())["status"] == "finished"
+    assert json.loads((out / "run.json").read_text())["physics_hash"] == at_start
+    assert json.loads((out / "restart.json").read_text())["ep"]["physics_hash"] == at_start
+    monkeypatch.undo()
+
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"'])
+    with pytest.raises(ConfigError, match="physics|does not exist"):
+        run(ext, restart=True)
+    if MPI.COMM_WORLD.rank == 0:
+        recipe.write_text(original)
+    MPI.COMM_WORLD.barrier()
+    run(ext, restart=True)
+
+
+def test_the_recipe_is_checked_before_the_geometry_is_built(tmp_path, monkeypatch):
+    import beat.cli.runner as runner
+
+    def never(*args, **kwargs):
+        raise AssertionError("the geometry was built")
+
+    monkeypatch.setattr(runner, "build_geometry", never)
+    conf = load_config(
+        write_cfg(tmp_path, activation={"amplitude": "1 uA/cm**2"}),
+        environ={},
+    )
+    with pytest.raises(ConfigError, match=r"source\.0 \(box\).*uA/cm\*\*3"):
+        runner.build_simulation(conf)
+
+
+@pytest.mark.parametrize("method", ["eikonal", "prescribed"])
+def test_methods_that_are_not_available_yet_are_refused(tmp_path, method):
+    cfg = write_cfg(tmp_path, activation={"method": method, "times": "t_a"})
+    eikonal = {"velocity": {"fibre": "0.6 mm/ms"}}
+    write_recipe(tmp_path / "activation.toml", MOVED, eikonal=eikonal)
+    with pytest.raises(ConfigError, match=f'"{method}" is not available yet'):
+        run(load_config(cfg, environ={}))
+
+
+def test_no_pacing_warning_with_an_activation_period(tmp_path, caplog):
+    cfg = write_cfg(tmp_path, activation={"period": "2 ms"})
+    conf = load_config(cfg, environ={})
+    conf.solver.end_time, conf.solver.num_beats, conf.solver.BCL = None, 1, conf.solver.end_time
+    caplog.set_level(logging.WARNING)
+    run(conf)
+    assert "does not pace" not in caplog.text
