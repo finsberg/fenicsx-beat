@@ -223,6 +223,19 @@ def test_field_keeps_its_non_finite_nodes_to_themselves(tmp_path):
 
 # --- activation times ---------------------------------------------------------------------
 
+
+def assert_same(actual, desired, rtol=0.0, atol=0.0):
+    """The arrays agree on every rank (exactly, by default). A difference on one rank fails the
+    test on all of them: on that rank alone the others would wait for it in the next collective."""
+    error = None
+    try:
+        np.testing.assert_allclose(1.0 * actual, 1.0 * desired, rtol=rtol, atol=atol)
+    except AssertionError as e:
+        error = str(e)
+    errors = [e for e in MPI.COMM_WORLD.allgather(error) if e is not None]
+    assert not errors, errors[0]
+
+
 SPEED = {"velocity": {"fibre": "0.6 mm/ms"}}
 
 
@@ -266,7 +279,7 @@ def test_eikonal_from_a_box_is_exact_on_a_line():
     """A plane wave: the box spans the height of the square."""
     t, x = solve(square_conf(), box([0, 0], [0.25, 1], "2 ms"), latency="1.5 ms")
     expected = 2 + 1.5 + np.maximum(x[:, 0] - 0.25, 0) / 0.6
-    np.testing.assert_allclose(t, expected, rtol=0, atol=1e-10)
+    assert_same(t, expected, atol=1e-10)
 
 
 def test_eikonal_is_refused_on_a_line_mesh():
@@ -304,14 +317,14 @@ def test_eikonal_seeds_each_source_type(source, seeds):
         expected = seeds(x)
     else:
         expected = np.min([np.linalg.norm(x[:, :2] - s, axis=1) for s in seeds], axis=0) < 1e-12
-    np.testing.assert_array_equal(t, np.where(expected, 3.0, np.inf))
+    assert_same(t, np.where(expected, 3.0, np.inf))
     # ghosts too
     before = times.x.array.copy()
     times.x.scatter_forward()
-    np.testing.assert_array_equal(times.x.array, before)
+    assert_same(times.x.array, before)
     # and the solve starts there: the earliest vertices are the seeds
     _, t_a = global_values(eikonal_times(recipe, conf, geo, "mm"))
-    np.testing.assert_array_equal(t_a == t_a.min(), expected)
+    assert_same(t_a == t_a.min(), expected)
     assert t_a.min() == 3.0
 
 
@@ -339,7 +352,7 @@ def test_eikonal_seeds_random_points_with_their_delays():
         near = np.linalg.norm(x - p, axis=1) < 0.125 + 1e-12
         assert near.sum() == 2
         expected[near] = np.minimum(expected[near], 10 + delay)
-    np.testing.assert_allclose(t, expected, rtol=1e-14)
+    assert_same(t, expected, rtol=1e-14)
 
 
 @pytest.mark.parametrize("late", ["0 ms", "0.2 ms", "5 ms"])
@@ -351,9 +364,9 @@ def test_eikonal_of_two_sources_is_their_minimum(late):
     both, _ = solve(conf, a, b, geo=geo)
     first, _ = solve(conf, a, geo=geo)
     second, _ = solve(conf, b, geo=geo)
-    np.testing.assert_allclose(both, np.minimum(first, second), rtol=0, atol=1e-6)
+    assert_same(both, np.minimum(first, second), atol=1e-6)
     if late == "5 ms":  # the second box is activated by the first wave
-        np.testing.assert_allclose(both, first, rtol=0, atol=1e-6)
+        assert_same(both, first, atol=1e-6)
 
 
 def test_a_part_no_source_reaches_is_refused():
@@ -367,7 +380,7 @@ def test_a_part_no_source_reaches_is_refused():
     with pytest.raises(ConfigError, match=r"15 vertices.*no source reaches"):
         solve(conf, left, geo=geo)
     t, _ = solve(conf, left, right, geo=geo)  # each source reaches its own part
-    assert np.all(t == 0)
+    assert_same(t, 0 * t)
 
 
 def test_empty_marker_is_refused():
@@ -418,7 +431,7 @@ def test_velocities_follow_the_fibres(fibers, velocity, speeds, axis):
     conf = slab_conf(type="axis", **fibers)
     t, x = solve(conf, box([0, 0, 0], hi), velocity={"fibre": 0.6, **velocity})
     expected = np.maximum(x[:, axis] - 0.5, 0) / speeds[axis]
-    np.testing.assert_allclose(t, expected, rtol=0, atol=1e-10)
+    assert_same(t, expected, atol=1e-10)
 
 
 def test_velocities_on_a_flat_mesh():
@@ -426,7 +439,7 @@ def test_velocities_on_a_flat_mesh():
     square = {"type": "rectangle", "lx": 1.0, "ly": 1.0, "dx": 0.25, "unit": "mm"}
     conf = eikonal_conf({**square, "fibers": {"type": "axis", "direction": "x"}})
     t, x = solve(conf, box([0, 0], [1, 0.25]), velocity={"fibre": 0.6, "sheet": 0.3})
-    np.testing.assert_allclose(t, np.maximum(x[:, 1] - 0.25, 0) / 0.3, rtol=0, atol=1e-10)
+    assert_same(t, np.maximum(x[:, 1] - 0.25, 0) / 0.3, atol=1e-10)
     with pytest.raises(ConfigError, match=r"velocity\.normal.*2-D"):
         solve(conf, box([0, 0], [1, 0.25]), velocity={"fibre": 0.6, "sheet": 0.3, "normal": 0.2})
 
@@ -476,7 +489,7 @@ def test_durrer_times_match_the_library(biv):
     )
     directions = [dolfinx.fem.Constant(geo.mesh, e) for e in np.eye(3)]
     expected = library.volume_activation_times([ureg.Quantity(0.6, "mm/ms")] * 3, directions)
-    np.testing.assert_array_equal(t, expected.x.array)
+    assert_same(t, expected.x.array)
 
 
 def test_durrer_reads_old_and_standard_marker_names(biv):
@@ -487,7 +500,7 @@ def test_durrer_reads_old_and_standard_marker_names(biv):
     renamed = dataclasses.replace(geo, markers=new)
     old_names, _ = solve(conf, durrer(), geo=geo, unit="cm")
     new_names, _ = solve(conf, durrer(), geo=renamed, unit="cm")
-    np.testing.assert_array_equal(old_names, new_names)
+    assert_same(old_names, new_names)
 
 
 @pytest.mark.parametrize("name", ["RV", "EPI", "BASE"])
@@ -513,39 +526,110 @@ def test_durrer_leaves_out_valve_facets(biv):
     assert stimulated["all"] > 0
 
 
-def test_a_facet_between_a_valve_and_the_myocardium_is_the_valves(biv):
-    """Also where its two cells are on different ranks: in parallel the valve is rank 0's part."""
+def test_only_the_facets_of_no_myocardium_cell_are_left_out(biv):
+    """Whichever rank has the cell: in parallel the valve is rank 0's part, so the myocardium cell
+    of a facet between the two is on another rank than its valve cell."""
     _, geo = biv
-    comm = geo.mesh.comm
+    comm, mesh = geo.mesh.comm, geo.mesh
     valve = with_region(
         geo,
         "AORTIC_VALVE",
         lambda x: x[:, 2] > -1 if comm.size == 1 else np.full(len(x), comm.rank == 0),
     )
-    mesh = geo.mesh
     mesh.topology.create_connectivity(2, 3)
     imap = mesh.topology.index_map(2)
     facets = np.arange(imap.size_local + imap.num_ghosts, dtype=np.int32)
     every = dolfinx.mesh.meshtags(mesh, 2, facets, np.full(len(facets), 1, dtype=np.int32))
-    kept = activation._myocardial_facet_tags(
-        dataclasses.replace(valve, ffun=every),
-        [1],
-    )
-    # every facet is dropped or kept on all ranks that have it
-    flag = dolfinx.la.vector(imap, 1, dtype=np.float64)
-    flag.array[:] = 0
-    flag.array[kept.indices] = 1
-    before = flag.array.copy()
-    flag.scatter_forward()
-    np.testing.assert_array_equal(flag.array, before)
-    # the kept facets are those of no valve cell, and in parallel those on the boundary of rank 0
-    # are dropped on the other ranks, whose cells are all myocardium
+    kept = activation._myocardial_facet_tags(dataclasses.replace(valve, ffun=every), [1])
+    # the regions of each facet's cells, of every rank, by its midpoint
     f_to_c = mesh.topology.connectivity(2, 3)
-    is_valve = np.isin(np.arange(f_to_c.array.max() + 1), valve.cfun.indices)
-    assert not any(is_valve[f_to_c.links(f)].any() for f in kept.indices)
-    assert 0 < comm.allreduce(len(kept.indices)) < comm.allreduce(len(facets))
-    if comm.size == 2 and comm.rank == 1:
-        assert 0 < len(kept.indices) < len(facets)
+    names = [tuple(x) for x in np.round(dolfinx.mesh.compute_midpoints(mesh, 2, facets), 8) + 0.0]
+    mine = {n: set(np.isin(f_to_c.links(f), valve.cfun.indices)) for n, f in zip(names, facets)}
+    is_valve = {}
+    for part in comm.allgather(mine):
+        for name, regions in part.items():
+            is_valve.setdefault(name, set()).update(regions)
+    assert {frozenset(r) for r in is_valve.values()} == {
+        frozenset({True}),
+        frozenset({False}),
+        frozenset({True, False}),
+    }
+    expected = np.array([False in is_valve[name] for name in names])
+    assert_same(np.isin(facets, kept.indices), expected)
+
+
+def test_a_facet_marker_with_a_valve_name_is_not_a_region(biv):
+    """Its value may be that of any cell region."""
+    conf, geo = biv
+    value = geo.markers["Myocardium"][0]
+    named = dataclasses.replace(geo, markers={**geo.markers, "MITRAL_VALVE": (value, 2)})
+    expected, _ = solve(conf, durrer(), geo=geo, unit="cm")
+    times, _ = solve(conf, durrer(), geo=named, unit="cm")
+    assert_same(times, expected)
+
+
+def test_endocardium_around_a_blood_pool_keeps_its_times():
+    """Two cavities in a block, meshed as the region Bath: their endocardium is inside the mesh."""
+    mesh = dolfinx.mesh.create_box(
+        MPI.COMM_WORLD,
+        [[-2.0, -2.0, 0.0], [4.0, 2.0, 3.0]],
+        [12, 8, 6],
+        ghost_mode=dolfinx.mesh.GhostMode.none,
+    )
+    cavities = {"LV_ENDO": (-1.0, 1.0), "RV_ENDO": (2.0, 3.0)}  # in x; |y| < 1 and z > 1
+
+    def inside(x, name):
+        lo, hi = cavities[name]
+        return (
+            (x[0] > lo - 1e-9) & (x[0] < hi + 1e-9) & (np.abs(x[1]) < 1 + 1e-9) & (x[2] > 1 - 1e-9)
+        )
+
+    def wall(name):
+        planes = [(0, cavities[name][0]), (0, cavities[name][1]), (1, -1.0), (1, 1.0), (2, 1.0)]
+        return np.concatenate(
+            [
+                dolfinx.mesh.locate_entities(
+                    mesh,
+                    2,
+                    lambda x: inside(x, name) & np.isclose(x[axis], at),
+                )
+                for axis, at in planes
+            ],
+        )
+
+    surfaces = {name: wall(name) for name in cavities}
+    surfaces["BASE"] = dolfinx.mesh.locate_entities_boundary(mesh, 2, lambda x: np.isclose(x[2], 3))
+    outside = dolfinx.mesh.locate_entities_boundary(mesh, 2, lambda x: np.full(x.shape[1], True))
+    surfaces["EPI"] = np.setdiff1d(outside, surfaces["BASE"])
+    facets = np.concatenate(list(surfaces.values())).astype(np.int32)
+    values = np.repeat([1, 2, 3, 4], [len(f) for f in surfaces.values()]).astype(np.int32)
+    order = np.argsort(facets)
+    geo = CLIGeometry(
+        mesh=mesh,
+        ffun=dolfinx.mesh.meshtags(mesh, 2, facets[order], values[order]),
+        markers={name: (i + 1, 2) for i, name in enumerate(surfaces)},
+    )
+    bath = with_region(geo, "Bath", lambda x: inside(x.T, "LV_ENDO") | inside(x.T, "RV_ENDO"))
+    source = recipe_of(durrer(anterior={"point": [0.0, 9.0, 0.0]})).source[0]
+    expected = activation.durrer_activation(source, geo, "cm").activation_times
+    times = activation.durrer_activation(source, bath, "cm").activation_times
+    assert_same(times.x.array, expected.x.array)
+    assert mesh.comm.allreduce(int(np.isfinite(times.x.array).sum())) > 50
+
+
+@pytest.mark.parametrize("name", ["LV", "RV"])
+def test_an_endocardium_of_valves_only_is_refused(biv, name):
+    conf, geo = biv
+    # the ventricle's own cells: every cell with a facet on its endocardium
+    geo.mesh.topology.create_connectivity(2, 3)
+    f_to_c = geo.mesh.topology.connectivity(2, 3)
+    facets = geo.ffun.find(geo.markers[name][0])
+    cells = np.unique([c for f in facets for c in f_to_c.links(f)]).astype(np.int32)
+    cfun = dolfinx.mesh.meshtags(geo.mesh, 3, cells, np.full(len(cells), 77, dtype=np.int32))
+    markers = {**geo.markers, "MITRAL_VALVE": (77, 3)}
+    valves = dataclasses.replace(geo, cfun=cfun, markers=markers)
+    with pytest.raises(ConfigError, match=rf'source\.0 \(durrer\).*{name}.*cells = "all"'):
+        solve(conf, durrer(), geo=valves, unit="cm")
 
 
 def test_anterior_region_is_its_volume_centroid(biv):
@@ -559,7 +643,7 @@ def test_anterior_region_is_its_volume_centroid(biv):
     centroid = moment / mesh.comm.allreduce(volumes.sum())
     region = durrer(anterior={"region": "PULMONARY_VALVE"})
     source = recipe_of(region).source[0]
-    np.testing.assert_allclose(
+    assert_same(
         activation._anterior_point(source, marked),
         centroid,
         rtol=1e-12,
@@ -572,7 +656,7 @@ def test_anterior_region_is_its_volume_centroid(biv):
         geo=marked,
         unit="cm",
     )
-    np.testing.assert_array_equal(by_region, by_point)
+    assert_same(by_region, by_point)
     # on the other side the wave is another one
     behind, _ = solve(conf, durrer(anterior={"point": [0, -5, 0]}), geo=marked, unit="cm")
     assert mesh.comm.allreduce(bool(np.any(np.abs(behind - by_point) > 0.1)), op=MPI.LOR)
@@ -640,7 +724,7 @@ def test_prepared_times_are_read_back(shared):
     assert path == shared / "activation.h5"
     read = read_prepared(path, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
     recipe = load_recipe(conf.activation.file)
-    np.testing.assert_array_equal(
+    assert_same(
         read.x.array,
         eikonal_times(recipe, conf, geo, "mm").x.array,
     )
@@ -657,7 +741,7 @@ def test_a_durrer_stimulus_prepares_its_cell_times(biv, shared):
     assert name == "endocardial_time_1"
     read = read_prepared(path, geo, [name])[name]
     library = EndocardialActivation.from_geometry(geo, mesh_unit="cm", anterior_point=ANTERIOR)
-    np.testing.assert_array_equal(read.x.array, library.cell_activation_times.x.array + 3)
+    assert_same(read.x.array, library.cell_activation_times.x.array + 3)
     assert MPI.COMM_WORLD.allreduce(int(np.isinf(read.x.array).sum())) > 0
     with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
         read_prepared(path, geo, [ACTIVATION_TIME])
@@ -707,7 +791,7 @@ def test_run_rebuilds_a_stale_file(biv, shared, change):
     times = read_prepared(path, geo, [name])[name]
     if change == "velocity":
         x = times.function_space.tabulate_dof_coordinates()[:, 0]
-        np.testing.assert_allclose(times.x.array, np.maximum(x - 0.25, 0) / 0.3, atol=1e-10)
+        assert_same(times.x.array, np.maximum(x - 0.25, 0) / 0.3, atol=1e-10)
     comm.barrier()
     prepare(conf, geo=geo, prepare=False)
 
@@ -735,7 +819,7 @@ def test_file_does_not_depend_on_ranks(biv, shared, kind):
     comm.barrier()
     ensure_prepared(conf, recipe, everywhere, comm, prepare=False)  # the same fingerprint
     serial = read(alone)
-    np.testing.assert_allclose(read(everywhere), serial, rtol=1e-12)
+    assert_same(read(everywhere), serial, rtol=1e-12)
     assert np.isinf(serial).any() == (kind == "file")
     # and back
     comm.barrier()
@@ -744,8 +828,8 @@ def test_file_does_not_depend_on_ranks(biv, shared, kind):
     comm.barrier()
     ensure_prepared(conf, recipe, everywhere, comm, prepare=True)
     ensure_prepared(conf, recipe, alone, MPI.COMM_SELF, prepare=False)
-    np.testing.assert_allclose(read(alone), serial, rtol=0, atol=1e-5)  # another solve
-    np.testing.assert_array_equal(read(alone), read(everywhere))
+    assert_same(read(alone), serial, atol=1e-5)  # another solve
+    assert_same(read(alone), read(everywhere))
 
 
 def test_loading_a_folder_keeps_the_fingerprint(shared):
@@ -834,3 +918,36 @@ def test_failed_write_leaves_the_old_file(shared, monkeypatch):
     assert sorted(p.name for p in shared.iterdir()) == ["activation.h5", "activation.toml"]
     conf = prepared_case(shared)
     prepare(conf, prepare=False)  # still the file of the first recipe
+
+
+def test_a_failed_replace_on_rank_0_raises_everywhere(shared, monkeypatch):
+    path = prepare(prepared_case(shared))
+    before = path.read_bytes()
+    changed = prepared_case(shared, velocity=0.3)
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    if MPI.COMM_WORLD.rank == 0:
+        monkeypatch.setattr(activation.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        prepare(changed)
+    MPI.COMM_WORLD.barrier()
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in shared.iterdir()) == ["activation.h5", "activation.toml"]
+
+
+def test_the_geometry_is_hashed_once(shared, monkeypatch):
+    """Its file may be large."""
+    calls = []
+    hashed = activation._geometry_sha256
+    monkeypatch.setattr(
+        activation,
+        "_geometry_sha256",
+        lambda conf: calls.append(1) or hashed(conf),
+    )
+    conf = prepared_case(shared)
+    prepare(conf)
+    assert MPI.COMM_WORLD.allreduce(len(calls)) == 1
+    prepare(conf, prepare=False)
+    assert MPI.COMM_WORLD.allreduce(len(calls)) == 2

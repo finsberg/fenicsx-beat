@@ -131,7 +131,8 @@ class DurrerSource(_SourceBase):
     )
     cells: Literal["myocardium", "all"] = Field(
         default="myocardium",
-        description="'myocardium' leaves out the endocardial facets of valve regions",
+        description="'myocardium' leaves out the endocardial facets that belong to no cell of the "
+        "myocardium, only to a valve region or a bath",
     )
 
 

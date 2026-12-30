@@ -496,7 +496,7 @@ The endocardial activation of both ventricles from Durrer's early sites
 | `anterior` | AnteriorRegion \| AnteriorPoint | **required** | What lies in front of the heart, such as the pulmonary valve: `{ region = ... }` or `{ point = [...] }` |
 | `velocity` | Quantity | `'2 mm/ms'` | Conduction velocity along the endocardium (a bare number is mm/ms) |
 | `max_height` | float | `0.85` | Endocardium above this height (0 at the apex, 1 at the base) is not a source |
-| `cells` | 'myocardium' \| 'all' | `'myocardium'` | 'myocardium' leaves out the endocardial facets of valve regions |
+| `cells` | 'myocardium' \| 'all' | `'myocardium'` | 'myocardium' leaves out the endocardial facets that belong to no cell of the myocardium, only to a valve region or a bath |
 
 ### AnteriorRegion
 

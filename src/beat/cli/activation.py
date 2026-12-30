@@ -269,28 +269,35 @@ def _facet_markers(geo: CLIGeometry, names: Sequence[str]) -> list[str]:
 
 
 def _myocardial_facet_tags(geo: CLIGeometry, endocardium: list[int]) -> dolfinx.mesh.MeshTags:
-    """The facet tags without the facets tagged ``endocardium`` that belong to a cell outside the
-    myocardium: a valve region or a bath, by the names of the geometry standard. A facet is
-    dropped on every rank that has it, whichever rank has that cell."""
+    """The facet tags without those facets tagged ``endocardium`` that belong to no cell of the
+    myocardium, only to a valve region or a bath (by the names of the geometry standard). So the
+    myocardium's facets on a meshed blood pool stay. A cell without a tag counts as myocardium.
+    Whichever rank has a facet's cells, every rank that has the facet decides the same."""
     from cardiac_geometries.standard import NON_MYOCARDIUM
 
     assert geo.ffun is not None
     mesh, tags = geo.mesh, geo.ffun
     tdim = mesh.topology.dim
-    outside = [value for name, (value, dim) in geo.markers.items() if name in NON_MYOCARDIUM]
+    outside = [
+        value
+        for name, (value, dim) in geo.markers.items()
+        if dim == tdim and name in NON_MYOCARDIUM
+    ]
     if geo.cfun is None or not outside:
         return tags
     mesh.topology.create_connectivity(tdim, tdim - 1)
     c_to_f = mesh.topology.connectivity(tdim, tdim - 1)
-    cells = geo.cfun.indices[np.isin(geo.cfun.values, outside)]
-    flag = dolfinx.la.vector(mesh.topology.index_map(tdim - 1), 1, dtype=np.float64)
-    flag.array[:] = 0.0
-    for cell in cells:
-        flag.array[c_to_f.links(cell)] = 1.0
-    flag.scatter_reverse(dolfinx.la.InsertMode.add)
-    flag.scatter_forward()
-    drop = np.isin(tags.values, endocardium) & (flag.array[tags.indices] > 0)
-    return dolfinx.mesh.meshtags(mesh, tdim - 1, tags.indices[~drop], tags.values[~drop])
+    # Each cell counts on the rank that owns it: the tags may leave out its ghosts elsewhere
+    cells = np.arange(mesh.topology.index_map(tdim).size_local, dtype=np.int32)
+    not_myocardium = geo.cfun.indices[np.isin(geo.cfun.values, outside)]
+    touches = dolfinx.la.vector(mesh.topology.index_map(tdim - 1), 1, dtype=np.float64)
+    touches.array[:] = 0.0
+    for cell in np.setdiff1d(cells, not_myocardium):
+        touches.array[c_to_f.links(cell)] = 1.0
+    touches.scatter_reverse(dolfinx.la.InsertMode.add)
+    touches.scatter_forward()
+    keep = ~np.isin(tags.values, endocardium) | (touches.array[tags.indices] > 0)
+    return dolfinx.mesh.meshtags(mesh, tdim - 1, tags.indices[keep], tags.values[keep])
 
 
 def _anterior_point(source: DurrerSource, geo: CLIGeometry) -> np.ndarray:
@@ -326,6 +333,12 @@ def durrer_activation(source: DurrerSource, geo: CLIGeometry, unit: str) -> Endo
     facet_tags = geo.ffun
     if source.cells == "myocardium":
         facet_tags = _myocardial_facet_tags(geo, [values[lv], values[rv]])
+        for name in (lv, rv):
+            if geo.mesh.comm.allreduce(len(facet_tags.find(values[name])), op=MPI.SUM) == 0:
+                raise ConfigError(
+                    f"no facet of {name!r} belongs to the myocardium, only to valve regions or a "
+                    'bath; set cells = "all" to start from them too',
+                )
     try:
         return EndocardialActivation(
             geo.mesh,
@@ -553,10 +566,16 @@ def _geometry_sha256(conf: Config) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def fingerprint(conf: Config, recipe: Recipe, geo_unit: str) -> str:
+def fingerprint(
+    conf: Config,
+    recipe: Recipe,
+    geo_unit: str,
+    geometry: str | None = None,
+) -> str:
     """The sha256 of everything the prepared times depend on: the method, what the recipe says
     (its ``[eikonal]`` only under that method), the geometry with its unit and the fibres in use,
-    and the files of the fields the sources name. Read on this rank alone."""
+    and the files of the fields the sources name. Read on this rank alone. ``geometry`` is
+    :func:`_geometry_sha256` of ``conf``, if the caller has it already."""
     assert conf.activation is not None
     method = conf.activation.method
     names = {source.field for source in recipe.source if isinstance(source, FieldSource)}
@@ -570,7 +589,7 @@ def fingerprint(conf: Config, recipe: Recipe, geo_unit: str) -> str:
         "format": PREPARED_FORMAT,
         "method": method,
         "recipe": recipe.model_dump(mode="json", exclude=exclude),
-        "geometry": _geometry_sha256(conf),
+        "geometry": geometry or _geometry_sha256(conf),
         "fibers": conf.geometry.fibers.model_dump(mode="json"),
         "unit": str(ureg.Unit(geo_unit)),
         "fields": fields,
@@ -694,11 +713,12 @@ def ensure_prepared(
     def look() -> tuple[dict[str, Any], bool]:
         from .. import __version__
 
+        geometry = _geometry_sha256(conf)
         record = {
             "format": PREPARED_FORMAT,
-            "fingerprint": fingerprint(conf, recipe, unit),
+            "fingerprint": fingerprint(conf, recipe, unit, geometry),
             "beat": __version__,
-            "geometry": _geometry_sha256(conf),
+            "geometry": geometry,
             "recipe": file_hash(recipe_file),
         }
         found = _recorded(path)
