@@ -1151,7 +1151,7 @@ def splitting_order_warnings(conf: Config) -> list[str]:
     depends on the tableau and its number of stages).
     """
     solver = conf.solver
-    if solver.splitting != "strang":
+    if solver.splitting != "strang" or solver.pde.type == "none":  # nothing to split then
         return []
     messages: list[str] = []
     scheme = conf.cell.scheme

@@ -8,15 +8,20 @@ from mpi4py import MPI
 
 import dolfinx
 import h5py
+import io4dolfinx
 import numpy as np
 import pytest
 import toml
+import ufl
 from cli_helpers import in_input_order, minimal_config_dict
 
 import beat.cli.activation as activation
 from beat.activation_sequence import EndocardialActivation
+from beat.cli import TEMPLATES_DIR
 from beat.cli.activation import (
     ACTIVATION_TIME,
+    CellStimulus,
+    cell_stimulus,
     eikonal_times,
     endocardial_name,
     ensure_prepared,
@@ -29,8 +34,9 @@ from beat.cli.activation import (
     seed_times,
     source_cells,
 )
-from beat.cli.config import Config, ConfigError
+from beat.cli.config import Config, ConfigError, ms
 from beat.cli.geometry import CLIGeometry, build_geometry
+from beat.cli.runner import build_simulation
 from beat.cli.sources import BoxSource, PointSource, RandomEndocardialSource, Recipe, load_recipe
 from beat.units import ureg
 
@@ -951,3 +957,208 @@ def test_the_geometry_is_hashed_once(shared, monkeypatch):
     assert MPI.COMM_WORLD.allreduce(len(calls)) == 1
     prepare(conf, prepare=False)
     assert MPI.COMM_WORLD.allreduce(len(calls)) == 2
+
+
+# --- the eikonal method -------------------------------------------------------------------
+
+TEN_TUSSCHER = TEMPLATES_DIR / "pvc" / "tentusscher_panfilov_2006_epi_cell.ode"
+#: Its own stimulus off
+QUIET = {"stim_amplitude": 0.0}
+#: An action potential of about 30 ms, after which the cell can fire again within 120 ms
+SHORT = {**QUIET, "g_CaL": 0.0, "g_Kr": 1.5, "g_Ks": 4.0}
+STRIP = {"type": "rectangle", "lx": 3.0, "ly": 0.5, "dx": 0.25, "unit": "mm"}
+EDGE = {"type": "box", "min": [0.0, 0.0], "max": [0.25, 0.5]}
+FIELD = {"type": "field", "field": "t_a"}
+
+
+def tissue(folder, *sources, pde="theta", parameters=QUIET, end="8 ms", solver=None, **activation):
+    """A strip of ten Tusscher tissue, activated at 0.6 mm/ms by ``sources`` (its left edge)."""
+    recipe = folder / "activation.toml"
+    write(recipe, {"source": list(sources or (EDGE,)), "eikonal": SPEED})
+    settings = {"file": str(recipe), "method": "eikonal", **activation}
+    return Config.model_validate(
+        {
+            "geometry": STRIP,
+            "cell": {"ode_file": str(TEN_TUSSCHER), "v_name": "V", "parameters": parameters},
+            "activation": settings,
+            "solver": {
+                "dt": "0.05 ms",
+                "end_time": end,
+                "pde": {"type": pde},
+                **(solver or {}),
+            },
+            "output": {"folder": str(folder / "output")},
+        },
+    )
+
+
+def with_times_file(conf, folder, times, unit="ms"):
+    """``conf`` with ``times``, a function of the coordinates, as its field ``t_a``."""
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    f = dolfinx.fem.Function(dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1)), name="t_a")
+    f.interpolate(times)
+    path = folder / "times.h5"
+    io4dolfinx.write_function(path, f, name="t_a", backend="h5py", on_input_mesh=True)
+    MPI.COMM_WORLD.barrier()
+    table = {"file": str(path), "name": "t_a", "element": "P_1", "unit": unit}
+    return Config.model_validate({**conf.model_dump(mode="json"), "fields": {"t_a": table}})
+
+
+def upstrokes(sim, level=-20.0):
+    """When ``v`` rises through ``level`` at this rank's own nodes, one row per time (which must be
+    as many at every node), and the nodes' coordinates. ``v`` is read after each step, without
+    synchronizing it."""
+    dt = ms(sim.conf.solver.dt)
+    n = sim.v.function_space.dofmap.index_map.size_local
+    rises: list[list[float]] = [[] for _ in range(n)]
+    before = sim.v.x.array[:n].copy()
+    for step in range(round(sim.conf.solver.t_end_ms() / dt)):
+        sim.time.value = step * dt
+        sim.solver.step((step * dt, (step + 1) * dt))
+        v = sim.v.x.array[:n].copy()
+        for node in np.flatnonzero((before < level) & (v >= level)):
+            rises[node].append((step + 1) * dt)
+        before = v
+    counts = set().union(*MPI.COMM_WORLD.allgather({len(r) for r in rises}))
+    assert len(counts) == 1, f"the nodes fired {sorted(counts)} times"
+    x = sim.v.function_space.tabulate_dof_coordinates()[:n]
+    return np.array(rises).T, x
+
+
+def assert_between(values, low, high):
+    """``low <= values <= high`` on every rank."""
+    comm = MPI.COMM_WORLD
+    first = comm.allreduce(float(np.min(values, initial=np.inf)), op=MPI.MIN)
+    last = comm.allreduce(float(np.max(values, initial=-np.inf)), op=MPI.MAX)
+    assert low <= first and last <= high, (first, last)
+
+
+def from_the_edge(x):
+    """The eikonal times of ``EDGE``."""
+    return np.maximum(x[:, 0] - 0.25, 0) / 0.6
+
+
+@pytest.mark.parametrize("pde", ["theta", "none"])
+def test_eikonal_activates_each_node_at_its_time(shared, pde):
+    sim = build_simulation(tissue(shared, pde=pde, start="3 ms", end="10 ms"))
+    assert sim.stimuli.stimuli == []
+    (fired,), x = upstrokes(sim)
+    after = fired - (3.0 + from_the_edge(x))
+    # with diffusion the neighbours may pull a node up a little before its own foot does
+    assert_between(after, 0.0 if pde == "none" else -0.5, 2.0)
+
+
+def test_eikonal_fires_again_after_one_period(shared):
+    conf = tissue(shared, pde="none", parameters=SHORT, end="127 ms", period="120 ms")
+    (first, second), x = upstrokes(build_simulation(conf))
+    assert_between(first - from_the_edge(x), 0.0, 2.0)
+    assert_between(second - first - 120.0, -0.05 - 1e-9, 0.05 + 1e-9)
+
+
+def test_foot_settings_reach_the_foot(shared):
+    """A foot five times slower takes about five times as long to excite a cell."""
+    foot = {"A": 0.91, "tau_F": "1.25 ms", "duration": "10 ms"}
+    sim = build_simulation(tissue(shared, pde="none", foot=foot, end="12 ms"))
+    (fired,), x = upstrokes(sim)
+    assert_between(fired - from_the_edge(x), 3.0, 8.0)
+
+
+def test_field_source_is_t_a_directly(shared, monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("the eikonal equation was solved")
+
+    monkeypatch.setattr(activation, "EikonalSolver", never)
+    conf = tissue(shared, {**FIELD, "time": "2 ms"}, pde="none", start="2 ms", end="10 ms")
+    conf = with_times_file(conf, shared, lambda x: 0.001 * x[0] + 0.002 * x[1], unit="s")
+    (fired,), x = upstrokes(build_simulation(conf, prepare=False))
+    assert_between(fired - (4.0 + x[:, 0] + 2 * x[:, 1]), 0.0, 2.0)
+    MPI.COMM_WORLD.barrier()
+    assert not (shared / "activation.h5").exists()
+
+
+@pytest.mark.parametrize("missing", [np.inf, np.nan])
+def test_eikonal_refuses_unreached_nodes(shared, missing):
+    """Review Focus 5: scar, or tissue never mapped."""
+    conf = with_times_file(
+        tissue(shared, FIELD),
+        shared,
+        lambda x: np.where(x[0] > 3.0 - 1e-9, missing, x[0]),  # the 3 vertices of an edge
+    )
+    with pytest.raises(ConfigError, match=r"source\.0 \(field\).*'t_a'.* 3 "):
+        build_simulation(conf)
+
+
+def test_merged_half_steps_keep_the_activation(shared):
+    fired = []
+    for merge in (True, False):
+        solver = {"splitting": "strang", "merge_half_steps": merge}
+        sim = build_simulation(tissue(shared, solver=solver))
+        (times,), x = upstrokes(sim)
+        assert sim.solver.synchronized != merge  # the steps really were merged
+        order = np.lexsort(x.T)
+        fired.append(times[order])
+    assert_between(fired[0] - fired[1], -0.05 - 1e-9, 0.05 + 1e-9)
+
+
+def test_durrer_stimulus_matches_the_library(biv, shared):
+    """Over two beats, each cell's current is the library's of each beat's start."""
+    data = minimal_config_dict(shared, solver={"end_time": "130 ms"})
+    data["geometry"] = biv[0].geometry.model_dump(mode="json")
+    MPI.COMM_WORLD.barrier()  # every rank has just written the default recipe
+    write(shared / "activation.toml", {"source": [durrer(time="3 ms")]})
+    data["activation"] |= {"amplitude": "30 uA/cm**2", "start": "2 ms", "period": "80 ms"}
+    conf = Config.model_validate(data)
+    sim = build_simulation(conf)
+    geo, dt = sim.geo, 0.1
+    library = EndocardialActivation.from_geometry(geo, mesh_unit="cm", anterior_point=ANTERIOR)
+    expected = [
+        library.stimulus(sim.time, dt, amplitude=30.0, duration=1.0, start=start)
+        for start in (5.0, 85.0)
+    ]
+    w = ufl.TestFunction(dolfinx.fem.functionspace(geo.mesh, ("DG", 0)))
+    ours, theirs = (
+        dolfinx.fem.form(sum(s.expr * w * s.dz for s in stimuli))
+        for stimuli in (sim.stimuli.stimuli, expected)
+    )
+    last = library.summary()["last_stimulus"]
+    for t in (5.02, 5.0 + 0.5 * last, 5.0 + last, 85.5, 85.0 + 0.5 * last):
+        sim.time.value = t
+        current = dolfinx.fem.assemble_vector(theirs).array
+        assert MPI.COMM_WORLD.allreduce(float(current.max(initial=0.0)), op=MPI.MAX) > 0
+        assert_same(dolfinx.fem.assemble_vector(ours).array, current, rtol=1e-12)
+
+
+# --- the cells' own stimulus --------------------------------------------------------------
+
+
+def test_cell_stimulus_is_found_by_its_names():
+    without_amplitude = ["g_Na", "stim_start", "stim_period", "stim_duration"]
+    assert cell_stimulus(without_amplitude) is None
+    names = ["stim_amplitude", "stim_start", "stim_period", "stim_duration", "g_Na"]
+    assert cell_stimulus(names) == CellStimulus(
+        start="stim_start",
+        period="stim_period",
+        duration="stim_duration",
+        amplitude="stim_amplitude",
+        wraps=True,
+    )
+    names = ["i_Stim_Start", "i_Stim_Period", "i_Stim_PulseDuration", "i_Stim_Amplitude"]
+    assert cell_stimulus(names) == CellStimulus(*names, wraps=False)
+
+
+@pytest.mark.parametrize("method", ["stimulus", "eikonal"])
+@pytest.mark.parametrize("amplitude", [-52.0, 0.0])
+def test_cells_own_stimulus_warns(shared, caplog, method, amplitude):
+    """Review Focus 2: it would fire the whole tissue at once and hide the activation."""
+    parameters = {"stim_amplitude": amplitude} if amplitude == 0.0 else {}
+    conf = tissue(shared, method=method, amplitude="50000 uA/cm**3", parameters=parameters)
+    with caplog.at_level(logging.WARNING):
+        build_simulation(conf)
+    assert ("cell.parameters.stim_amplitude" in caplog.text) == (amplitude != 0.0)
+
+
+def test_cells_own_stimulus_does_not_warn_without_an_activation(shared, caplog):
+    data = tissue(shared, parameters={}).model_dump(mode="json")
+    with caplog.at_level(logging.WARNING):
+        build_simulation(Config.model_validate({**data, "activation": None}))
+    assert "stim_amplitude" not in caplog.text

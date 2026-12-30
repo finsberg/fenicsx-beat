@@ -5,8 +5,9 @@ The first part gives the cells of a box, a point or a marker, the random endocar
 the times of a field. The second computes activation times: :func:`eikonal_times` at every vertex,
 and :func:`durrer_activation` on the endocardium. The third keeps them in ``activation.h5``, beside
 the recipe: :func:`ensure_prepared` computes them again when the recipe, the geometry or the method
-changed, and :func:`read_prepared` reads them on any number of ranks. Everything here is
-collective but :func:`fingerprint`, :func:`needs_preparing` and :func:`prepared_path`.
+changed, and :func:`read_prepared` reads them on any number of ranks. The last finds the cell
+model's own stimulus. Everything here is collective but :func:`fingerprint`,
+:func:`needs_preparing`, :func:`prepared_path` and that last part.
 """
 
 import gc
@@ -18,7 +19,7 @@ import uuid
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from mpi4py import MPI
 
@@ -33,6 +34,7 @@ from ..activation_sequence import BASE_MARKER_NAMES, EndocardialActivation, _ver
 from ..eikonal import EikonalSolver
 from ..eikonal import Source as EikonalSource
 from ..units import ureg
+from .cellmodel import CellModel
 from .config import GENERATED_GEOMETRY_TYPES, Config, ConfigError, ms
 from .fields import lookup_field, p1_values
 from .geometry import (
@@ -761,3 +763,86 @@ def read_prepared(
             raise ConfigError(f"{path}: {e}; run `beat activation` to prepare it again") from e
         functions[name].x.scatter_forward()
     return functions
+
+
+def activation_times(
+    conf: Config,
+    recipe: Recipe,
+    geo: CLIGeometry,
+    comm: MPI.Intracomm,
+    prepared: Path | None,
+) -> dolfinx.fem.Function:
+    """When each node is activated under the eikonal method (P1, ms), without
+    ``activation.start``: the times in ``prepared``, or those of a lone ``field`` source, which
+    must be finite everywhere."""
+    source = recipe.source[0]
+    if not isinstance(source, FieldSource):
+        assert prepared is not None  # ensure_prepared
+        return read_prepared(prepared, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
+    with naming(source_name(0, source)):
+        times = field_times(source.field, conf, geo, comm)
+        owned = times.x.array[: times.function_space.dofmap.index_map.size_local]
+        missing = comm.allreduce(int(np.sum(~np.isfinite(owned))), op=MPI.SUM)
+        if missing:
+            raise ConfigError(
+                f"field {source.field!r} has no finite time at {missing} nodes, and "
+                'activation.method = "eikonal" needs one at every node',
+            )
+    times.x.array[:] += ms(source.time)
+    return times
+
+
+# --- the cells' own stimulus -------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CellStimulus:
+    """The names of the parameters of a cell model's own stimulus."""
+
+    start: str
+    period: str
+    duration: str
+    amplitude: str
+    #: Whether the stimulus is on at ``start`` of every period counted from t = 0, so that a start
+    #: after the period never comes; otherwise the periods are counted from ``start``
+    wraps: bool
+
+
+#: ToR-ORd's and ten Tusscher's
+_CELL_STIMULI = (
+    CellStimulus(
+        "i_Stim_Start",
+        "i_Stim_Period",
+        "i_Stim_PulseDuration",
+        "i_Stim_Amplitude",
+        wraps=False,
+    ),
+    CellStimulus("stim_start", "stim_period", "stim_duration", "stim_amplitude", wraps=True),
+)
+
+
+def cell_stimulus(names: Iterable[str]) -> CellStimulus | None:
+    """The stimulus of a cell model with the parameters ``names``; None if it has none that is
+    known."""
+    names = set(names)
+    for known in _CELL_STIMULI:
+        if {known.start, known.period, known.duration, known.amplitude} <= names:
+            return known
+    return None
+
+
+def warn_of_cell_stimulus(cell: CellModel) -> None:
+    """Warn if the cells' own stimulus is on beside the sources of ``[activation]``."""
+    index = cell.module["parameter"]
+    stimulus = cell_stimulus(index)
+    if stimulus is None:
+        return
+    amplitude = index[stimulus.amplitude]
+    regions = [name for name, i in cell.region_ids.items() if cell.parameters[i][amplitude] != 0]
+    if not regions:
+        return
+    where = "" if len(cell.region_ids) == 1 else f" (in the regions {', '.join(regions)})"
+    logger.warning(
+        f"The cell model's own stimulus is on{where}: its cells all fire at once, which hides "
+        f"the activation of [activation]. Set cell.parameters.{stimulus.amplitude} = 0",
+    )

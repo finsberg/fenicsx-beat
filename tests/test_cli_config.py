@@ -400,6 +400,12 @@ def test_order_warning_for_strang_with_backward_euler_pde(tmp_path):
     assert "solver.pde.theta = 1.0" in msg
 
 
+def test_no_order_warning_without_a_pde(tmp_path):
+    """Splitting does nothing then."""
+    conf = _order_conf(tmp_path, "strang", pde={"type": "none"})
+    assert splitting_order_warnings(conf) == []
+
+
 def test_order_warning_skips_irksome_backends(tmp_path):
     conf = _order_conf(tmp_path, "strang", pde={"type": "irksome"}, ode={"type": "irksome"})
     assert splitting_order_warnings(conf) == []

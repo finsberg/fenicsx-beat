@@ -42,10 +42,10 @@ def _run_with_timeout(fn, *args, seconds=60, **kwargs):
         signal.signal(signal.SIGALRM, previous)
 
 
-def _run_config(tmp_path, postprocess):
+def _run_config(tmp_path, postprocess, **over):
     """``beat run`` of the minimal config with this ``[postprocess]``; its loaded config."""
     tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
-    data = minimal_config_dict(tmp_path, postprocess=postprocess)
+    data = minimal_config_dict(tmp_path, postprocess=postprocess, **over)
     path = tmp_path / "config.toml"
     if MPI.COMM_WORLD.rank == 0:
         path.write_text(toml.dumps(data))
@@ -167,6 +167,29 @@ def test_post_ecg_csv(finished, monkeypatch):
     assert not (post / "ecg_leads.csv").exists()
     # Written once, on one rank.
     assert sum(MPI.COMM_WORLD.allgather(writes), []) == ["ecg.csv"]
+
+
+@pytest.mark.postprocess
+def test_post_ecg_of_a_run_without_a_pde(tmp_path):
+    """No PDE used the conductivities of the run: the ECG takes them from the config."""
+    recipe = MPI.COMM_WORLD.bcast(tmp_path, root=0) / "eikonal.toml"
+    if MPI.COMM_WORLD.rank == 0:
+        edge = {"type": "box", "min": [0.0, 0.0], "max": [0.25, 1.0]}
+        table = {"velocity": {"fibre": "0.6 mm/ms"}}
+        recipe.write_text(toml.dumps({"source": [edge], "eikonal": table}))
+    MPI.COMM_WORLD.barrier()
+    foot = {"A": 0.01, "tau_F": "0.1 ms", "V_th": 0.5, "duration": "1 ms"}
+    conf = _run_config(
+        tmp_path,
+        postprocess={},
+        activation={"file": str(recipe), "method": "eikonal", "foot": foot},
+        solver={"dt": "0.1 ms", "end_time": "1 ms", "pde": {"type": "none"}},
+    )
+    header, rows = _post_ecg(conf, electrodes=_ELECTRODES)
+    assert header == ["time", "E1", "E2", "RL"]
+    assert len(rows) == 11
+    np.testing.assert_allclose(rows, _expected_potentials(conf, _ELECTRODES), rtol=1e-12)
+    assert np.abs(rows[-1][1:]).max() > 0  # the wave is on its way
 
 
 @pytest.mark.postprocess

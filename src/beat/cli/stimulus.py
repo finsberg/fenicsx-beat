@@ -8,6 +8,7 @@ amplitude serves every source.
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Literal
 
 from mpi4py import MPI
@@ -17,7 +18,7 @@ import numpy as np
 import pint
 import ufl
 
-from ..activation_sequence import _amplitude as membrane_current_density
+from ..activation_sequence import _membrane_stimulus
 from ..stimulation import (
     Stimulus,
     compute_stimulus_unit,
@@ -27,7 +28,15 @@ from ..stimulation import (
 )
 from ..units import ureg
 from ..utils import interpolation_points
-from .activation import field_times, marked_cells, marker_tags, random_points, source_cells
+from .activation import (
+    endocardial_name,
+    field_times,
+    marked_cells,
+    marker_tags,
+    random_points,
+    read_prepared,
+    source_cells,
+)
 from .config import Config, ConfigError, ms
 from .geometry import CLIGeometry, get_marker
 from .sources import (
@@ -163,33 +172,24 @@ def _cell_times(times: dolfinx.fem.Function, name: str) -> dolfinx.fem.Function:
 def membrane_stimulus(
     times: dolfinx.fem.Function,
     conf: Config,
-    geo: CLIGeometry,
     time: dolfinx.fem.Constant,
     unit: str,
     starts: list[float],
 ) -> Stimulus:
     """The current that switches on each cell at its time in ``times`` (DG0, ms; inf is never)
-    after each of ``starts``.
-
-    As :meth:`beat.activation_sequence.EndocardialActivation.stimulus`, each pulse is averaged
-    over a window of the time step centred on ``time``, so every cell receives the same charge.
-    """
+    after each of ``starts``: that of
+    :meth:`beat.activation_sequence.EndocardialActivation.stimulus`, for several starts."""
     assert conf.activation is not None
-    amp = membrane_current_density(
-        ureg.Quantity(conf.activation.amplitude or MEMBRANE_AMPLITUDE),
-        unit,
-        conf.ep.chi,
+    return _membrane_stimulus(
+        times,
+        time,
+        ms(conf.solver.dt),
+        amplitude=ureg.Quantity(conf.activation.amplitude or MEMBRANE_AMPLITUDE),
+        duration=ms(conf.activation.duration),
+        starts=starts,
+        chi=conf.ep.chi,
+        mesh_unit=unit,
     )
-    duration = ms(conf.activation.duration)
-    dt = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(ms(conf.solver.dt)))
-
-    def overlap(start: float) -> ufl.core.expr.Expr:
-        t_on = times + start
-        length = ufl.min_value(time + dt / 2, t_on + duration) - ufl.max_value(time - dt / 2, t_on)
-        return ufl.max_value(length, 0.0)
-
-    on = [overlap(s) for s in starts]
-    return Stimulus(expr=amp * sum(on[1:], on[0]) / dt, dZ=ufl.dx(domain=geo.mesh))
 
 
 def build_stimuli(
@@ -201,11 +201,13 @@ def build_stimuli(
     t_end_ms: float,
     *,
     comm: MPI.Intracomm,
+    prepared: Path | None = None,
 ) -> StimulusSet:
     """The stimuli of the ``recipe``'s sources, for every beat that starts before ``t_end_ms``.
 
     None without ``[activation]`` or with another method than ``"stimulus"``. ``unit`` is the
-    mesh's. The recipe must have passed :func:`beat.cli.sources.check_recipe`.
+    mesh's, and ``prepared`` the ``activation.h5`` with the times of the ``durrer`` sources. The
+    recipe must have passed :func:`beat.cli.sources.check_recipe`.
     """
     out = StimulusSet()
     activation = conf.activation
@@ -240,10 +242,15 @@ def build_stimuli(
         starts = [beat + ms(source.time) for beat in beats]
         with naming(names[i]):
             if isinstance(source, DurrerSource):
-                raise ConfigError("a durrer source as a stimulus is not available yet")
+                assert prepared is not None  # ensure_prepared
+                name = endocardial_name(i)
+                times = read_prepared(prepared, geo, [name])[name]
+                # the source's own time is in the prepared ones
+                out.stimuli.append(membrane_stimulus(times, conf, time, unit, beats))
+                continue
             if isinstance(source, FieldSource):
                 times = _cell_times(field_times(source.field, conf, geo, comm), names[i])
-                out.stimuli.append(membrane_stimulus(times, conf, geo, time, unit, starts))
+                out.stimuli.append(membrane_stimulus(times, conf, time, unit, starts))
                 continue
             amp = _tissue_amplitude(conf, kinds[i], unit)
             if isinstance(source, RandomEndocardialSource):

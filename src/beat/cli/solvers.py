@@ -13,9 +13,18 @@ import numpy as np
 from ..base_model import BaseModel
 from ..monodomain_model import MonodomainModel
 from ..odesolver import BaseDolfinODESolver, DolfinMultiODESolver, DolfinODESolver
+from ..reaction_eikonal import ExponentialFoot, FootCurrentODESolver
 from ..telemetry import NullMonitor
 from .cellmodel import CellModel, c_step
-from .config import ConfigError, DolfinODE, IrksomeODE, NoPDE, SolverConfig
+from .config import (
+    ActivationConfig,
+    ConfigError,
+    DolfinODE,
+    IrksomeODE,
+    NoPDE,
+    SolverConfig,
+    ms,
+)
 from .stimulus import StimulusSet
 
 logger = logging.getLogger(__name__)
@@ -284,3 +293,22 @@ def build_ode(
     from ..external_operator_odesolver import ExternalOperatorMultiODESolver
 
     return ExternalOperatorMultiODESolver(fun={i: cell.fun for i in ids}, **common)
+
+
+def with_foot(
+    ode: BaseDolfinODESolver,
+    t_a: dolfinx.fem.Function,
+    conf: ActivationConfig,
+) -> FootCurrentODESolver:
+    """``ode`` with the foot current of ``[activation.foot]`` at ``t_a`` (ms) after ``start``, and
+    again every ``period``."""
+    times = dolfinx.fem.Function(t_a.function_space, name=t_a.name)
+    times.x.array[:] = t_a.x.array + ms(conf.start)
+    foot = ExponentialFoot(
+        A=conf.foot.A,
+        tau_F=ms(conf.foot.tau_F),
+        V_th=conf.foot.V_th,
+        duration=ms(conf.foot.duration),
+    )
+    period = None if conf.period is None else ms(conf.period)
+    return FootCurrentODESolver(ode, times, foot, period=period)

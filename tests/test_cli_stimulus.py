@@ -272,11 +272,6 @@ def test_a_marker_that_tags_nothing_is_refused(tmp_path, name, dim):
         build_stimuli(conf, recipe, geo, time, "mm", 1.0, comm=MPI.COMM_WORLD)
 
 
-def test_durrer_is_not_available_yet(tmp_path):
-    with pytest.raises(ConfigError, match=r"source\.0 \(durrer\).*not available yet"):
-        setup(tmp_path, DURRER)
-
-
 def test_no_activation_is_no_stimulus(tmp_path, caplog):
     conf = Config.model_validate(minimal_config_dict(tmp_path, activation=None))
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)

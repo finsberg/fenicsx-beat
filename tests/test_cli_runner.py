@@ -5,6 +5,7 @@ from pathlib import Path
 from mpi4py import MPI
 
 import dolfinx
+import h5py
 import io4dolfinx
 import numpy as np
 import pytest
@@ -169,6 +170,7 @@ def test_restart_rejects_a_recipe_edited_between_its_two_reads(tmp_path, monkeyp
     conf = load_config(cfg, environ={})
     folder = run(conf)
     checkpoint = (folder / RESTART_META).read_text()
+    written = [(folder / name).read_bytes() for name in ("run.json", "config.resolved.toml")]
     times = read_result_times(folder, MPI.COMM_WORLD)
     decide_output = runner.decide_output
 
@@ -183,6 +185,8 @@ def test_restart_rejects_a_recipe_edited_between_its_two_reads(tmp_path, monkeyp
         run(ext, restart=True)
     MPI.COMM_WORLD.barrier()
     assert (folder / RESTART_META).read_text() == checkpoint
+    for name, contents in zip(("run.json", "config.resolved.toml"), written):
+        assert (folder / name).read_bytes() == contents, name
     assert np.array_equal(read_result_times(folder, MPI.COMM_WORLD), times)
 
 
@@ -754,12 +758,9 @@ def test_the_recipe_is_checked_before_the_geometry_is_built(tmp_path, monkeypatc
         runner.build_simulation(conf)
 
 
-@pytest.mark.parametrize("method", ["eikonal", "prescribed"])
-def test_methods_that_are_not_available_yet_are_refused(tmp_path, method):
-    cfg = write_cfg(tmp_path, activation={"method": method, "times": "t_a"})
-    eikonal = {"velocity": {"fibre": "0.6 mm/ms"}}
-    write_recipe(tmp_path / "activation.toml", MOVED, eikonal=eikonal)
-    with pytest.raises(ConfigError, match=f'"{method}" is not available yet'):
+def test_prescribed_is_not_available_yet(tmp_path):
+    cfg = write_cfg(tmp_path, activation={"method": "prescribed", "times": "t_a"})
+    with pytest.raises(ConfigError, match='"prescribed" is not available yet'):
         run(load_config(cfg, environ={}))
 
 
@@ -770,6 +771,79 @@ def test_no_pacing_warning_with_an_activation_period(tmp_path, caplog):
     caplog.set_level(logging.WARNING)
     run(conf)
     assert "does not pace" not in caplog.text
+
+
+# --- the eikonal method -------------------------------------------------------------------
+
+EDGE = {"type": "box", "min": [0.0, 0.0], "max": [0.25, 1.0]}
+#: A foot for Mitchell-Schaeffer, whose v goes from 0 to 1: it stops at v = 0.5
+FOOT = {"A": 0.01, "tau_F": "0.1 ms", "V_th": 0.5, "duration": "1 ms"}
+
+
+def write_eikonal_cfg(tmp_path, end_time="1.6 ms", pde="theta", speed=0.6, **over):
+    """The minimal config activated from its left edge at ``speed`` mm/ms: 1.25 ms to cross."""
+    cfg = write_cfg(
+        tmp_path,
+        activation={"method": "eikonal", "foot": FOOT},
+        solver={"dt": "0.1 ms", "end_time": end_time, "pde": {"type": pde}},
+        **over,
+    )
+    write_recipe(tmp_path / "activation.toml", EDGE, eikonal={"velocity": {"fibre": speed}})
+    return cfg
+
+
+@pytest.mark.parametrize("pde", ["theta", "none"])
+def test_eikonal_restarts_bit_for_bit(tmp_path, pde):
+    """The checkpoint is taken while the wave crosses the tissue."""
+    full = load_config(write_eikonal_cfg(tmp_path / "a", pde=pde), environ={})
+    run(full)
+    cfg = write_eikonal_cfg(tmp_path / "b", end_time="0.8 ms", pde=pde)
+    run(load_config(cfg, environ={}))
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="1.6 ms"'])
+    run(ext, restart=True)
+    final = _final_v(full)
+    assert np.array_equal(final, _final_v(ext))
+    assert final.min() > 0.5  # every node fired
+
+
+@pytest.mark.parametrize("change", ["deleted", "stale"])
+def test_a_restart_never_prepares_the_activation(tmp_path, change):
+    cfg = write_eikonal_cfg(tmp_path, end_time="0.2 ms")
+    folder = run(load_config(cfg, environ={}))
+    prepared = tmp_path / "activation.h5"
+    record = (folder / "run.json").read_bytes()
+    if MPI.COMM_WORLD.rank == 0:
+        if change == "deleted":
+            prepared.unlink()
+        else:
+            with h5py.File(prepared, "r+") as f:
+                f.attrs["beat_activation"] = json.dumps({"fingerprint": "another"})
+    MPI.COMM_WORLD.barrier()
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"'])
+    with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
+        run(ext, restart=True)
+    MPI.COMM_WORLD.barrier()
+    assert prepared.exists() == (change == "stale")
+    assert (folder / "run.json").read_bytes() == record
+
+
+def test_beat_run_rebuilds_a_stale_activation(tmp_path, caplog):
+    from beat.cli import main
+
+    caplog.set_level(logging.INFO)
+    cfg = write_eikonal_cfg(tmp_path)
+    conf = load_config(cfg, environ={})
+    assert main(["run", str(cfg)]) == 0
+    assert _final_v(conf).min() > 0.5  # the wave crossed the tissue
+    caplog.clear()
+    write_eikonal_cfg(tmp_path, speed=0.3, pde="none")
+    assert main(["run", str(cfg), "--overwrite"]) == 0
+    if MPI.COMM_WORLD.rank == 0:
+        assert f"Wrote the activation times to {tmp_path / 'activation.h5'}" in caplog.text
+    for _, f in list(_saved(conf, "v"))[-1:]:  # at 1.6 ms, half a ms after the foot starts
+        x = f.function_space.tabulate_dof_coordinates()[:, 0]
+        fired = np.array_equal(f.x.array > 0.1, (x - 0.25) / 0.3 < 1.2)
+        assert MPI.COMM_WORLD.allreduce(fired, op=MPI.LAND)
 
 
 # --- no PDE ------------------------------------------------------------------------------

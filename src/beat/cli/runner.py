@@ -52,7 +52,7 @@ import numpy as np
 
 from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
-from .activation import ensure_prepared
+from .activation import activation_times, ensure_prepared, warn_of_cell_stimulus
 from .calibration import FOLDER as CALIBRATION_FOLDER
 from .calibration import conductivities as resolve_conductivities
 from .cellmodel import CellModel, build_cell_model, build_regions, state_index
@@ -61,7 +61,7 @@ from .fields import lookup_field
 from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
 from .overrides import dump_config, legacy_defaults_hint, physics_hash
-from .solvers import build_ode, build_pde, check_backends_available, ode_space
+from .solvers import build_ode, build_pde, check_backends_available, ode_space, with_foot
 from .sources import Recipe, config_recipe
 from .stimulus import StimulusSet, build_stimuli
 
@@ -443,11 +443,13 @@ def build_simulation(
     monitor=None,
     *,
     prepare: bool = True,
+    restart: bool = False,
 ) -> Simulation:
     """Build every model/solver the run needs.
 
     ``prepare=False`` refuses a ``type = "file"`` geometry or an ``activation.h5`` that is missing
-    or out of date with its recipe, instead of building it.
+    or out of date with its recipe, instead of building it. A ``restart`` never computes
+    ``activation.h5``: it continues with the times the run started with, or is refused.
 
     ``check_backends_available`` must run before *any* UFL form is processed: Irksome has to be
     imported before UFL forms are built (import-order requirement), and a missing optional
@@ -458,9 +460,14 @@ def build_simulation(
     # The geometry first: the cell model's caches go into the output folder, which a run that
     # `--no-prepare` refuses must not create.
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
-    ensure_prepared(conf, recipe, geo, comm, prepare=prepare)
-    if conf.activation is not None and conf.activation.method != "stimulus":
-        raise ConfigError(f'activation.method = "{conf.activation.method}" is not available yet')
+    prepared = ensure_prepared(conf, recipe, geo, comm, prepare=prepare and not restart)
+    method = None if conf.activation is None else conf.activation.method
+    if method == "prescribed":
+        raise ConfigError(f'activation.method = "{method}" is not available yet')
+    t_a = None
+    if method == "eikonal":
+        assert recipe is not None  # config_recipe
+        t_a = activation_times(conf, recipe, geo, comm, prepared)
     # Not before: the hash of a geometry file depends on the unit it records.
     physics = physics_hash(conf, recipe)
     V_ode = ode_space(geo.mesh)
@@ -472,9 +479,20 @@ def build_simulation(
     cell = build_cell_model(conf.cell, conf.output.folder, comm, region_ids=regions.ids)
     for name in conf.output.fields:
         state_index(cell, name)
+    if method is not None:
+        warn_of_cell_stimulus(cell)
     unit = mesh_unit(conf, geo)
     time = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(0.0))
-    stimuli = build_stimuli(conf, recipe, geo, time, unit, conf.solver.t_end_ms(), comm=comm)
+    stimuli = build_stimuli(
+        conf,
+        recipe,
+        geo,
+        time,
+        unit,
+        conf.solver.t_end_ms(),
+        comm=comm,
+        prepared=prepared,
+    )
     g = resolve_conductivities(conf, geo, comm, cell)
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers, g)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
@@ -482,7 +500,10 @@ def build_simulation(
     if conf.solver.pde.type != "none":
         pde = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
     v_pde = None if pde is None else pde.v
-    ode = build_ode(conf.solver, cell, regions.markers, geo.mesh, v_pde, time, monitor=monitor)
+    ode: Any = build_ode(conf.solver, cell, regions.markers, geo.mesh, v_pde, time, monitor=monitor)
+    if t_a is not None:
+        assert conf.activation is not None
+        ode = with_foot(ode, t_a, conf.activation)
     # SolverConfig's validator always resolves merge_half_steps to a bool
     assert conf.solver.merge_half_steps is not None
     solver = SplittingSolver(
@@ -568,6 +589,17 @@ def _write_restart(sim: Simulation, t: float, step: int, write_data: bool = True
     )
 
 
+def _check_restart_physics(sim: Simulation) -> None:
+    """Refuse to continue a checkpoint with other physics than its own.
+
+    decide_output has compared them already, but it and build_simulation each read
+    activation.file: an edit in between must not go unseen.
+    """
+    recorded = read_restart_meta(sim.conf.output.folder).get("physics_hash", "")
+    if sim.geo.mesh.comm.allreduce(recorded != sim.physics_hash, op=MPI.LOR):
+        raise ConfigError(_restart_refusal(sim.conf, recorded))
+
+
 def _load_restart(sim: Simulation) -> tuple[int, float, np.ndarray]:
     """Restore the PDE and ODE state from the latest checkpoint.
 
@@ -580,11 +612,6 @@ def _load_restart(sim: Simulation) -> tuple[int, float, np.ndarray]:
     folder = sim.conf.output.folder
     comm = sim.geo.mesh.comm
     meta = read_restart_meta(folder)
-    # decide_output and build_simulation each read activation.file: an edit in between must not
-    # continue the checkpoint with other physics.
-    recorded = meta.get("physics_hash", "")
-    if comm.allreduce(recorded != sim.physics_hash, op=MPI.LOR):
-        raise ConfigError(_restart_refusal(sim.conf, recorded))
     if meta["state_names"] != sim.cell.state_names:
         raise ConfigError(
             f"Cannot restart: checkpoint states {meta['state_names']} differ from the cell "
@@ -666,7 +693,8 @@ def run(
     """Run the simulation described by ``conf``; return the output folder.
 
     ``prepare=False`` (``--no-prepare``) refuses a geometry file or an ``activation.h5`` that is
-    missing or stale with respect to its recipe instead of building it.
+    missing or stale with respect to its recipe instead of building it. A ``restart`` refuses
+    such an ``activation.h5`` too.
 
     Raises :class:`ConfigError` (exit code 1) for configuration problems and
     :class:`SolverFailure` (exit code 2) for anything failing at runtime.
@@ -688,7 +716,9 @@ def run(
         logger.warning(warning)
     monitor = PerformanceMonitor(comm=comm) if conf.output.performance else None
     try:
-        sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare)
+        sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare, restart=restart)
+        if restart:
+            _check_restart_physics(sim)
     except (ConfigError, SolverFailure):
         raise
     except Exception as e:
