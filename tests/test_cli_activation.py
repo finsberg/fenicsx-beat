@@ -1299,6 +1299,12 @@ def test_prescribed_beside_regions(shared, backend):
         states = sim.ode.values(i)
         assert_same(states, np.repeat(paced[i][:, None], states.shape[1], axis=1))
         assert sim.ode.parameters[i].shape == (sim.ode.num_parameters(i), sim.ode.num_points(i))
+    # each region keeps its own other values
+    g_CaL = sim.cell.module["parameter"]["g_CaL"]
+    default = sim.cell.module["init_parameter_values"]()[g_CaL]
+    assert default > 0
+    assert_same(sim.ode.parameters[ids["mid"]][g_CaL], 0.0)
+    assert_same(sim.ode.parameters[ids["endo"]][g_CaL], default)
     (first, second), x = jumps(sim)
     assert_between(first - measured(x.T), -0.05, 0.05)
     assert_between(second - measured(x.T) - PERIOD, -0.05, 0.05)
@@ -1426,3 +1432,52 @@ def test_prescribed_refuses_nodes_that_would_never_fire(shared):
     )
     assert_between(first - 2.0 - late(x.T), -0.05, 0.05)
     assert_between(second - first, PERIOD - 0.05 - 1e-9, PERIOD + 0.05 + 1e-9)
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [{}, {"ode_file": str(TOR_ORD), "v_name": "v"}],
+    ids=["tt", "tor_ord"],
+)
+def test_prescribed_refuses_times_before_the_run(shared, cell):
+    """Such a node misses its first beat, which without a period is its only one."""
+
+    def early(x):  # the 3 vertices of the left edge
+        return np.where(x[0] < 1e-9, -1.5, x[0])
+
+    with pytest.raises(ConfigError, match=r" 3 nodes.*-0\.5 ms.*activation\.start"):
+        build_simulation(prescribed(shared, early, cell=cell, start="1 ms"))
+    build_simulation(prescribed(shared, early, cell=cell, start="1.5 ms"))
+
+
+def test_prescribed_refuses_a_pulse_the_period_cuts(shared):
+    """Ten Tusscher's stimulus ends with the period: one cut to 0.4 of its 1 ms fires nothing."""
+
+    def until(last):  # the 3 vertices of the right edge at ``last``
+        return lambda x: np.where(x[0] > 3.0 - 1e-9, last, x[0])
+
+    beats = {"start": "2 ms", "period": f"{PERIOD} ms"}
+    build_simulation(prescribed(shared, until(17.0), **beats))  # the whole pulse, to 20 ms
+    with pytest.raises(ConfigError, match=r" 3 nodes.*cut.*19 ms.*activation\.period"):
+        build_simulation(prescribed(shared, until(17.05), **beats))
+    # the pulse is as long as the node's own region has it: the right edge is mid
+    longer = {"parameters": {"stim_duration": 3.0}}
+    for region, refused in (("endo", False), ("mid", True)):
+        cell = {"layers": LAYERS, "regions": {region: longer}}
+        conf = prescribed(shared, until(16.0), cell=cell, **beats)
+        if refused:
+            with pytest.raises(ConfigError, match=r" 3 nodes.*cut.*17 ms"):
+                build_simulation(conf)
+        else:
+            build_simulation(conf)
+
+
+def test_a_start_parameter_alone_warns_of_the_models_own_period(shared, caplog):
+    def warned(**names):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            build_simulation(prescribed(shared, cell=other_names(shared), **names))
+        return "activation.period_parameter" in caplog.text
+
+    assert warned(start_parameter="on_at")
+    assert not warned(start_parameter="on_at", period_parameter="every")

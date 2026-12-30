@@ -875,6 +875,8 @@ def warn_of_cell_stimulus(cell: CellModel, conf: CellConfig) -> None:
 
 #: The period (ms) of a cell stimulus that is to fire once
 NEVER_AGAIN = 1e9
+#: Round-off (ms) allowed in the comparisons of times
+_TIME_TOL = 1e-9
 
 
 def _stimulus_parameter(key: str, given: str | None, found: str | None, cell: CellModel) -> str:
@@ -891,6 +893,23 @@ def _stimulus_parameter(key: str, given: str | None, found: str | None, cell: Ce
     return found
 
 
+def _stimulus_durations(
+    cell: CellModel,
+    stimulus: CellStimulus,
+    markers: dolfinx.fem.Function | None,
+    num_dofs: int,
+) -> np.ndarray:
+    """How long (ms) the cells' own stimulus is on at every dof, in the region ``markers`` puts it
+    in; without them, the longest of the regions."""
+    index = cell.module["parameter"][stimulus.duration]
+    durations = {i: float(parameters[index]) for i, parameters in cell.parameters.items()}
+    out = np.full(num_dofs, max(durations.values()))
+    if markers is not None:
+        for i, duration in durations.items():
+            out[markers.x.array == i] = duration
+    return out
+
+
 def prescribed_parameters(
     conf: Config,
     geo: CLIGeometry,
@@ -903,9 +922,10 @@ def prescribed_parameters(
 
     By name: the stimulus's start (ms), one value per dof of the P1 space, ghosts included, and
     its period, :data:`NEVER_AGAIN` without ``activation.period``. Refused if a node would not
-    fire: one without a finite time, one in a region whose stimulus is off, or one whose time is
-    not before the period if the model's stimulus wraps. ``markers`` holds each node's
-    region; without it every region of ``cell`` counts as having nodes.
+    fire: one without a finite time or with one before t = 0, one in a region whose stimulus is
+    off, or one whose stimulus the end of the period would cut, if the model's stimulus wraps.
+    ``markers`` holds each node's region; without it every region of ``cell`` counts as having
+    nodes.
     """
     activation = conf.activation
     assert activation is not None and activation.times is not None  # ActivationConfig
@@ -925,6 +945,12 @@ def prescribed_parameters(
             cell,
         )
         out[period] = NEVER_AGAIN if activation.period is None else ms(activation.period)
+    else:
+        logger.warning(
+            f"The cell model fires again after its own period, if its stimulus ({start}) has one: "
+            "name that parameter in activation.period_parameter to fire once, or set "
+            "activation.period too to choose it",
+        )
 
     if known is not None and start == known.start:
         amplitude = cell.module["parameter"][known.amplitude]
@@ -942,13 +968,24 @@ def prescribed_parameters(
         times = _finite_field_times(activation.times, conf, geo, comm)
     V = times.function_space
     fires = ms(activation.start) + times.x.array.real
+    early = _count_nodes(fires < -_TIME_TOL, V, comm)
+    if early:
+        first = comm.allreduce(float(fires.min(initial=np.inf)), op=MPI.MIN)
+        raise ConfigError(
+            f"activation.times: {early} nodes would fire before the run starts at t = 0, the first "
+            f"at {first:.6g} ms, and so miss that beat: set a larger activation.start",
+        )
     if activation.period is not None and known is not None and start == known.start and known.wraps:
-        late = _count_nodes(fires >= ms(activation.period), V, comm)
+        latest = ms(activation.period) - _stimulus_durations(cell, known, markers, len(fires))
+        cut = fires > latest + _TIME_TOL
+        late = _count_nodes(cut, V, comm)
         if late:
+            last = comm.allreduce(float(latest[cut].min(initial=np.inf)), op=MPI.MIN)
             raise ConfigError(
-                f"activation.times: {late} nodes would never fire: this cell model counts the "
-                f"start of its stimulus ({start}) from the start of each period, so activation."
-                f"start plus the time must be less than activation.period ({activation.period})",
+                f"activation.times: at {late} nodes the end of the period would cut the stimulus, "
+                "which may then not fire them: this cell model counts its start from the start of "
+                f"each period. activation.start plus the time must be at most {last:.6g} ms; or "
+                f"set a longer activation.period ({activation.period})",
             )
     out[start] = fires
     return out
