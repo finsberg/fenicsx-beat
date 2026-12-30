@@ -259,6 +259,19 @@ def test_the_error_names_the_source(tmp_path, source, message):
         setup(tmp_path, source, amplitude=amplitude)
 
 
+@pytest.mark.parametrize(("name", "dim"), [("SCAR", 2), ("NOWHERE", 1)])
+def test_a_marker_that_tags_nothing_is_refused(tmp_path, name, dim):
+    conf = Config.model_validate(minimal_config_dict(tmp_path))
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    none = np.zeros(0, dtype=np.int32)
+    geo.cfun = dolfinx.mesh.meshtags(geo.mesh, 2, none, none)
+    geo.markers[name] = (99, dim)
+    recipe = Recipe.model_validate({"source": [{**MARKER, "marker": name}]})
+    time = dolfinx.fem.Constant(geo.mesh, 0.0)
+    with pytest.raises(ConfigError, match=rf"source\.0 \(marker\).*'{name}'.*no "):
+        build_stimuli(conf, recipe, geo, time, "mm", 1.0, comm=MPI.COMM_WORLD)
+
+
 def test_durrer_is_not_available_yet(tmp_path):
     with pytest.raises(ConfigError, match=r"source\.0 \(durrer\).*not available yet"):
         setup(tmp_path, DURRER)

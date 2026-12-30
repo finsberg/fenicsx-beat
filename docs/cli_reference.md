@@ -480,7 +480,7 @@ Random endocardial points, each with a random delay (a crude Purkinje network).
 | `type` | 'random_endocardial' | `'random_endocardial'` |  |
 | `markers` | list[str] (optional) | – | Facet markers of the endocardium. Default: ["ENDO"] if present, else ["LV_ENDO", "RV_ENDO"] (UKB) if present, else ["LV", "RV"] (BiV ellipsoid) |
 | `num_points` | int | `200` |  |
-| `delay_range` | tuple[Quantity, Quantity] | `('0 ms', '4 ms')` | Range of the points' delays, added to `time` |
+| `delay_range` | tuple[Quantity, Quantity] | `('0 ms', '4 ms')` | Range of the points' delays, added to `time`. Under eikonal a point that the wave from the others reaches first still keeps its own delay |
 | `seed` | int | `0` |  |
 | `tol` | float | `1.0` | Radius around each point, in the mesh unit |
 

@@ -5,8 +5,9 @@ The recipe lists ``[[source]]`` tables and, for ``method = "eikonal"``, an ``[ei
 how it activates the tissue. Like ``config.py``, this module must not import dolfinx.
 """
 
+import contextlib
 from pathlib import Path
-from typing import Annotated, Literal, Union
+from typing import Annotated, Iterator, Literal, Union
 
 import toml
 from pint import Quantity
@@ -80,7 +81,8 @@ class RandomEndocardialSource(_SourceBase):
     num_points: int = Field(default=200, ge=1)
     delay_range: tuple[Time, Time] = Field(
         default_factory=lambda: (_q("0 ms"), _q("4 ms")),
-        description="Range of the points' delays, added to `time`",
+        description="Range of the points' delays, added to `time`. Under eikonal a point that the "
+        "wave from the others reaches first still keeps its own delay",
     )
     seed: int = 0
     tol: float = Field(
@@ -228,9 +230,30 @@ def check_recipe(conf: Config, recipe: Recipe) -> None:
         _check_amplitude(activation.amplitude, recipe)
 
 
+def config_recipe(conf: Config) -> Recipe | None:
+    """The recipe ``conf``'s ``[activation]`` names, checked against it; None if its method
+    reads none (or there is no ``[activation]``)."""
+    activation = conf.activation
+    if activation is None or activation.method == "prescribed":
+        return None
+    assert activation.file is not None  # ActivationConfig requires it
+    recipe = load_recipe(activation.file)
+    check_recipe(conf, recipe)
+    return recipe
+
+
 def source_name(i: int, source: Source) -> str:
     """How the errors and the log name the recipe's ``i``-th source."""
     return f"source.{i} ({source.type})"
+
+
+@contextlib.contextmanager
+def naming(source: str) -> Iterator[None]:
+    """Name ``source`` in the ConfigErrors of the block."""
+    try:
+        yield
+    except ConfigError as e:
+        raise ConfigError(f"{source}: {e}") from e
 
 
 def _named(recipe: Recipe, types: tuple[str, ...]) -> list[str]:

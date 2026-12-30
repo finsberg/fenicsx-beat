@@ -1,18 +1,38 @@
 """Where and when the sources of ``activation.toml`` start: cells, points and time fields."""
 
+import dataclasses
 import logging
+from pathlib import Path
 
 from mpi4py import MPI
 
 import dolfinx
+import h5py
 import numpy as np
 import pytest
-from cli_helpers import minimal_config_dict
+import toml
+from cli_helpers import in_input_order, minimal_config_dict
 
-from beat.cli.activation import field_times, random_points, source_cells
+import beat.cli.activation as activation
+from beat.activation_sequence import EndocardialActivation
+from beat.cli.activation import (
+    ACTIVATION_TIME,
+    eikonal_times,
+    endocardial_name,
+    ensure_prepared,
+    field_times,
+    fingerprint,
+    needs_preparing,
+    prepared_path,
+    random_points,
+    read_prepared,
+    seed_times,
+    source_cells,
+)
 from beat.cli.config import Config, ConfigError
-from beat.cli.geometry import build_geometry
-from beat.cli.sources import BoxSource, PointSource, RandomEndocardialSource
+from beat.cli.geometry import CLIGeometry, build_geometry
+from beat.cli.sources import BoxSource, PointSource, RandomEndocardialSource, Recipe, load_recipe
+from beat.units import ureg
 
 
 def square(comm=MPI.COMM_WORLD, dx=0.25):
@@ -199,3 +219,618 @@ def test_field_keeps_its_non_finite_nodes_to_themselves(tmp_path):
     times = field_times("t_a", conf, geo, MPI.COMM_WORLD)
     x = times.function_space.tabulate_dof_coordinates()[:, 0]
     np.testing.assert_array_equal(np.isfinite(times.x.array), x <= 0.6)
+
+
+# --- activation times ---------------------------------------------------------------------
+
+SPEED = {"velocity": {"fibre": "0.6 mm/ms"}}
+
+
+def eikonal_conf(geometry, **activation):
+    return Config.model_validate(
+        {
+            "geometry": geometry,
+            "cell": {"ode_file": "m.ode"},
+            "activation": {"file": "activation.toml", "method": "eikonal", **activation},
+            "solver": {"dt": "0.1 ms", "end_time": "1 ms"},
+        },
+    )
+
+
+def square_conf(dx=0.25, **activation):
+    square = {"type": "rectangle", "lx": 1.0, "ly": 1.0, "dx": dx, "unit": "mm"}
+    return eikonal_conf(square, **activation)
+
+
+def slab_conf(**fibers):
+    slab = {"type": "box_slab", "lx": 1.0, "ly": 1.0, "lz": 1.0, "dx": 0.5, "unit": "mm"}
+    return eikonal_conf({**slab, "fibers": fibers} if fibers else slab)
+
+
+def recipe_of(*sources, **eikonal):
+    return Recipe.model_validate({"source": list(sources), "eikonal": {**SPEED, **eikonal}})
+
+
+def solve(conf, *sources, geo=None, unit="mm", **eikonal):
+    """The eikonal times of ``sources`` and the coordinates of their dofs."""
+    geo = geo or build_geometry(conf.geometry, MPI.COMM_WORLD)
+    times = eikonal_times(recipe_of(*sources, **eikonal), conf, geo, unit)
+    return times.x.array.copy(), times.function_space.tabulate_dof_coordinates()
+
+
+def box(lo, hi, time="0 ms"):
+    return {"type": "box", "min": lo, "max": hi, "time": time}
+
+
+def test_eikonal_from_a_box_is_exact_on_a_line():
+    """A plane wave: the box spans the height of the square."""
+    t, x = solve(square_conf(), box([0, 0], [0.25, 1], "2 ms"), latency="1.5 ms")
+    expected = 2 + 1.5 + np.maximum(x[:, 0] - 0.25, 0) / 0.6
+    np.testing.assert_allclose(t, expected, rtol=0, atol=1e-10)
+
+
+def test_eikonal_is_refused_on_a_line_mesh():
+    conf = eikonal_conf({"type": "interval", "length": 1.0, "dx": 0.25, "unit": "mm"})
+    with pytest.raises(ConfigError, match=r"geometry.*interval.*2-D or 3-D"):
+        solve(conf, box([0], [0.25]))
+
+
+def global_values(f):
+    """The dofs' coordinates and values on every rank's owned part, on every rank."""
+    n = f.function_space.dofmap.index_map.size_local
+    comm = f.function_space.mesh.comm
+    x = np.concatenate(comm.allgather(f.function_space.tabulate_dof_coordinates()[:n]))
+    return x, np.concatenate(comm.allgather(f.x.array[:n]))
+
+
+@pytest.mark.parametrize(
+    ("source", "seeds"),
+    [
+        (box([0, 0], [0.5, 0.25]), lambda x: (x[:, 0] < 0.51) & (x[:, 1] < 0.26)),
+        # the cell with the nearest midpoint, (1/12, 1/6)
+        ({"type": "point", "point": [0.08, 0.17]}, [[0, 0], [0, 0.25], [0.25, 0.25]]),
+        ({"type": "marker", "marker": "X1"}, lambda x: x[:, 0] > 0.99),
+        ({"type": "marker", "marker": "SCAR"}, lambda x: x[:, 0] > 0.49),
+    ],
+    ids=["box", "point", "facets", "cells"],
+)
+def test_eikonal_seeds_each_source_type(source, seeds):
+    conf = square_conf()
+    geo = with_scar(build_geometry(conf.geometry, MPI.COMM_WORLD))
+    recipe = recipe_of({**source, "time": "3 ms"})
+    times = seed_times(recipe.source[0], conf, geo, "mm")
+    x, t = global_values(times)
+    if callable(seeds):
+        expected = seeds(x)
+    else:
+        expected = np.min([np.linalg.norm(x[:, :2] - s, axis=1) for s in seeds], axis=0) < 1e-12
+    np.testing.assert_array_equal(t, np.where(expected, 3.0, np.inf))
+    # ghosts too
+    before = times.x.array.copy()
+    times.x.scatter_forward()
+    np.testing.assert_array_equal(times.x.array, before)
+    # and the solve starts there: the earliest vertices are the seeds
+    _, t_a = global_values(eikonal_times(recipe, conf, geo, "mm"))
+    np.testing.assert_array_equal(t_a == t_a.min(), expected)
+    assert t_a.min() == 3.0
+
+
+def with_scar(geo, where=lambda x: x[0] >= 0.5 - 1e-12):
+    scar = dolfinx.mesh.locate_entities(geo.mesh, 2, where)
+    geo.cfun = dolfinx.mesh.meshtags(geo.mesh, 2, scar, np.full(len(scar), 7, dtype=np.int32))
+    geo.markers["SCAR"] = (7, 2)
+    return geo
+
+
+def test_eikonal_seeds_random_points_with_their_delays():
+    conf = square_conf()
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    source = RandomEndocardialSource(
+        markers=["X0"],
+        num_points=2,
+        seed=3,
+        delay_range=("1 ms", "2 ms"),
+        time="10 ms",
+    )
+    x, t = global_values(seed_times(source, conf, geo, "mm"))
+    chosen = random_points(source, geo)
+    expected = np.full(len(x), np.inf)
+    for p, delay in zip(chosen.points, chosen.delays_ms):  # the two vertices of each facet
+        near = np.linalg.norm(x - p, axis=1) < 0.125 + 1e-12
+        assert near.sum() == 2
+        expected[near] = np.minimum(expected[near], 10 + delay)
+    np.testing.assert_allclose(t, expected, rtol=1e-14)
+
+
+@pytest.mark.parametrize("late", ["0 ms", "0.2 ms", "5 ms"])
+def test_eikonal_of_two_sources_is_their_minimum(late):
+    """Also where the wave of the first passes the second before it starts (5 ms)."""
+    conf = square_conf(dx=0.125)
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    a, b = box([0, 0], [0.25, 0.25]), box([0.75, 0.5], [1, 1], late)
+    both, _ = solve(conf, a, b, geo=geo)
+    first, _ = solve(conf, a, geo=geo)
+    second, _ = solve(conf, b, geo=geo)
+    np.testing.assert_allclose(both, np.minimum(first, second), rtol=0, atol=1e-6)
+    if late == "5 ms":  # the second box is activated by the first wave
+        np.testing.assert_allclose(both, first, rtol=0, atol=1e-6)
+
+
+def test_a_part_no_source_reaches_is_refused():
+    conf = square_conf()
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    apart = dolfinx.mesh.locate_entities(geo.mesh, 2, lambda x: x[0] <= 0.25 + 1e-12)
+    far = dolfinx.mesh.locate_entities(geo.mesh, 2, lambda x: x[0] >= 0.5 - 1e-12)
+    cells = np.unique(np.concatenate([apart, far])).astype(np.int32)
+    geo = CLIGeometry(mesh=dolfinx.mesh.create_submesh(geo.mesh, 2, cells)[0])
+    left, right = box([0, 0], [0.25, 1]), box([0.5, 0], [1, 1])
+    with pytest.raises(ConfigError, match=r"15 vertices.*no source reaches"):
+        solve(conf, left, geo=geo)
+    t, _ = solve(conf, left, right, geo=geo)  # each source reaches its own part
+    assert np.all(t == 0)
+
+
+def test_empty_marker_is_refused():
+    conf = square_conf()
+    geo = with_scar(build_geometry(conf.geometry, MPI.COMM_WORLD), lambda x: x[0] > 5)
+    geo.markers["NOWHERE"] = (99, 1)
+    for name in ("SCAR", "NOWHERE"):
+        with pytest.raises(ConfigError, match=rf"source\.0 \(marker\).*'{name}'.*no "):
+            solve(conf, {"type": "marker", "marker": name}, geo=geo)
+
+
+# --- velocities ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fibers", "velocity", "message"),
+    [
+        ({"type": "axis", "direction": "x"}, {}, r"eikonal\.velocity\.sheet"),
+        (
+            {"type": "axis", "direction": "x"},
+            {"sheet": "0.4 mm/ms", "normal": "0.2 mm/ms"},
+            r"normal.*sheets",
+        ),
+        ({"type": "isotropic"}, {"sheet": "0.4 mm/ms"}, r"sheet.*isotropic"),
+        ({"type": "isotropic"}, {"normal": "0.4 mm/ms"}, r"normal.*isotropic"),
+    ],
+)
+def test_velocity_refusals(fibers, velocity, message):
+    source = box([0, 0, 0], [0.5, 1, 1])
+    with pytest.raises(ConfigError, match=message):
+        solve(slab_conf(**fibers), source, velocity={"fibre": "0.6 mm/ms", **velocity})
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("fibers", "velocity", "speeds"),
+    [
+        ({"direction": "x"}, {"sheet": 0.3}, (0.6, 0.3, 0.3)),
+        ({"direction": "x", "sheet": "z"}, {"sheet": 0.3, "normal": 0.2}, (0.6, 0.2, 0.3)),
+        ({"direction": "x", "sheet": "z"}, {"sheet": 0.3}, (0.6, 0.3, 0.3)),
+    ],
+    ids=["no sheets", "sheets", "default normal"],
+)
+def test_velocities_follow_the_fibres(fibers, velocity, speeds, axis):
+    """A plane wave along each axis travels at the velocity of the direction it is."""
+    hi = [1.0, 1.0, 1.0]
+    hi[axis] = 0.5
+    conf = slab_conf(type="axis", **fibers)
+    t, x = solve(conf, box([0, 0, 0], hi), velocity={"fibre": 0.6, **velocity})
+    expected = np.maximum(x[:, axis] - 0.5, 0) / speeds[axis]
+    np.testing.assert_allclose(t, expected, rtol=0, atol=1e-10)
+
+
+def test_velocities_on_a_flat_mesh():
+    """In 2-D the sheet velocity is the one across the fibres, and there is no normal."""
+    square = {"type": "rectangle", "lx": 1.0, "ly": 1.0, "dx": 0.25, "unit": "mm"}
+    conf = eikonal_conf({**square, "fibers": {"type": "axis", "direction": "x"}})
+    t, x = solve(conf, box([0, 0], [1, 0.25]), velocity={"fibre": 0.6, "sheet": 0.3})
+    np.testing.assert_allclose(t, np.maximum(x[:, 1] - 0.25, 0) / 0.3, rtol=0, atol=1e-10)
+    with pytest.raises(ConfigError, match=r"velocity\.normal.*2-D"):
+        solve(conf, box([0, 0], [1, 0.25]), velocity={"fibre": 0.6, "sheet": 0.3, "normal": 0.2})
+
+
+# --- durrer -------------------------------------------------------------------------------
+
+ANTERIOR = [0.0, 5.0, 0.0]
+
+
+@pytest.fixture(scope="module")
+def biv(tmp_path_factory):
+    folder = MPI.COMM_WORLD.bcast(tmp_path_factory.mktemp("biv"), root=0)
+    conf = eikonal_conf(
+        {
+            "type": "biv_ellipsoid",
+            "char_length": 0.7,
+            "unit": "cm",
+            "folder": str(folder),
+            "fibers": {"type": "isotropic"},
+        },
+    )
+    return conf, build_geometry(conf.geometry, MPI.COMM_WORLD)
+
+
+def durrer(**over):
+    return {"type": "durrer", "anterior": {"point": ANTERIOR}, **over}
+
+
+def with_region(geo, name, inside):
+    """``geo`` with the cells whose midpoint is ``inside`` as the cell region ``name``."""
+    tdim = geo.mesh.topology.dim
+    imap = geo.mesh.topology.index_map(tdim)
+    cells = np.arange(imap.size_local + imap.num_ghosts, dtype=np.int32)
+    cells = cells[inside(dolfinx.mesh.compute_midpoints(geo.mesh, tdim, cells))]
+    cfun = dolfinx.mesh.meshtags(geo.mesh, tdim, cells, np.full(len(cells), 77, dtype=np.int32))
+    return dataclasses.replace(geo, cfun=cfun, markers={**geo.markers, name: (77, tdim)})
+
+
+def test_durrer_times_match_the_library(biv):
+    conf, geo = biv
+    t, _ = solve(conf, durrer(velocity="1.5 mm/ms"), geo=geo, unit="cm")
+    library = EndocardialActivation.from_geometry(
+        geo,
+        mesh_unit="cm",
+        anterior_point=ANTERIOR,
+        conduction_velocity=ureg.Quantity(1.5, "mm/ms"),
+    )
+    directions = [dolfinx.fem.Constant(geo.mesh, e) for e in np.eye(3)]
+    expected = library.volume_activation_times([ureg.Quantity(0.6, "mm/ms")] * 3, directions)
+    np.testing.assert_array_equal(t, expected.x.array)
+
+
+def test_durrer_reads_old_and_standard_marker_names(biv):
+    conf, geo = biv
+    assert {"LV", "RV"} <= set(geo.markers)
+    new = {{"LV": "LV_ENDO", "RV": "RV_ENDO"}.get(k, k): v for k, v in geo.markers.items()}
+    new["RV"] = (1, 3)  # the AHA segment, a cell marker
+    renamed = dataclasses.replace(geo, markers=new)
+    old_names, _ = solve(conf, durrer(), geo=geo, unit="cm")
+    new_names, _ = solve(conf, durrer(), geo=renamed, unit="cm")
+    np.testing.assert_array_equal(old_names, new_names)
+
+
+@pytest.mark.parametrize("name", ["RV", "EPI", "BASE"])
+def test_durrer_lists_the_markers_it_misses(biv, name):
+    conf, geo = biv
+    markers = {k: v for k, v in geo.markers.items() if k != name}
+    with pytest.raises(ConfigError, match=rf"source\.0 \(durrer\).*{name}"):
+        solve(conf, durrer(), geo=dataclasses.replace(geo, markers=markers), unit="cm")
+
+
+def test_durrer_leaves_out_valve_facets(biv):
+    conf, geo = biv
+    # a slice of the LV's free wall, well below max_height
+    valve = with_region(geo, "MITRAL_VALVE", lambda x: (x[:, 0] < -1) & (np.abs(x[:, 2] + 1) < 1))
+    cells = valve.cfun.indices
+    stimulated = {}
+    for selected in ("myocardium", "all"):
+        source = recipe_of(durrer(cells=selected)).source[0]
+        times = activation.durrer_activation(source, valve, "cm").cell_activation_times
+        finite = np.isfinite(times.x.array[times.function_space.dofmap.list[cells, 0]])
+        stimulated[selected] = geo.mesh.comm.allreduce(int(finite.sum()), op=MPI.SUM)
+    assert stimulated["myocardium"] == 0
+    assert stimulated["all"] > 0
+
+
+def test_a_facet_between_a_valve_and_the_myocardium_is_the_valves(biv):
+    """Also where its two cells are on different ranks: in parallel the valve is rank 0's part."""
+    _, geo = biv
+    comm = geo.mesh.comm
+    valve = with_region(
+        geo,
+        "AORTIC_VALVE",
+        lambda x: x[:, 2] > -1 if comm.size == 1 else np.full(len(x), comm.rank == 0),
+    )
+    mesh = geo.mesh
+    mesh.topology.create_connectivity(2, 3)
+    imap = mesh.topology.index_map(2)
+    facets = np.arange(imap.size_local + imap.num_ghosts, dtype=np.int32)
+    every = dolfinx.mesh.meshtags(mesh, 2, facets, np.full(len(facets), 1, dtype=np.int32))
+    kept = activation._myocardial_facet_tags(
+        dataclasses.replace(valve, ffun=every),
+        [1],
+    )
+    # every facet is dropped or kept on all ranks that have it
+    flag = dolfinx.la.vector(imap, 1, dtype=np.float64)
+    flag.array[:] = 0
+    flag.array[kept.indices] = 1
+    before = flag.array.copy()
+    flag.scatter_forward()
+    np.testing.assert_array_equal(flag.array, before)
+    # the kept facets are those of no valve cell, and in parallel those on the boundary of rank 0
+    # are dropped on the other ranks, whose cells are all myocardium
+    f_to_c = mesh.topology.connectivity(2, 3)
+    is_valve = np.isin(np.arange(f_to_c.array.max() + 1), valve.cfun.indices)
+    assert not any(is_valve[f_to_c.links(f)].any() for f in kept.indices)
+    assert 0 < comm.allreduce(len(kept.indices)) < comm.allreduce(len(facets))
+    if comm.size == 2 and comm.rank == 1:
+        assert 0 < len(kept.indices) < len(facets)
+
+
+def test_anterior_region_is_its_volume_centroid(biv):
+    conf, geo = biv
+    marked = with_region(geo, "PULMONARY_VALVE", lambda x: (x[:, 1] > 1) & (x[:, 2] > 0))
+    mesh, cells = geo.mesh, marked.cfun.indices
+    cells = cells[cells < mesh.topology.index_map(3).size_local]
+    corners = mesh.geometry.x[dolfinx.mesh.entities_to_geometry(mesh, 3, cells)]
+    volumes = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1]))
+    moment = mesh.comm.allreduce((volumes[:, None] * corners.mean(axis=1)).sum(axis=0))
+    centroid = moment / mesh.comm.allreduce(volumes.sum())
+    region = durrer(anterior={"region": "PULMONARY_VALVE"})
+    source = recipe_of(region).source[0]
+    np.testing.assert_allclose(
+        activation._anterior_point(source, marked),
+        centroid,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    by_region, _ = solve(conf, region, geo=marked, unit="cm")
+    by_point, _ = solve(
+        conf,
+        durrer(anterior={"point": centroid.tolist()}),
+        geo=marked,
+        unit="cm",
+    )
+    np.testing.assert_array_equal(by_region, by_point)
+    # on the other side the wave is another one
+    behind, _ = solve(conf, durrer(anterior={"point": [0, -5, 0]}), geo=marked, unit="cm")
+    assert mesh.comm.allreduce(bool(np.any(np.abs(behind - by_point) > 0.1)), op=MPI.LOR)
+
+
+def test_an_unknown_anterior_region_lists_the_cell_markers(biv):
+    conf, geo = biv
+    marked = with_region(geo, "TRICUSPID_VALVE", lambda x: x[:, 2] > 0)
+    for name in ("nope", "EPI"):  # EPI is a facet marker
+        with pytest.raises(ConfigError, match=rf"'{name}'.*\['Myocardium', 'TRICUSPID_VALVE'\]"):
+            solve(conf, durrer(anterior={"region": name}), geo=marked, unit="cm")
+
+
+# --- activation.h5 ------------------------------------------------------------------------
+
+
+@pytest.fixture
+def shared(tmp_path):
+    return MPI.COMM_WORLD.bcast(tmp_path, root=0)
+
+
+def write(path: Path, data) -> None:
+    """Write ``data`` (a TOML table, or text) on rank 0."""
+    if MPI.COMM_WORLD.rank == 0:
+        path.write_text(data if isinstance(data, str) else toml.dumps(data))
+    MPI.COMM_WORLD.barrier()
+
+
+def prepared_case(folder, *sources, velocity=0.6, method="eikonal", geometry=None):
+    """A config whose recipe, ``folder/activation.toml``, holds ``sources``."""
+    path = folder / "activation.toml"
+    sources = sources or (box([0.0, 0.0], [0.25, 1.0]),)
+    write(path, {"source": list(sources), "eikonal": {"velocity": {"fibre": velocity}}})
+    square = {"type": "rectangle", "lx": 1.0, "ly": 1.0, "dx": 0.25, "unit": "mm"}
+    return eikonal_conf(geometry or square, file=str(path), method=method)
+
+
+def prepare(conf, comm=MPI.COMM_WORLD, geo=None, prepare=True):
+    geo = geo or build_geometry(conf.geometry, comm)
+    return ensure_prepared(conf, load_recipe(conf.activation.file), geo, comm, prepare=prepare)
+
+
+def test_prepared_path_is_beside_the_recipe():
+    for name in ("activation", "a-re", "a.b"):
+        conf = square_conf(file=f"case/{name}.toml")
+        assert prepared_path(conf) == Path(f"case/{name}.h5")
+
+
+def test_what_needs_preparing():
+    solved = recipe_of(box([0, 0], [1, 1]))
+    field = recipe_of({"type": "field", "field": "lat"})
+    mixed = recipe_of(box([0, 0], [1, 1]), durrer())
+    assert needs_preparing(square_conf(), solved)
+    assert not needs_preparing(square_conf(), field)
+    assert not needs_preparing(square_conf(method="stimulus"), solved)
+    assert not needs_preparing(square_conf(method="stimulus"), field)
+    assert needs_preparing(square_conf(method="stimulus"), mixed)
+    assert not needs_preparing(square_conf(method="prescribed", times="lat"), None)
+
+
+def test_prepared_times_are_read_back(shared):
+    conf = prepared_case(shared)
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    path = prepare(conf, geo=geo)
+    assert path == shared / "activation.h5"
+    read = read_prepared(path, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
+    recipe = load_recipe(conf.activation.file)
+    np.testing.assert_array_equal(
+        read.x.array,
+        eikonal_times(recipe, conf, geo, "mm").x.array,
+    )
+    assert [p.name for p in shared.iterdir() if p.suffix == ".h5"] == ["activation.h5"]
+
+
+def test_a_durrer_stimulus_prepares_its_cell_times(biv, shared):
+    conf, geo = biv
+    sources = (box([-9, -9, -9], [9, 9, 9]), durrer(time="3 ms"))
+    geometry = conf.geometry.model_dump(mode="json")
+    conf = prepared_case(shared, *sources, method="stimulus", geometry=geometry)
+    path = prepare(conf, geo=geo)
+    name = endocardial_name(1)
+    assert name == "endocardial_time_1"
+    read = read_prepared(path, geo, [name])[name]
+    library = EndocardialActivation.from_geometry(geo, mesh_unit="cm", anterior_point=ANTERIOR)
+    np.testing.assert_array_equal(read.x.array, library.cell_activation_times.x.array + 3)
+    assert MPI.COMM_WORLD.allreduce(int(np.isinf(read.x.array).sum())) > 0
+    with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
+        read_prepared(path, geo, [ACTIVATION_TIME])
+
+
+@pytest.mark.parametrize("change", ["velocity", "geometry", "method"])
+def test_run_rebuilds_a_stale_file(biv, shared, change):
+    from test_cli_geometry import file_conf
+    from test_cli_geometry import write_recipe as write_slab
+
+    comm = MPI.COMM_WORLD
+    geometry, sources = None, (box([0.0, 0.0], [0.25, 1.0]),)
+    if change == "geometry":
+        if comm.rank == 0:
+            write_slab(shared)
+        comm.barrier()
+        geometry = file_conf(shared).model_dump(mode="json")
+        geometry["fibers"] = {"type": "isotropic"}
+        sources = ({"type": "marker", "marker": "X0"},)
+    if change == "method":
+        geometry, sources = biv[0].geometry.model_dump(mode="json"), (durrer(),)
+    conf = prepared_case(shared, *sources, geometry=geometry)
+    path = prepare(conf)
+    stamp = path.stat().st_mtime_ns
+    comm.barrier()
+    write(conf.activation.file, "# a comment\n" + conf.activation.file.read_text())
+    prepare(conf, prepare=False)
+    assert path.stat().st_mtime_ns == stamp
+    comm.barrier()
+
+    if change == "velocity":
+        conf = prepared_case(shared, *sources, velocity=0.3)
+    elif change == "geometry":
+        if comm.rank == 0:
+            write_slab(shared, dx=0.00025)
+        comm.barrier()
+    else:
+        conf = prepared_case(shared, *sources, geometry=geometry, method="stimulus")
+    geo = build_geometry(conf.geometry, comm)
+    with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
+        prepare(conf, geo=geo, prepare=False)
+    assert path.stat().st_mtime_ns == stamp
+    comm.barrier()
+    prepare(conf, geo=geo)
+    assert path.stat().st_mtime_ns != stamp
+    name = endocardial_name(0) if change == "method" else ACTIVATION_TIME
+    times = read_prepared(path, geo, [name])[name]
+    if change == "velocity":
+        x = times.function_space.tabulate_dof_coordinates()[:, 0]
+        np.testing.assert_allclose(times.x.array, np.maximum(x - 0.25, 0) / 0.3, atol=1e-10)
+    comm.barrier()
+    prepare(conf, geo=geo, prepare=False)
+
+
+@pytest.mark.parametrize("kind", ["memory", "file"])
+def test_file_does_not_depend_on_ranks(biv, shared, kind):
+    comm = MPI.COMM_WORLD
+    geometry, sources, method = None, (box([0.0, 0.0], [0.25, 0.25]),), "eikonal"
+    names = [ACTIVATION_TIME]
+    if kind == "file":  # with inf, on cells
+        geometry, sources = biv[0].geometry.model_dump(mode="json"), (durrer(),)
+        method, names = "stimulus", [endocardial_name(0)]
+    conf = prepared_case(shared, *sources, geometry=geometry, method=method)
+    recipe = load_recipe(conf.activation.file)
+    path = prepared_path(conf)
+    everywhere = build_geometry(conf.geometry, comm)
+    alone = build_geometry(conf.geometry, MPI.COMM_SELF)
+
+    def read(geo):
+        return in_input_order(read_prepared(path, geo, names)[names[0]])
+
+    # written on one rank, read on all
+    if comm.rank == 0:
+        ensure_prepared(conf, recipe, alone, MPI.COMM_SELF, prepare=True)
+    comm.barrier()
+    ensure_prepared(conf, recipe, everywhere, comm, prepare=False)  # the same fingerprint
+    serial = read(alone)
+    np.testing.assert_allclose(read(everywhere), serial, rtol=1e-12)
+    assert np.isinf(serial).any() == (kind == "file")
+    # and back
+    comm.barrier()
+    if comm.rank == 0:
+        path.unlink()
+    comm.barrier()
+    ensure_prepared(conf, recipe, everywhere, comm, prepare=True)
+    ensure_prepared(conf, recipe, alone, MPI.COMM_SELF, prepare=False)
+    np.testing.assert_allclose(read(alone), serial, rtol=0, atol=1e-5)  # another solve
+    np.testing.assert_array_equal(read(alone), read(everywhere))
+
+
+def test_loading_a_folder_keeps_the_fingerprint(shared):
+    comm = MPI.COMM_WORLD
+    generated = {
+        "type": "lv_ellipsoid",
+        "psize_ref": 5.0,
+        "unit": "mm",
+        "folder": str(shared / "mesh"),
+    }
+    from beat.cli.geometry import cache_folder
+
+    conf = prepared_case(shared, geometry=generated)
+    recipe = load_recipe(conf.activation.file)
+    build_geometry(conf.geometry, comm)
+    folder = {"type": "folder", "folder": str(cache_folder(conf.geometry)), "unit": "mm"}
+    for geometry in (generated, folder):
+        conf = prepared_case(shared, geometry=geometry)
+        first = fingerprint(conf, recipe, "mm")
+        build_geometry(conf.geometry, comm)
+        assert fingerprint(conf, recipe, "mm") == first
+        assert fingerprint(conf, recipe, "cm") != first
+    assert comm.allgather(first) == [first] * comm.size
+    # the folder may hold beat's own output, or the user's files
+    write(Path(folder["folder"]) / "notes.txt", "mine")
+    assert fingerprint(conf, recipe, "mm") == first
+
+
+def test_the_fingerprint_follows_what_the_times_depend_on(shared):
+    write(shared / "lat.h5", "a")
+    source = {"type": "field", "field": "lat"}
+    conf = prepared_case(shared, source, durrer(), method="stimulus")
+    recipe = load_recipe(conf.activation.file)
+    data = conf.model_dump(mode="json")
+    table = {"file": str(shared / "lat.h5"), "name": "t", "element": "P_1", "unit": "ms"}
+    conf = Config.model_validate({**data, "fields": {"lat": table}})
+    first = fingerprint(conf, recipe, "mm")
+    conf.activation.start = ureg.Quantity(5, "ms")  # added at run time
+    recipe.eikonal = None  # not read by a stimulus
+    assert fingerprint(conf, recipe, "mm") == first
+    MPI.COMM_WORLD.barrier()
+    write(shared / "lat.h5", "b")
+    assert fingerprint(conf, recipe, "mm") != first
+    fibers = {"type": "axis", "direction": "x"}
+    square = {"type": "rectangle", "lx": 1.0, "ly": 1.0, "dx": 0.25, "unit": "mm"}
+    plain, along_x = square_conf(), eikonal_conf({**square, "fibers": fibers})
+    recipe = recipe_of(box([0, 0], [1, 1]))
+    assert fingerprint(plain, recipe, "mm") != fingerprint(along_x, recipe, "mm")
+
+
+@pytest.mark.parametrize("contents", ["hdf5", "text"])
+@pytest.mark.parametrize("may_prepare", [True, False])
+def test_foreign_h5_is_not_overwritten(shared, contents, may_prepare):
+    """Review Focus 4: a file of the user's own, such as measured times."""
+    path = shared / "activation.h5"
+    if MPI.COMM_WORLD.rank == 0:
+        if contents == "text":
+            path.write_text("measured")
+        else:
+            with h5py.File(path, "w") as f:
+                f["t"] = [1.0, 2.0]
+    MPI.COMM_WORLD.barrier()
+    before = path.read_bytes()
+    MPI.COMM_WORLD.barrier()
+    with pytest.raises(ConfigError, match=r"activation\.h5.*not.*beat.*rename"):
+        prepare(prepared_case(shared), prepare=may_prepare)
+    MPI.COMM_WORLD.barrier()
+    assert path.read_bytes() == before
+    assert [p.name for p in shared.glob("*.h5")] == ["activation.h5"]
+
+
+def test_failed_write_leaves_the_old_file(shared, monkeypatch):
+    conf = prepared_case(shared)
+    path = prepare(conf)
+    before = path.read_bytes()
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(activation.io4dolfinx, "write_function", fail)
+    changed = prepared_case(shared, velocity=0.3)
+    with pytest.raises(OSError, match="disk full"):
+        prepare(changed)
+    MPI.COMM_WORLD.barrier()
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in shared.iterdir()) == ["activation.h5", "activation.toml"]
+    conf = prepared_case(shared)
+    prepare(conf, prepare=False)  # still the file of the first recipe

@@ -1,25 +1,77 @@
-"""Where and when the sources of ``activation.toml`` start: the cells of a box or a point, the
-random endocardial points and the times a field gives. Everything here is collective."""
+"""Where and when the sources of ``activation.toml`` start, and the activation times computed
+from them.
 
+The first part gives the cells of a box, a point or a marker, the random endocardial points and
+the times of a field. The second computes activation times: :func:`eikonal_times` at every vertex,
+and :func:`durrer_activation` on the endocardium. The third keeps them in ``activation.h5``, beside
+the recipe: :func:`ensure_prepared` computes them again when the recipe, the geometry or the method
+changed, and :func:`read_prepared` reads them on any number of ranks. Everything here is
+collective but :func:`fingerprint`, :func:`needs_preparing` and :func:`prepared_path`.
+"""
+
+import gc
+import hashlib
+import json
 import logging
+import os
+import uuid
+import warnings
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
 from mpi4py import MPI
 
 import dolfinx
+import h5py
+import io4dolfinx
 import numpy as np
 import pint
+import ufl
 
+from ..activation_sequence import BASE_MARKER_NAMES, EndocardialActivation, _vertex_to_dof
+from ..eikonal import EikonalSolver
+from ..eikonal import Source as EikonalSource
 from ..units import ureg
-from .config import Config, ConfigError, ms
+from .config import GENERATED_GEOMETRY_TYPES, Config, ConfigError, ms
 from .fields import lookup_field, p1_values
-from .geometry import CLIGeometry, default_endo_markers, get_marker
-from .sources import BoxSource, PointSource, RandomEndocardialSource
+from .geometry import (
+    CLIGeometry,
+    build_fibers,
+    build_sheets,
+    cache_folder,
+    default_endo_markers,
+    get_marker,
+    mesh_unit,
+)
+from .overrides import file_hash
+from .sources import (
+    AnteriorPoint,
+    BoxSource,
+    DurrerSource,
+    EikonalVelocity,
+    FieldSource,
+    MarkerSource,
+    PointSource,
+    RandomEndocardialSource,
+    Recipe,
+    Source,
+    naming,
+    source_name,
+)
 
 logger = logging.getLogger(__name__)
 
 #: How far outside a box a vertex on its surface may lie, by round-off
 _BOX_TOL = 1e-12
+
+#: The function of ``activation.h5`` under the eikonal method: P1, ms, the eikonal solve plus
+#: ``latency``, without ``activation.start``
+ACTIVATION_TIME = "activation_time"
+#: The attribute of ``activation.h5`` that says beat prepared it, and from what (JSON)
+PREPARED_ATTRIBUTE = "beat_activation"
+#: The version of that attribute and of how the times are computed. It is part of the fingerprint
+PREPARED_FORMAT = 1
 
 
 def _mesh_extent(mesh: dolfinx.mesh.Mesh, unit: str) -> str:
@@ -101,6 +153,28 @@ def _point_cells(source: PointSource, mesh: dolfinx.mesh.Mesh, unit: str) -> np.
     return cells[selected]
 
 
+def marker_tags(name: str, geo: CLIGeometry) -> tuple[dolfinx.mesh.MeshTags, int]:
+    """The facet or cell tags that hold the marker ``name``, and its value there. A marker that
+    tags nothing in the mesh is refused."""
+    value, dim = get_marker(geo, name)
+    tdim = geo.mesh.topology.dim
+    tags = {tdim: geo.cfun, tdim - 1: geo.ffun}.get(dim)
+    if tags is None:
+        raise ConfigError(f"Marker {name!r} (dim {dim}) must be a facet or cell marker")
+    if geo.mesh.comm.allreduce(len(tags.find(value)), op=MPI.SUM) == 0:
+        raise ConfigError(
+            f"Marker {name!r} tags no {'cell' if dim == tdim else 'facet'} of the mesh",
+        )
+    return tags, value
+
+
+def marked_cells(name: str, geo: CLIGeometry) -> np.ndarray:
+    """This rank's own cells of the cell marker ``name``."""
+    tags, value = marker_tags(name, geo)
+    cells = tags.find(value)
+    return cells[cells < geo.mesh.topology.index_map(tags.dim).size_local]
+
+
 @dataclass(slots=True)
 class RandomPoints:
     """The points :func:`random_points` picked: the same on every rank, but for ``facets``."""
@@ -168,3 +242,502 @@ def field_times(
     times = dolfinx.fem.Function(V, name=name)
     times.x.array[:] = p1_values(name, field, V) * _to_ms(name, field.unit)
     return times
+
+
+# --- activation times --------------------------------------------------------------------------
+
+
+def _endocardium(geo: CLIGeometry, name: str) -> str:
+    """The facet marker of the endocardium ``name`` (``LV_ENDO`` or ``RV_ENDO``), which older
+    geometries call otherwise."""
+    from cardiac_geometries.standard import OLD_FACET_NAMES
+
+    names = [name, *(old for old, new in OLD_FACET_NAMES.items() if new == name)]
+    return _facet_markers(geo, names)[0]
+
+
+def _facet_markers(geo: CLIGeometry, names: Sequence[str]) -> list[str]:
+    """Those of ``names`` that are facet markers of ``geo``; at least one must be."""
+    fdim = geo.mesh.topology.dim - 1
+    facets = [name for name, (_, dim) in geo.markers.items() if dim == fdim]
+    found = [name for name in names if name in facets]
+    if not found:
+        raise ConfigError(
+            f"it needs a facet marker {' or '.join(names)}; the geometry has {sorted(facets)}",
+        )
+    return found
+
+
+def _myocardial_facet_tags(geo: CLIGeometry, endocardium: list[int]) -> dolfinx.mesh.MeshTags:
+    """The facet tags without the facets tagged ``endocardium`` that belong to a cell outside the
+    myocardium: a valve region or a bath, by the names of the geometry standard. A facet is
+    dropped on every rank that has it, whichever rank has that cell."""
+    from cardiac_geometries.standard import NON_MYOCARDIUM
+
+    assert geo.ffun is not None
+    mesh, tags = geo.mesh, geo.ffun
+    tdim = mesh.topology.dim
+    outside = [value for name, (value, dim) in geo.markers.items() if name in NON_MYOCARDIUM]
+    if geo.cfun is None or not outside:
+        return tags
+    mesh.topology.create_connectivity(tdim, tdim - 1)
+    c_to_f = mesh.topology.connectivity(tdim, tdim - 1)
+    cells = geo.cfun.indices[np.isin(geo.cfun.values, outside)]
+    flag = dolfinx.la.vector(mesh.topology.index_map(tdim - 1), 1, dtype=np.float64)
+    flag.array[:] = 0.0
+    for cell in cells:
+        flag.array[c_to_f.links(cell)] = 1.0
+    flag.scatter_reverse(dolfinx.la.InsertMode.add)
+    flag.scatter_forward()
+    drop = np.isin(tags.values, endocardium) & (flag.array[tags.indices] > 0)
+    return dolfinx.mesh.meshtags(mesh, tdim - 1, tags.indices[~drop], tags.values[~drop])
+
+
+def _anterior_point(source: DurrerSource, geo: CLIGeometry) -> np.ndarray:
+    """The anterior point of ``source``: the one it gives, or the volume centroid of its region."""
+    if isinstance(source.anterior, AnteriorPoint):
+        return np.asarray(source.anterior.point)
+    mesh, name = geo.mesh, source.anterior.region
+    tdim = mesh.topology.dim
+    regions = sorted(k for k, (_, dim) in geo.markers.items() if dim == tdim)
+    if name not in regions or geo.cfun is None:
+        raise ConfigError(
+            f"anterior.region {name!r} is not a cell marker of the geometry: {regions}",
+        )
+    dx = ufl.Measure("dx", domain=mesh, subdomain_data=[(1, marked_cells(name, geo))])(1)
+    x = ufl.SpatialCoordinate(mesh)
+
+    def integral(integrand: Any) -> float:
+        local = dolfinx.fem.assemble_scalar(dolfinx.fem.form(integrand * dx))
+        return float(mesh.comm.allreduce(local.real, op=MPI.SUM))
+
+    volume = integral(dolfinx.fem.Constant(mesh, dolfinx.default_scalar_type(1.0)))
+    return np.array([integral(x[i]) for i in range(mesh.geometry.dim)]) / volume
+
+
+def durrer_activation(source: DurrerSource, geo: CLIGeometry, unit: str) -> EndocardialActivation:
+    """The endocardial activation of ``source``, without its ``time``. ``unit`` is the mesh's."""
+    if geo.mesh.topology.dim != 3:
+        raise ConfigError("it needs a 3-D mesh of both ventricles")
+    lv, rv = _endocardium(geo, "LV_ENDO"), _endocardium(geo, "RV_ENDO")
+    (epi,), base = _facet_markers(geo, ["EPI"]), _facet_markers(geo, BASE_MARKER_NAMES)
+    values = {name: marker_tags(name, geo)[1] for name in (lv, rv, epi, *base)}
+    assert geo.ffun is not None  # marker_tags
+    facet_tags = geo.ffun
+    if source.cells == "myocardium":
+        facet_tags = _myocardial_facet_tags(geo, [values[lv], values[rv]])
+    try:
+        return EndocardialActivation(
+            geo.mesh,
+            facet_tags,
+            lv=values[lv],
+            rv=values[rv],
+            epi=values[epi],
+            base=[values[name] for name in base],
+            anterior_point=_anterior_point(source, geo),
+            conduction_velocity=source.velocity,
+            max_height=source.max_height,
+            mesh_unit=unit,
+        )
+    except ConfigError:
+        raise
+    except ValueError as e:
+        raise ConfigError(f"the endocardial activation cannot be computed: {e}") from e
+
+
+def _seeds(V: dolfinx.fem.FunctionSpace, dofs: np.ndarray, times: Any) -> dolfinx.fem.Function:
+    """The P1 function that is ``times`` at this rank's ``dofs`` (the smallest, where a dof comes
+    more than once) and inf elsewhere, on every rank that has the dof, as its own or as a ghost."""
+    imap = V.dofmap.index_map
+    mine = (
+        imap.local_to_global(np.asarray(dofs, dtype=np.int32)),
+        np.broadcast_to(times, len(dofs)),
+    )
+    gathered = V.mesh.comm.allgather(mine)
+    local = imap.global_to_local(np.concatenate([d for d, _ in gathered]))
+    values = np.concatenate([t for _, t in gathered])
+    seeds = dolfinx.fem.Function(V, name="seed_time")
+    seeds.x.array[:] = np.inf
+    np.minimum.at(seeds.x.array, local[local >= 0], values[local >= 0])
+    return seeds
+
+
+def _facet_dofs(V: dolfinx.fem.FunctionSpace, facets: np.ndarray) -> np.ndarray:
+    """The P1 dofs of each of ``facets``, one row per facet."""
+    topology = V.mesh.topology
+    fdim = topology.dim - 1
+    topology.create_connectivity(fdim, 0)
+    f_to_v = topology.connectivity(fdim, 0)
+    if len(facets) == 0:
+        return np.zeros((0, 1), dtype=np.int32)
+    return _vertex_to_dof(V)[np.array([f_to_v.links(f) for f in facets])]
+
+
+def seed_times(source: Source, conf: Config, geo: CLIGeometry, unit: str) -> dolfinx.fem.Function:
+    """Where and when an eikonal solve starts from ``source``: P1, in ms with the source's
+    ``time``, and inf at the vertices that are not the source's.
+
+    They are the vertices of the cells or facets the source selects, and for ``durrer`` those of
+    the endocardium below ``max_height``. A vertex of several random points takes the smallest
+    delay. ``unit`` is the mesh's.
+    """
+    assert not isinstance(source, FieldSource)  # check_recipe: the only source, without a solve
+    time = ms(source.time)
+    if isinstance(source, DurrerSource):
+        seeds = durrer_activation(source, geo, unit).activation_times
+        seeds.x.array[:] += time
+        return seeds
+    V = dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1))
+    if isinstance(source, RandomEndocardialSource):
+        chosen = random_points(source, geo)
+        mine = np.flatnonzero(chosen.facets >= 0)
+        dofs = _facet_dofs(V, chosen.facets[mine])
+        delays = np.repeat(chosen.delays_ms[mine], dofs.shape[1])
+        return _seeds(V, dofs.ravel(), time + delays)
+    if isinstance(source, MarkerSource):
+        tags, value = marker_tags(source.marker, geo)
+        if tags.dim < geo.mesh.topology.dim:
+            return _seeds(V, _facet_dofs(V, tags.find(value)).ravel(), time)
+        cells = marked_cells(source.marker, geo)
+    else:
+        cells = source_cells(source, geo, unit)
+    return _seeds(V, V.dofmap.list[cells].ravel(), time)
+
+
+def _directions(
+    velocity: EikonalVelocity,
+    conf: Config,
+    geo: CLIGeometry,
+) -> tuple[list[pint.Quantity], list[Any]]:
+    """The velocities of the eikonal solve and their directions, one per dimension of the mesh."""
+    mesh, fibers = geo.mesh, conf.geometry.fibers
+    gdim = mesh.geometry.dim
+    f0 = build_fibers(geo, fibers)
+    if f0 is None:
+        for key in ("sheet", "normal"):
+            if getattr(velocity, key) is not None:
+                raise ConfigError(
+                    f"eikonal.velocity.{key} needs fibres, and geometry.fibers.type is 'isotropic'",
+                )
+        axes = np.eye(gdim, dtype=dolfinx.default_scalar_type)
+        return [velocity.fibre] * gdim, [dolfinx.fem.Constant(mesh, e) for e in axes]
+    if velocity.sheet is None:
+        raise ConfigError(
+            "eikonal.velocity.sheet is required with fibres (or set geometry.fibers.type = "
+            "'isotropic' for one velocity in every direction)",
+        )
+    if gdim == 2:
+        if velocity.normal is not None:
+            raise ConfigError("eikonal.velocity.normal has no direction on a 2-D mesh: remove it")
+        return [velocity.fibre, velocity.sheet], [f0, ufl.as_vector((-f0[1], f0[0]))]
+    normal = velocity.sheet if velocity.normal is None else velocity.normal
+    if (fibers.sheet if fibers.type == "axis" else geo.s0) is not None:
+        s0, n0 = build_sheets(geo, fibers)
+    elif normal != velocity.sheet:
+        raise ConfigError(
+            f"eikonal.velocity.normal ({normal}) differs from sheet ({velocity.sheet}), and the "
+            "geometry has no sheets to tell them apart",
+        )
+    else:
+        # any direction across the fibres: away from the axis they are the closest to
+        ex, ey = (ufl.as_vector([float(i == k) for i in range(3)]) for k in (0, 1))
+        along_x = ufl.gt(f0[0] ** 2, 0.5 * ufl.dot(f0, f0))
+        s0, n0 = ufl.cross(f0, ufl.conditional(along_x, ey, ex)), None
+    return [velocity.fibre, velocity.sheet, normal], [
+        f0,
+        s0,
+        ufl.cross(f0, s0) if n0 is None else n0,
+    ]
+
+
+def eikonal_times(
+    recipe: Recipe,
+    conf: Config,
+    geo: CLIGeometry,
+    unit: str,
+) -> dolfinx.fem.Function:
+    """The activation time of every vertex (P1, ms): the first wave that reaches it.
+
+    Each source has a solve of its own, and the times are the smallest of them, plus ``latency``;
+    so a source whose tissue an earlier wave has already passed changes nothing there. Within a
+    ``durrer`` or ``random_endocardial`` source the solve keeps the time of each of its vertices:
+    a random point that the wave from another reaches before its own delay is late, by at most the
+    width of ``delay_range``. ``activation.start`` is not included. ``unit`` is the mesh's.
+    """
+    mesh = geo.mesh
+    if mesh.topology.dim < 2:
+        raise ConfigError(
+            f'activation.method = "eikonal": geometry.type = "{conf.geometry.type}" is a mesh of '
+            "lines, and the eikonal equation is solved on a 2-D or 3-D mesh only",
+        )
+    assert recipe.eikonal is not None  # check_recipe
+    velocities, directions = _directions(recipe.eikonal.velocity, conf, geo)
+    try:
+        solver = EikonalSolver(mesh, velocities, directions, mesh_unit=unit)
+    except ValueError as e:
+        raise ConfigError(f"the eikonal equation cannot be solved: {e}") from e
+    times = dolfinx.fem.Function(solver.V, name=ACTIVATION_TIME)
+    times.x.array[:] = np.inf
+    for i, source in enumerate(recipe.source):
+        with naming(source_name(i, source)):
+            seeds = seed_times(source, conf, geo, unit)
+            start = EikonalSource(lambda x: np.ones(x.shape[1], dtype=bool), t0=seeds)
+            try:
+                with warnings.catch_warnings():  # another source may reach what this one does not
+                    warnings.filterwarnings("ignore", message=".*not reached by any source")
+                    t = solver.solve([start], allow_unreached=True)
+            except ValueError as e:
+                raise ConfigError(f"the eikonal equation cannot be solved: {e}") from e
+        times.x.array[:] = np.minimum(times.x.array, t.x.array)
+    owned = times.x.array[: solver.V.dofmap.index_map.size_local]
+    unreached = mesh.comm.allreduce(int(np.sum(~np.isfinite(owned))), op=MPI.SUM)
+    if unreached:
+        raise ConfigError(
+            f"{unreached} vertices of the mesh have no activation time: no source reaches them",
+        )
+    times.x.array[:] += ms(recipe.eikonal.latency)
+    return times
+
+
+# --- activation.h5 -----------------------------------------------------------------------------
+
+
+def endocardial_name(i: int) -> str:
+    """The function of ``activation.h5`` for the recipe's ``i``-th source, a ``durrer`` one, under
+    the stimulus method: DG0, the time (ms) each cell is stimulated with the source's ``time``,
+    and inf in the other cells."""
+    return f"endocardial_time_{i}"
+
+
+def needs_preparing(conf: Config, recipe: Recipe | None) -> bool:
+    """Whether the method of ``conf`` uses times that are computed from the mesh: the eikonal
+    ones (but for a ``field`` source, which gives them), or a ``durrer`` source's."""
+    if conf.activation is None or recipe is None:
+        return False
+    if conf.activation.method == "eikonal":
+        return any(not isinstance(source, FieldSource) for source in recipe.source)
+    return any(isinstance(source, DurrerSource) for source in recipe.source)
+
+
+def prepared_path(conf: Config) -> Path:
+    """The file the times are kept in: beside the recipe, with its name (``activation.h5``)."""
+    assert conf.activation is not None and conf.activation.file is not None
+    return conf.activation.file.with_suffix(".h5")
+
+
+def _geometry_sha256(conf: Config) -> str:
+    """The sha256 of the mesh, its tags and fibres: of the geometry file, with the metadata an
+    older one keeps beside it, or of the ``[geometry]`` table of a mesh made in memory. The same
+    on any number of ranks."""
+    from cardiac_geometries.geometry import find_geometry_file
+
+    geometry = conf.geometry
+    if geometry.type == "file":
+        path: Path | None = Path(geometry.path)
+    elif geometry.type == "folder":
+        path = find_geometry_file(geometry.folder)
+    elif geometry.type in GENERATED_GEOMETRY_TYPES:
+        path = find_geometry_file(cache_folder(geometry))
+    else:
+        table = geometry.model_dump(mode="json", exclude={"folder", "unit"})
+        return hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()
+    if path is None:
+        raise ConfigError(f"[geometry] type = {geometry.type!r}: its geometry file does not exist")
+    files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+    kinds = ("markers", "info", "microstructure", "additional_data")
+    beside = [path.with_name(f"{kind}_{path.stem}.json") for kind in kinds]
+    hashes = {str(p.relative_to(path.parent)): file_hash(p) for p in files}
+    hashes |= {p.name: file_hash(p) for p in beside if p.is_file()}
+    # by contents and not by name, so that a renamed file is the same geometry
+    blob = json.dumps([hashes[name] for name in sorted(hashes)])
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def fingerprint(conf: Config, recipe: Recipe, geo_unit: str) -> str:
+    """The sha256 of everything the prepared times depend on: the method, what the recipe says
+    (its ``[eikonal]`` only under that method), the geometry with its unit and the fibres in use,
+    and the files of the fields the sources name. Read on this rank alone."""
+    assert conf.activation is not None
+    method = conf.activation.method
+    names = {source.field for source in recipe.source if isinstance(source, FieldSource)}
+    fields = {
+        name: conf.fields[name].model_dump(mode="json", exclude={"file", "description"})
+        | {"file": file_hash(conf.fields[name].file)}
+        for name in names & set(conf.fields)
+    }
+    exclude = None if method == "eikonal" else {"eikonal"}
+    data = {
+        "format": PREPARED_FORMAT,
+        "method": method,
+        "recipe": recipe.model_dump(mode="json", exclude=exclude),
+        "geometry": _geometry_sha256(conf),
+        "fibers": conf.geometry.fibers.model_dump(mode="json"),
+        "unit": str(ureg.Unit(geo_unit)),
+        "fields": fields,
+    }
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def _recorded(path: Path) -> dict[str, Any] | None:
+    """What :data:`PREPARED_ATTRIBUTE` of ``path`` holds, read on this rank alone; None if there
+    is no such file. A file without it is not beat's, and is refused."""
+    if not path.exists():
+        return None
+    try:
+        with h5py.File(path, "r") as f:
+            return dict(json.loads(f.attrs[PREPARED_ATTRIBUTE]))
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        raise ConfigError(
+            f"{path} is not a file that beat prepared, and beat does not overwrite it: rename it, "
+            "or activation.file, which gives the prepared file its name",
+        ) from e
+
+
+def _broadcast(comm: MPI.Intracomm, fn: Callable[[], Any]) -> Any:
+    """``fn()``, called on rank 0 alone, on every rank; its failure raises on every rank."""
+    from .runner import _on_rank0  # it imports this module
+
+    result: list[Any] = [None]
+
+    def call() -> None:
+        result[0] = fn()
+
+    _on_rank0(comm, OSError, call)
+    return comm.bcast(result[0], root=0)
+
+
+def _compute(
+    conf: Config,
+    recipe: Recipe,
+    geo: CLIGeometry,
+    unit: str,
+) -> dict[str, dolfinx.fem.Function]:
+    """The functions of ``activation.h5``, by name."""
+    assert conf.activation is not None
+    if conf.activation.method == "eikonal":
+        return {ACTIVATION_TIME: eikonal_times(recipe, conf, geo, unit)}
+    functions = {}
+    for i, source in enumerate(recipe.source):
+        if isinstance(source, DurrerSource):
+            with naming(source_name(i, source)):
+                times = durrer_activation(source, geo, unit).cell_activation_times
+            times.x.array[:] += ms(source.time)
+            functions[endocardial_name(i)] = times
+    return functions
+
+
+def _write_prepared(
+    path: Path,
+    functions: dict[str, dolfinx.fem.Function],
+    record: dict[str, Any],
+    comm: MPI.Intracomm,
+) -> None:
+    """Write ``functions`` and the ``record`` into a temporary file, which then replaces ``path``:
+    a write that fails leaves ``path`` as it was."""
+    name = f".{path.stem}-{os.getpid()}-{uuid.uuid4().hex[:8]}.h5"
+    tmp = path.with_name(comm.bcast(name, root=0))
+    # Made here, and not by the first write, so that a folder that cannot be written to raises
+    # on every rank.
+    _broadcast(comm, lambda: h5py.File(tmp, "w").close())
+    try:
+        for name, function in functions.items():
+            io4dolfinx.write_function(
+                tmp,
+                function,
+                name=name,
+                backend="h5py",
+                on_input_mesh=True,  # else the values are read back in another order
+            )
+
+        def install() -> None:
+            with h5py.File(tmp, "r+") as f:
+                f.attrs[PREPARED_ATTRIBUTE] = json.dumps(record)
+            os.replace(tmp, path)
+
+        _broadcast(comm, install)
+    except BaseException:
+        # No collective here: the ranks may fail independently.
+        if comm.rank == 0:
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _finite_range(functions: dict[str, dolfinx.fem.Function], comm: MPI.Intracomm) -> list[float]:
+    """The first and the last finite time of ``functions``."""
+    values = np.concatenate([f.x.array for f in functions.values()])
+    values = values[np.isfinite(values)]
+    first = comm.allreduce(float(values.min(initial=np.inf)), op=MPI.MIN)
+    return [first, comm.allreduce(float(values.max(initial=-np.inf)), op=MPI.MAX)]
+
+
+def ensure_prepared(
+    conf: Config,
+    recipe: Recipe | None,
+    geo: CLIGeometry,
+    comm: MPI.Intracomm,
+    *,
+    prepare: bool,
+) -> Path | None:
+    """Compute the times ``conf`` needs into :func:`prepared_path`, unless that file is up to date;
+    None if it needs none.
+
+    Without ``prepare`` nothing is computed, and a missing or stale file is a
+    :class:`ConfigError` that points at ``beat activation``. A file of that name which beat did not
+    prepare is always refused. The times of a ``random_endocardial`` source are those of the run
+    that prepared them: another number of ranks picks other points.
+    """
+    if not needs_preparing(conf, recipe):
+        return None
+    assert recipe is not None and conf.activation is not None and conf.activation.file is not None
+    recipe_file, path, unit = conf.activation.file, prepared_path(conf), mesh_unit(conf, geo)
+
+    def look() -> tuple[dict[str, Any], bool]:
+        from .. import __version__
+
+        record = {
+            "format": PREPARED_FORMAT,
+            "fingerprint": fingerprint(conf, recipe, unit),
+            "beat": __version__,
+            "geometry": _geometry_sha256(conf),
+            "recipe": file_hash(recipe_file),
+        }
+        found = _recorded(path)
+        return record, found is not None and found.get("fingerprint") == record["fingerprint"]
+
+    record, current = _broadcast(comm, look)
+    if current:
+        logger.info(f"The activation times in {path} are up to date")
+        return path
+    if not prepare:
+        raise ConfigError(
+            f"The activation times in {path} are missing or out of date with the recipe, the "
+            "geometry or activation.method; this command computes none: run `beat activation`",
+        )
+    logger.info(f"Computing the activation times of {recipe_file}")
+    functions = _compute(conf, recipe, geo, unit)
+    _write_prepared(path, functions, record, comm)
+    first, last = _finite_range(functions, comm)
+    logger.info(f"Wrote the activation times to {path}: from {first:.6g} ms to {last:.6g} ms")
+    del functions
+    gc.collect()  # collective destructors must fire together on every rank
+    comm.barrier()
+    return path
+
+
+def read_prepared(
+    path: Path,
+    geo: CLIGeometry,
+    names: list[str],
+) -> dict[str, dolfinx.fem.Function]:
+    """The functions ``names`` of the prepared file ``path``, on ``geo``'s mesh."""
+    from cardiac_geometries.convert import read_field
+
+    functions = {}
+    for name in names:
+        element = "P_1" if name == ACTIVATION_TIME else "DG_0"
+        try:
+            functions[name] = read_field(path, geo.mesh, name, name, element)
+        except ValueError as e:
+            raise ConfigError(f"{path}: {e}; run `beat activation` to prepare it again") from e
+        functions[name].x.scatter_forward()
+    return functions

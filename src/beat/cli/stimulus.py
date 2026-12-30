@@ -6,10 +6,9 @@ source (durrer, field) takes a current through the membrane, at a time of each c
 amplitude serves every source.
 """
 
-import contextlib
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, Iterator, Literal
+from typing import Callable, Literal
 
 from mpi4py import MPI
 
@@ -28,7 +27,7 @@ from ..stimulation import (
 )
 from ..units import ureg
 from ..utils import interpolation_points
-from .activation import field_times, random_points, source_cells
+from .activation import field_times, marked_cells, marker_tags, random_points, source_cells
 from .config import Config, ConfigError, ms
 from .geometry import CLIGeometry, get_marker
 from .sources import (
@@ -41,6 +40,7 @@ from .sources import (
     RandomEndocardialSource,
     Recipe,
     Source,
+    naming,
     source_name,
 )
 
@@ -58,27 +58,13 @@ class StimulusSet:
     updates: list[Callable[[], None]] = field(default_factory=list)
 
 
-@contextlib.contextmanager
-def _naming(source: str) -> Iterator[None]:
-    """Name ``source`` in the ConfigErrors of the block."""
-    try:
-        yield
-    except ConfigError as e:
-        raise ConfigError(f"{source}: {e}") from e
-
-
 def _kind(source: Source, geo: CLIGeometry) -> Kind:
     if source.type in MEMBRANE_SOURCES:
         return "membrane"
     if not isinstance(source, MarkerSource):
         return "volume"
-    _, dim = get_marker(geo, source.marker)
-    tdim = geo.mesh.topology.dim
-    if dim == tdim and geo.cfun is not None:
-        return "volume"
-    if dim == tdim - 1 and geo.ffun is not None:
-        return "surface"
-    raise ConfigError(f"Marker {source.marker!r} (dim {dim}) must be a facet or cell marker")
+    tags, _ = marker_tags(source.marker, geo)
+    return "volume" if tags.dim == geo.mesh.topology.dim else "surface"
 
 
 def _check_one_amplitude(names: list[str], kinds: list[Kind]) -> None:
@@ -119,12 +105,6 @@ def _pulses(
         for s in starts
     ]
     return sum(terms[1:], terms[0])
-
-
-def _marked_cells(source: MarkerSource, geo: CLIGeometry) -> np.ndarray:
-    assert geo.cfun is not None  # _kind
-    cells = geo.cfun.find(get_marker(geo, source.marker)[0])
-    return cells[cells < geo.mesh.topology.index_map(geo.mesh.topology.dim).size_local]
 
 
 def _random(
@@ -239,7 +219,7 @@ def build_stimuli(
     names = [source_name(i, source) for i, source in enumerate(recipe.source)]
     kinds: list[Kind] = []
     for name, source in zip(names, recipe.source):
-        with _naming(name):
+        with naming(name):
             kinds.append(_kind(source, geo))
     _check_one_amplitude(names, kinds)
 
@@ -247,18 +227,18 @@ def build_stimuli(
     # overlap: each has its own subdomain of the same list.
     subdomains: list[tuple[int, np.ndarray]] = []
     for i, source in enumerate(recipe.source):
-        with _naming(names[i]):
+        with naming(names[i]):
             if isinstance(source, (BoxSource, PointSource)):
                 subdomains.append((i + 1, source_cells(source, geo, unit)))
             elif isinstance(source, MarkerSource) and kinds[i] == "volume":
-                subdomains.append((i + 1, _marked_cells(source, geo)))
+                subdomains.append((i + 1, marked_cells(source.marker, geo)))
     dx = ufl.Measure("dx", domain=geo.mesh, subdomain_data=subdomains)
 
     duration = ms(activation.duration)
     beats = activation.starts_ms(t_end_ms)
     for i, source in enumerate(recipe.source):
         starts = [beat + ms(source.time) for beat in beats]
-        with _naming(names[i]):
+        with naming(names[i]):
             if isinstance(source, DurrerSource):
                 raise ConfigError("a durrer source as a stimulus is not available yet")
             if isinstance(source, FieldSource):

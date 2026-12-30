@@ -321,6 +321,7 @@ def test_post_does_not_build(tmp_path):
             ['fields.f={file="none.h5", name="f", element="P_1", unit=""}'],
             r"fields\.f\.file.*none\.h5",
         ),
+        (['activation.file="none.toml"'], r"activation\.file.*none\.toml"),
         (['postprocess.ecg={file="none.csv"}'], r"postprocess\.ecg\.file.*none\.csv"),
     ],
 )
@@ -339,6 +340,119 @@ def test_validate_config_accepts_a_recipe_without_its_file(cfg, tmp_path):
     MPI.COMM_WORLD.barrier()
     argv = ["validate-config", str(cfg), "--set"]
     assert main([*argv, 'geometry={type="file", path="slab.h5", recipe="slab.toml"}']) == 0
+
+
+def test_validate_config_does_not_ask_for_a_recipe_prescribed_ignores(cfg):
+    argv = ["validate-config", str(cfg), "--set", 'activation.file="none.toml"']
+    prescribed = ['activation.method="prescribed"', 'activation.times="lat"']
+    assert main([*argv, *(a for s in prescribed for a in ("--set", s))]) == 0
+
+
+def test_validate_config_checks_the_activation_recipe(cfg, tmp_path, caplog):
+    assert main(["validate-config", str(cfg), "--set", 'activation.method="eikonal"']) == 1
+    assert "[eikonal]" in caplog.text  # the recipe has no velocities
+    caplog.clear()
+    MPI.COMM_WORLD.barrier()
+    if MPI.COMM_WORLD.rank == 0:
+        (tmp_path / "activation.toml").write_text('[[source]]\ntype = "blob"\n')
+    MPI.COMM_WORLD.barrier()
+    assert main(["validate-config", str(cfg)]) == 1
+    assert "activation.toml" in caplog.text and "blob" in caplog.text
+
+
+# --- beat activation --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def eikonal_cfg(cfg, tmp_path):
+    """``cfg`` with the eikonal method, and a recipe that has velocities."""
+    if MPI.COMM_WORLD.rank == 0:
+        data = toml.loads(cfg.read_text())
+        data["activation"]["method"] = "eikonal"
+        cfg.write_text(toml.dumps(data))
+        recipe = toml.loads((tmp_path / "activation.toml").read_text())
+        recipe["eikonal"] = {"velocity": {"fibre": "0.5 mm/ms"}, "latency": "1 ms"}
+        (tmp_path / "activation.toml").write_text(toml.dumps(recipe))
+    MPI.COMM_WORLD.barrier()
+    return cfg
+
+
+def test_activation_command_writes_the_file(eikonal_cfg, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    path = tmp_path / "activation.h5"
+    assert main(["activation", str(eikonal_cfg)]) == 0
+    # from 1 ms, the latency, to the corner 1.06 mm from the box [0, 0.25]^2: about 2.1 ms later
+    times = re.search(r"activation\.h5.*from 1 ms to (\S+) ms", caplog.text)
+    assert times is not None and 3.0 < float(times[1]) < 3.5
+    stamp = path.stat().st_mtime_ns
+    caplog.clear()
+    MPI.COMM_WORLD.barrier()
+    assert main(["activation", str(eikonal_cfg)]) == 0
+    assert "up to date" in caplog.text
+    assert path.stat().st_mtime_ns == stamp
+    MPI.COMM_WORLD.barrier()
+    assert main(["activation", str(eikonal_cfg), "--set", "geometry.dx=0.2"]) == 0
+    assert path.stat().st_mtime_ns != stamp
+
+
+def test_activation_command_builds_a_stale_geometry(tmp_path):
+    cfg = _file_config(tmp_path)
+    if MPI.COMM_WORLD.rank == 0:
+        data = toml.loads(cfg.read_text())
+        data["activation"]["method"] = "eikonal"
+        data["geometry"]["fibers"] = {"type": "isotropic"}
+        cfg.write_text(toml.dumps(data))
+        recipe = toml.loads((tmp_path / "activation.toml").read_text())
+        recipe["eikonal"] = {"velocity": {"fibre": "0.5 mm/ms"}}
+        (tmp_path / "activation.toml").write_text(toml.dumps(recipe))
+    MPI.COMM_WORLD.barrier()
+    assert main(["activation", str(cfg)]) == 0
+    assert (tmp_path / "slab.h5").exists() and (tmp_path / "activation.h5").exists()
+
+
+def test_stimulus_from_a_box_needs_no_file(cfg, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    assert main(["activation", str(cfg)]) == 0
+    assert "Nothing to prepare" in caplog.text
+    assert list(tmp_path.glob("*.h5")) == []
+
+
+def test_run_no_prepare_refuses_missing_activation_times(eikonal_cfg, tmp_path, caplog):
+    assert main(["run", str(eikonal_cfg), "--no-prepare"]) == 1
+    assert "activation.h5" in caplog.text and "beat activation" in caplog.text
+    assert not (tmp_path / "activation.h5").exists()
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("change", ["velocity", "geometry", "method"])
+def test_run_no_prepare_refuses_a_stale_file(eikonal_cfg, tmp_path, caplog, change):
+    from test_cli_stimulus import DURRER
+
+    assert main(["activation", str(eikonal_cfg)]) == 0
+    stamp = (tmp_path / "activation.h5").stat().st_mtime_ns
+    argv = ["run", str(eikonal_cfg), "--no-prepare"]
+    MPI.COMM_WORLD.barrier()
+    if change == "geometry":
+        argv += ["--set", "geometry.dx=0.2"]
+    elif MPI.COMM_WORLD.rank == 0:
+        path = tmp_path / "activation.toml"
+        recipe = toml.loads(path.read_text())
+        if change == "velocity":
+            recipe["eikonal"]["velocity"]["fibre"] = "0.4 mm/ms"
+        else:
+            recipe["source"] = [DURRER]
+        path.write_text(toml.dumps(recipe))
+    if change == "method":
+        argv += [
+            "--set",
+            'activation.method="stimulus"',
+            "--set",
+            'activation.amplitude="40 uA/cm**2"',
+        ]
+    MPI.COMM_WORLD.barrier()
+    assert main(argv) == 1
+    assert "activation.h5" in caplog.text and "beat activation" in caplog.text
+    assert (tmp_path / "activation.h5").stat().st_mtime_ns == stamp
 
 
 # --- a restart with the file geometry, regions from a field and calibrated conductivities ------

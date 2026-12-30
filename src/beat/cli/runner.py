@@ -52,6 +52,7 @@ import numpy as np
 
 from ..monodomain_solver import SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
+from .activation import ensure_prepared
 from .calibration import FOLDER as CALIBRATION_FOLDER
 from .calibration import conductivities as resolve_conductivities
 from .cellmodel import CellModel, build_cell_model, build_regions, state_index
@@ -61,7 +62,7 @@ from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
 from .overrides import dump_config, legacy_defaults_hint, physics_hash
 from .solvers import build_ode, build_pde, check_backends_available, ode_space
-from .sources import Recipe, check_recipe, load_recipe
+from .sources import Recipe, config_recipe
 from .stimulus import StimulusSet, build_stimuli
 
 logger = logging.getLogger(__name__)
@@ -436,21 +437,6 @@ def prepare_output(conf: Config, restart: bool, overwrite: bool, comm) -> None:
     apply_output(conf, decide_output(conf, restart, overwrite, comm), comm)
 
 
-def _load_recipe(conf: Config) -> Recipe | None:
-    """The activation recipe, if the method reads one, checked against ``conf``."""
-    activation = conf.activation
-    if activation is None:
-        return None
-    recipe = None
-    if activation.method != "prescribed":
-        assert activation.file is not None  # ActivationConfig requires it
-        recipe = load_recipe(activation.file)
-        check_recipe(conf, recipe)
-    if activation.method != "stimulus":
-        raise ConfigError(f'activation.method = "{activation.method}" is not available yet')
-    return recipe
-
-
 def build_simulation(
     conf: Config,
     comm=MPI.COMM_WORLD,
@@ -460,18 +446,21 @@ def build_simulation(
 ) -> Simulation:
     """Build every model/solver the run needs.
 
-    ``prepare=False`` refuses a ``type = "file"`` geometry whose file is missing or older than
-    its recipe, instead of building it.
+    ``prepare=False`` refuses a ``type = "file"`` geometry or an ``activation.h5`` that is missing
+    or out of date with its recipe, instead of building it.
 
     ``check_backends_available`` must run before *any* UFL form is processed: Irksome has to be
     imported before UFL forms are built (import-order requirement), and a missing optional
     backend should surface as a ConfigError before any expensive set-up.
     """
     check_backends_available(conf.solver, comm)
-    recipe = _load_recipe(conf)
+    recipe = config_recipe(conf)
     # The geometry first: the cell model's caches go into the output folder, which a run that
     # `--no-prepare` refuses must not create.
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
+    ensure_prepared(conf, recipe, geo, comm, prepare=prepare)
+    if conf.activation is not None and conf.activation.method != "stimulus":
+        raise ConfigError(f'activation.method = "{conf.activation.method}" is not available yet')
     # Not before: the hash of a geometry file depends on the unit it records.
     physics = physics_hash(conf, recipe)
     V_ode = ode_space(geo.mesh)
@@ -676,8 +665,8 @@ def run(
 ) -> Path:
     """Run the simulation described by ``conf``; return the output folder.
 
-    ``prepare=False`` (``--no-prepare``) refuses a geometry file that is missing or stale with
-    respect to its recipe instead of building it.
+    ``prepare=False`` (``--no-prepare``) refuses a geometry file or an ``activation.h5`` that is
+    missing or stale with respect to its recipe instead of building it.
 
     Raises :class:`ConfigError` (exit code 1) for configuration problems and
     :class:`SolverFailure` (exit code 2) for anything failing at runtime.
