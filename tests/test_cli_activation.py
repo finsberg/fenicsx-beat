@@ -38,8 +38,9 @@ from beat.cli.activation import (
 from beat.cli.cellmodel import build_cell_model
 from beat.cli.config import Config, ConfigError, ms
 from beat.cli.geometry import CLIGeometry, build_geometry
-from beat.cli.runner import build_simulation
+from beat.cli.runner import _load_restart, build_simulation, read_restart_meta, run
 from beat.cli.sources import BoxSource, PointSource, RandomEndocardialSource, Recipe, load_recipe
+from beat.cli.stimulus import build_stimuli
 from beat.units import ureg
 
 
@@ -442,6 +443,32 @@ def test_velocities_follow_the_fibres(fibers, velocity, speeds, axis):
     assert_same(t, expected, atol=1e-10)
 
 
+def test_a_missing_sheet_normal_is_across_the_fibres_and_sheets():
+    """With fibres along no axis: the times are those of the given normal."""
+    conf = slab_conf(type="from_geometry")
+    mesh = build_geometry(conf.geometry, MPI.COMM_WORLD).mesh
+    V = dolfinx.fem.functionspace(mesh, ("DG", 0, (3,)))
+
+    def constant(direction):
+        f = dolfinx.fem.Function(V)
+        f.x.array[:] = np.tile(direction, f.x.array.size // 3)
+        return f
+
+    fibre, sheet = np.array([1.0, 2.0, 2.0]) / 3, np.array([2.0, 1.0, -2.0]) / 3
+    f0, s0, n0 = (constant(d) for d in (fibre, sheet, np.cross(fibre, sheet)))
+    source = box([0, 0, 0], [0.5, 0.5, 0.5])
+    velocity = {"fibre": 0.6, "sheet": 0.3, "normal": 0.15}
+
+    def times(**directions):
+        geo = CLIGeometry(mesh=mesh, markers={}, f0=f0, **directions)
+        return solve(conf, source, geo=geo, velocity=velocity)[0]
+
+    given = times(s0=s0, n0=n0)
+    assert_same(times(s0=s0), given, atol=1e-10)
+    swapped = np.abs(times(s0=n0, n0=s0) - given).max(initial=0.0)
+    assert MPI.COMM_WORLD.allreduce(float(swapped), op=MPI.MAX) > 0.5
+
+
 def test_velocities_on_a_flat_mesh():
     """In 2-D the sheet velocity is the one across the fibres, and there is no normal."""
     square = {"type": "rectangle", "lx": 1.0, "ly": 1.0, "dx": 0.25, "unit": "mm"}
@@ -728,9 +755,9 @@ def test_what_needs_preparing():
 def test_prepared_times_are_read_back(shared):
     conf = prepared_case(shared)
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
-    path = prepare(conf, geo=geo)
-    assert path == shared / "activation.h5"
-    read = read_prepared(path, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
+    prepared = prepare(conf, geo=geo)
+    assert prepared.path == shared / "activation.h5"
+    read = read_prepared(prepared, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
     recipe = load_recipe(conf.activation.file)
     assert_same(
         read.x.array,
@@ -744,15 +771,15 @@ def test_a_durrer_stimulus_prepares_its_cell_times(biv, shared):
     sources = (box([-9, -9, -9], [9, 9, 9]), durrer(time="3 ms"))
     geometry = conf.geometry.model_dump(mode="json")
     conf = prepared_case(shared, *sources, method="stimulus", geometry=geometry)
-    path = prepare(conf, geo=geo)
+    prepared = prepare(conf, geo=geo)
     name = endocardial_name(1)
     assert name == "endocardial_time_1"
-    read = read_prepared(path, geo, [name])[name]
+    read = read_prepared(prepared, geo, [name])[name]
     library = EndocardialActivation.from_geometry(geo, mesh_unit="cm", anterior_point=ANTERIOR)
     assert_same(read.x.array, library.cell_activation_times.x.array + 3)
     assert MPI.COMM_WORLD.allreduce(int(np.isinf(read.x.array).sum())) > 0
     with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
-        read_prepared(path, geo, [ACTIVATION_TIME])
+        read_prepared(prepared, geo, [ACTIVATION_TIME])
 
 
 @pytest.mark.parametrize("change", ["velocity", "geometry", "method"])
@@ -772,7 +799,7 @@ def test_run_rebuilds_a_stale_file(biv, shared, change):
     if change == "method":
         geometry, sources = biv[0].geometry.model_dump(mode="json"), (durrer(),)
     conf = prepared_case(shared, *sources, geometry=geometry)
-    path = prepare(conf)
+    path = prepare(conf).path
     stamp = path.stat().st_mtime_ns
     comm.barrier()
     write(conf.activation.file, "# a comment\n" + conf.activation.file.read_text())
@@ -793,15 +820,55 @@ def test_run_rebuilds_a_stale_file(biv, shared, change):
         prepare(conf, geo=geo, prepare=False)
     assert path.stat().st_mtime_ns == stamp
     comm.barrier()
-    prepare(conf, geo=geo)
+    prepared = prepare(conf, geo=geo)
     assert path.stat().st_mtime_ns != stamp
     name = endocardial_name(0) if change == "method" else ACTIVATION_TIME
-    times = read_prepared(path, geo, [name])[name]
+    times = read_prepared(prepared, geo, [name])[name]
     if change == "velocity":
         x = times.function_space.tabulate_dof_coordinates()[:, 0]
         assert_same(times.x.array, np.maximum(x - 0.25, 0) / 0.3, atol=1e-10)
     comm.barrier()
     prepare(conf, geo=geo, prepare=False)
+
+
+@pytest.mark.parametrize("method", ["eikonal", "stimulus"])
+def test_a_file_replaced_after_the_check_is_refused(biv, shared, method):
+    """Two runs that share a recipe, started together: the second prepares its own times between
+    the first's check and its read."""
+    comm = MPI.COMM_WORLD
+    if method == "eikonal":
+        geometry = square_conf().geometry.model_dump(mode="json")
+        source, unit = box([0.0, 0.0], [0.25, 0.25]), "mm"
+    else:
+        geometry, source, unit = biv[0].geometry.model_dump(mode="json"), durrer(), "cm"
+    path = shared / "activation.toml"
+    velocity = {"fibre": 0.6, "sheet": 0.1}
+    write(path, {"source": [source], "eikonal": {"velocity": velocity}})
+    first, second = (
+        eikonal_conf(
+            {**geometry, "fibers": {"type": "axis", "direction": direction}},
+            file=str(path),
+            method=method,
+        )
+        for direction in ("x", "y")
+    )
+    recipe, geo = load_recipe(path), build_geometry(first.geometry, comm)
+    prepared = prepare(first, geo=geo)
+
+    def read():
+        if method == "eikonal":
+            return activation.activation_times(first, recipe, geo, comm, prepared)
+        time = dolfinx.fem.Constant(geo.mesh, 0.0)
+        return build_stimuli(first, recipe, geo, time, unit, 1.0, comm=comm, prepared=prepared)
+
+    read()
+    prepare(second)
+    message = r"activation\.h5 .*another config.*activation\.file.*recipe of its own"
+    with pytest.raises(ConfigError, match=message):
+        read()
+    comm.barrier()
+    prepare(first, geo=geo)
+    read()
 
 
 @pytest.mark.parametrize("kind", ["memory", "file"])
@@ -819,13 +886,14 @@ def test_file_does_not_depend_on_ranks(biv, shared, kind):
     alone = build_geometry(conf.geometry, MPI.COMM_SELF)
 
     def read(geo):
-        return in_input_order(read_prepared(path, geo, names)[names[0]])
+        return in_input_order(read_prepared(prepared, geo, names)[names[0]])
 
     # written on one rank, read on all
     if comm.rank == 0:
         ensure_prepared(conf, recipe, alone, MPI.COMM_SELF, prepare=True)
     comm.barrier()
-    ensure_prepared(conf, recipe, everywhere, comm, prepare=False)  # the same fingerprint
+    # the same fingerprint
+    prepared = ensure_prepared(conf, recipe, everywhere, comm, prepare=False)
     serial = read(alone)
     assert_same(read(everywhere), serial, rtol=1e-12)
     assert np.isinf(serial).any() == (kind == "file")
@@ -911,7 +979,7 @@ def test_foreign_h5_is_not_overwritten(shared, contents, may_prepare):
 
 def test_failed_write_leaves_the_old_file(shared, monkeypatch):
     conf = prepared_case(shared)
-    path = prepare(conf)
+    path = prepare(conf).path
     before = path.read_bytes()
 
     def fail(*args, **kwargs):
@@ -929,7 +997,7 @@ def test_failed_write_leaves_the_old_file(shared, monkeypatch):
 
 
 def test_a_failed_replace_on_rank_0_raises_everywhere(shared, monkeypatch):
-    path = prepare(prepared_case(shared))
+    path = prepare(prepared_case(shared)).path
     before = path.read_bytes()
     changed = prepared_case(shared, velocity=0.3)
 
@@ -1104,6 +1172,65 @@ def test_eikonal_refuses_unreached_nodes(shared, missing):
     )
     with pytest.raises(ConfigError, match=r"source\.0 \(field\).*'t_a'.* 3 "):
         build_simulation(conf)
+
+
+@pytest.mark.parametrize(
+    ("source", "latency", "first"),
+    [(EDGE, "-2 ms", "-1"), ({**EDGE, "time": "-2 ms"}, "0 ms", "-1"), (FIELD, "0 ms", "-0.5")],
+    ids=["latency", "time", "field"],
+)
+def test_eikonal_refuses_times_before_the_run(shared, source, latency, first):
+    """Such a node misses its first beat, which without a period is its only one."""
+
+    def case(start):
+        conf = tissue(shared, source, pde="none", start=start)
+        write(
+            shared / "activation.toml",
+            {"source": [source], "eikonal": {**SPEED, "latency": latency}},
+        )
+        # the 3 vertices of the left edge
+        return with_times_file(conf, shared, lambda x: np.where(x[0] < 1e-9, -1.5, x[0]))
+
+    # -1 ms at x <= 0.25 and 0.42 ms later every 0.25 mm: before 0 up to x = 0.75, 4 times 3 nodes
+    nodes = {"-1": 12, "-0.5": 3}[first]
+    message = rf'"eikonal": {nodes} nodes would fire .* at {first} ms.*activation\.start'
+    with pytest.raises(ConfigError, match=message):
+        build_simulation(case("1 ms"))
+    build_simulation(case("2 ms"))
+
+
+def normalized(folder, **activation):
+    """The strip of Mitchell-Schaeffer tissue, whose v goes from 0 to 1."""
+    conf = tissue(folder, pde="none", end="12 ms", **activation)
+    data = conf.model_dump(mode="json")
+    ode = TEMPLATES_DIR / "irksome_model_gotranx" / "mitchell_schaeffer.ode"
+    data["cell"] |= {"ode_file": str(ode), "v_name": "v", "parameters": {}}
+    return Config.model_validate(data)
+
+
+def test_eikonal_refuses_a_rest_above_the_foot(shared):
+    """The foot acts only below V_th, so it would never fire them."""
+    message = r"activation\.foot\.V_th.*v = 0 .*39 nodes.*activation\.foot\.A"
+    with pytest.raises(ConfigError, match=message):
+        build_simulation(normalized(shared))
+    with pytest.raises(ConfigError, match=message):  # at V_th the foot is off too
+        build_simulation(normalized(shared, foot={"V_th": 0.0, "A": 0.01}))
+    sim = build_simulation(normalized(shared, foot={"V_th": 0.5, "A": 0.01}))
+    (fired,), x = upstrokes(sim, level=0.6)
+    assert_between(fired - from_the_edge(x), 0.0, 3.0)
+
+
+def test_a_restart_of_excited_cells_is_not_refused(shared):
+    """The foot's threshold concerns the initial states, not those of the checkpoint."""
+    conf = tissue(shared, end="8 ms")
+    folder = run(conf)
+    conf.solver.end_time = ureg.Quantity(9, "ms")
+    sim = build_simulation(conf, restart=True)
+    _load_restart(sim)
+    assert_between(sim.v.x.array, conf.activation.foot.V_th, np.inf)
+    MPI.COMM_WORLD.barrier()
+    assert run(conf, restart=True) == folder
+    assert read_restart_meta(folder)["t"] == pytest.approx(9.0)
 
 
 def test_merged_half_steps_keep_the_activation(shared):

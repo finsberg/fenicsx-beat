@@ -41,7 +41,8 @@ releases are not listed.
 - `[ep.conductivity] calibrate` switches the cells' own stimulus off on the calibration slab. A
   config with it on (the default of ToR-ORd and ten Tusscher) fired the whole slab at once, which
   spoiled the measured velocities; such a config is calibrated again and gets other, correct
-  conductivities. For a cell model whose stimulus parameters beat does not know, a warning says so.
+  conductivities. `--restart` refuses a run that recorded other conductivities than it gets now:
+  start it again. For a cell model whose stimulus parameters beat does not know, a warning says so.
 - Two stimuli on cells, such as two boxes, in one run no longer end it with an `AssertionError`.
 - A marker that tags nothing in the mesh is refused. A stimulus on it did nothing, without a word.
 - Names chosen by the user or the cell model (parameters, regions, fields, points, electrodes) keep

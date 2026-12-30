@@ -616,6 +616,56 @@ def _check_restart_physics(sim: Simulation) -> None:
         raise ConfigError(_restart_refusal(sim.conf, recorded))
 
 
+def _recorded_conductivities(path: Path, comm) -> dict[str, float] | None:
+    """The calibrated conductivities (S/m) a run recorded in its results file ``path``; None if
+    there are none, or no file."""
+    found: dict[str, float] = {}
+
+    def read() -> None:
+        if not path.exists():
+            return
+        try:
+            recorded = io4dolfinx.read_attributes(
+                path,
+                MPI.COMM_SELF,
+                CONDUCTIVITY_ATTRIBUTES,
+                backend=IO_BACKEND,
+            )
+        except KeyError:  # killed before it wrote them, or between a merge and writing them again
+            return
+        found.update({k: float(np.ravel(v)[0]) for k, v in recorded.items()})
+
+    _on_rank0(comm, OSError, read)
+    return comm.bcast(found, root=0) or None
+
+
+def _check_restart_conductivities(sim: Simulation) -> None:
+    """Refuse to continue a run with other calibrated conductivities than it recorded.
+
+    The physics hash holds the targets of the calibration, not its result, which another version
+    of beat may find differently.
+    """
+    if sim.conf.ep.conductivity.calibrate is None:
+        return
+    assert sim.conductivities is not None
+    path = sim.conf.output.folder / RESULTS
+    recorded = _recorded_conductivities(path, sim.geo.mesh.comm)
+    if recorded is None:
+        return
+    now = {k: float(v.to("S/m").magnitude) for k, v in sim.conductivities.items()}
+    differ = [
+        f"{k} {recorded.get(k, np.nan):.6g} (now {g:.6g})"
+        for k, g in now.items()
+        if not abs(recorded.get(k, np.nan) - g) <= 1e-6 * abs(g)
+    ]
+    if differ:
+        raise ConfigError(
+            f"Cannot restart: the conductivities (S/m) recorded in {path} were calibrated "
+            f"differently, probably by another version of beat: {', '.join(differ)}. The run "
+            "cannot go on with other conductivities: start the run again, with --overwrite",
+        )
+
+
 def _load_restart(sim: Simulation) -> tuple[int, float, np.ndarray]:
     """Restore the PDE and ODE state from the latest checkpoint.
 
@@ -735,6 +785,7 @@ def run(
         sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare, restart=restart)
         if restart:
             _check_restart_physics(sim)
+            _check_restart_conductivities(sim)
     except (ConfigError, SolverFailure):
         raise
     except Exception as e:

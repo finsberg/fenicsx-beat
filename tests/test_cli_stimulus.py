@@ -134,9 +134,10 @@ def test_each_source_has_its_own_time(tmp_path):
 def test_sources_of_every_kind_add_up_in_one_form(tmp_path):
     sources = [BOX, POINT, CELLS, RANDOM, {**FIELD, "time": "-2 ms"}]
     amplitude = "1400 uA/cm**3"
-    alone = [Current(*setup(tmp_path, s, amplitude=amplitude)).total(1.5) for s in sources]
+    beat = {"amplitude": amplitude, "start": "2 ms"}
+    alone = [Current(*setup(tmp_path, s, **beat)).total(3.5) for s in sources]
     assert all(a > 0.0 for a in alone)
-    together = Current(*setup(tmp_path, *sources, amplitude=amplitude)).total(1.5)
+    together = Current(*setup(tmp_path, *sources, **beat)).total(3.5)
     assert together == pytest.approx(sum(alone), rel=1e-12)
 
 
@@ -257,6 +258,40 @@ def test_the_error_names_the_source(tmp_path, source, message):
     amplitude = SURFACE if source["type"] == "marker" else VOLUME
     with pytest.raises(ConfigError, match=message):
         setup(tmp_path, source, amplitude=amplitude)
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (BOX, r"source\.0 \(box\): it would fire .*t = 0, at -2 ms"),
+        (POINT, r"source\.0 \(point\): it would"),
+        (CELLS, r"source\.0 \(marker\): it would"),
+        (MARKER, r"source\.0 \(marker\): it would"),
+        (RANDOM, r"source\.0 \(random_endocardial\): 3 points would fire"),
+        # 5 x - 2 at the midpoints: before 0 in the cells with x < 0.4, 12 of the 32
+        (FIELD, r"source\.0 \(field\): 12 cells would fire .*the first at -1\.58333 ms"),
+    ],
+    ids=["box", "point", "cells", "facets", "random", "field"],
+)
+def test_times_before_the_run_are_refused(tmp_path, source, message):
+    """The current there would be missed, and without a period that is all there is."""
+    amplitude = {"X0": SURFACE}.get(source.get("marker"), VOLUME)
+    settings = {"amplitude": amplitude, "period": "10 ms"}
+    source = {**source, "time": "-3 ms"}
+    with pytest.raises(ConfigError, match=message + r".*activation\.start"):
+        setup(tmp_path, source, start="1 ms", **settings)
+    setup(tmp_path, source, start="3 ms", **settings)
+
+
+def test_random_points_and_fields_are_judged_by_their_own_times(tmp_path):
+    """Not by the source's ``time`` alone, which a delay or the field's value may make up for."""
+    late = {**RANDOM, "delay_range": ["11 ms", "12 ms"], "time": "-10 ms"}
+    setup(tmp_path, late, amplitude=VOLUME)
+    setup(tmp_path, {**FIELD, "time": "-10 ms"}, times=lambda x: 20 + x[0])
+    early = {**RANDOM, "delay_range": ["-2 ms", "-1 ms"]}
+    with pytest.raises(ConfigError, match=r"\(random_endocardial\): 3 points would fire"):
+        setup(tmp_path, early, amplitude=VOLUME)
+    setup(tmp_path, early, amplitude=VOLUME, start="2 ms")
 
 
 @pytest.mark.parametrize(("name", "dim"), [("SCAR", 2), ("NOWHERE", 1)])

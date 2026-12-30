@@ -170,7 +170,10 @@ new spelling, and so is a cell parameter given as a table, such as `{ field = "c
 | `"prescribed"` | the cell model's own stimulus, at the times of a field | `times`; no recipe |
 
 `start` (default 0 ms) is when the first beat starts, and `period`, if given, starts another beat
-every period until the end of the run. The keys of the other methods may stay in the file: they are
+every period until the end of the run. A time before t = 0, where the run starts, would miss its
+beat and is refused with every method: `start` plus the source's `time`, and for a wave, a random
+point or a field the time of each node, point or cell. Raise `start` then, for example when a field
+holds times relative to the QRS complex. The keys of the other methods may stay in the file: they are
 ignored, so `method` alone switches between them. Without `[activation]` only the cell model's own
 stimulus, if it has one, activates the tissue, as in the `pvc` template.
 
@@ -199,7 +202,8 @@ velocity = { fibre = "0.5728 mm/ms", sheet = "0.2104 mm/ms", normal = "0.2104 mm
 latency = "1.5146 ms"
 ```
 
-Each source has a `time` of its own (default 0 ms), counted from the start of each beat. S1-S2
+Each source has a `time` of its own (default 0 ms), counted from the start of each beat. It may be
+negative if `start` makes up for it: times before t = 0 are refused. S1-S2
 pacing is therefore one source per stimulus, without a `period`:
 
 ```toml
@@ -233,7 +237,9 @@ Every source also takes `time`. Coordinates are in the mesh's unit, and a box or
 misses the mesh is refused with the mesh's unit and extent. The defaults are in the
 [reference](cli_reference.md).
 
-- `random_endocardial` picks other points on another number of MPI ranks, for the same `seed`.
+- `random_endocardial` picks other points on another number of MPI ranks, for the same `seed`. Under
+  `"eikonal"` the points are those of the run that prepared `activation.h5`, on whatever number of
+  ranks that was, and a later run on another number keeps them.
 - `durrer` needs a 3-D mesh of both ventricles with facet markers for the two endocardial surfaces
   (`LV_ENDO` and `RV_ENDO`, or the older `LV` and `RV`), the epicardium (`EPI`) and the base
   (`BASE`, or the valve planes `MV`, `AV`, `TV` and `PV`).
@@ -289,6 +295,10 @@ stimulus. `method = "stimulus"` is refused, since its current is in the PDE.
 - With fibres, `velocity` needs `fibre` and `sheet`. `normal` defaults to `sheet`, and may differ
   from it only if the geometry has sheets. With isotropic fibres, give `fibre` alone. On a 2-D mesh
   `sheet` is the velocity across the fibres, and there is no `normal`.
+- The foot current acts only while `v` is below `activation.foot.V_th`. Its defaults are for a `v` in
+  mV, so a normalized model needs both `V_th` and `A` set, such as
+  `foot = { V_th = 0.5, A = 0.01 }` for Mitchell-Schaeffer, whose `v` goes from 0 to 1. A model that
+  starts at or above `V_th` is refused.
 - `latency` is added to every time of the eikonal solve, for the delay between a stimulus and the
   wave it starts.
 - A `field` source gives the activation times themselves. It must then be the only source, needs no
@@ -462,7 +472,8 @@ marker = "ENDO"
 ```
 
 `amplitude`, `duration`, `start` and `period` are now the same for all sources; what differs between
-them is each source's `time`. `num_pulses` is gone: write one source per pulse, each with its `time`,
+them is each source's `time`. Old tables that differ in `amplitude`, `duration` or `period` have no
+equivalent in one run. `num_pulses` is gone: write one source per pulse, each with its `time`,
 and no `period`. A run that was started with `[[stimulus]]` can be neither restarted nor
 post-processed with this version of `beat`. A run without a stimulus in the PDE, and without
 `[activation]`, still can.
@@ -513,13 +524,20 @@ PDE/ODE solve loop (except a restart checkpoint that doesn't match, which is fou
 loaded):
 
 - Bad TOML, wrong units, an unknown TOML key or geometry/source/solver `type` (in the config
-  or the activation recipe), a missing `cell.ode_file`, an unknown `cell.scheme`, or a `cell.parameters`/`cell.regions.*.parameters` name
-  the generated cell model doesn't have -- all reported before any mesh is built or loaded (the
-  cell-model code is generated from `cell.ode_file` itself and doesn't need a mesh).
+  or the activation recipe), a missing `cell.ode_file` or an unknown `cell.scheme` -- all
+  reported before any mesh is built or loaded.
+- A `cell.parameters`/`cell.regions.*.parameters` name that the cell model doesn't have is reported
+  when the cell model is generated, which is after the geometry has been built or loaded.
 - Marker names (the sources of `activation.toml`, `cell.layers`) and fiber availability (`fibers = "from_geometry"`
   needing an `f0` from the geometry) can only be checked once the mesh has actually been built or
   loaded, since they *are* properties of that mesh -- so these are reported early in `beat run`,
   right after the geometry step, but not before it.
+- The other errors of `[activation]` that need the mesh or the cell model are not found earlier
+  either: a box or a point that misses the mesh, an `amplitude` in the wrong unit for a marker, an
+  `[eikonal]` velocity that does not go with the fibres, nodes that no source reaches, a field
+  without a finite time where one is needed, times before t = 0, a `foot.V_th` that the cell model
+  starts at or above, and with `"prescribed"` a cell stimulus that is off or unknown. The last three
+  come after the cell model is generated.
 
 For a **generated** geometry (`slab`/`lv_ellipsoid`/`biv_ellipsoid`/`ukb`), building the mesh itself
 can be by far the most expensive part of that early setup -- run `beat validate-config` (parse-time

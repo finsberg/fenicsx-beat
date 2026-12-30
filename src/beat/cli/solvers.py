@@ -15,16 +15,19 @@ from ..monodomain_model import MonodomainModel
 from ..odesolver import BaseDolfinODESolver, DolfinMultiODESolver, DolfinODESolver
 from ..reaction_eikonal import ExponentialFoot, FootCurrentODESolver
 from ..telemetry import NullMonitor
+from .activation import refuse_early
 from .cellmodel import CellModel, c_step
 from .config import (
     ActivationConfig,
     ConfigError,
     DolfinODE,
+    FootConfig,
     IrksomeODE,
     NoPDE,
     SolverConfig,
     ms,
 )
+from .sources import naming
 from .stimulus import StimulusSet
 
 logger = logging.getLogger(__name__)
@@ -323,15 +326,42 @@ def build_ode(
     return ExternalOperatorMultiODESolver(fun={i: cell.fun for i in ids}, **common)
 
 
+def _check_foot_threshold(ode: BaseDolfinODESolver, foot: FootConfig) -> None:
+    """Refuse a foot that would never act on some node, whose v in ``ode`` is not below ``V_th``."""
+    ode.to_dolfin()
+    V = ode.v_ode.function_space
+    v = ode.v_ode.x.array[: V.dofmap.index_map.size_local].real
+    above = v[v >= foot.V_th]
+    count = V.mesh.comm.allreduce(len(above), op=MPI.SUM)
+    if not count:
+        return
+    highest = V.mesh.comm.allreduce(float(above.max(initial=-np.inf)), op=MPI.MAX)
+    raise ConfigError(
+        f"activation.foot.V_th = {foot.V_th:g}: the foot current acts only below it, and the cell "
+        f"model starts at or above it, at up to v = {highest:g} at {count} nodes, which would "
+        "never be activated. Set activation.foot.V_th above the resting v, and activation.foot.A "
+        "to suit the range of v: the defaults are for a v in mV",
+    )
+
+
 def with_foot(
     ode: BaseDolfinODESolver,
     t_a: dolfinx.fem.Function,
     conf: ActivationConfig,
 ) -> FootCurrentODESolver:
     """``ode`` with the foot current of ``[activation.foot]`` at ``t_a`` (ms) after ``start``, and
-    again every ``period``."""
-    times = dolfinx.fem.Function(t_a.function_space, name=t_a.name)
+    again every ``period``.
+
+    Refused, on every rank, if a node would not fire: one whose time is before t = 0, or whose v
+    in ``ode`` is not below ``foot.V_th``. So ``ode`` must hold its initial states: load a
+    checkpoint afterwards.
+    """
+    V = t_a.function_space
+    times = dolfinx.fem.Function(V, name=t_a.name)
     times.x.array[:] = t_a.x.array + ms(conf.start)
+    with naming('activation.method = "eikonal"'):
+        refuse_early(times.x.array[: V.dofmap.index_map.size_local], "nodes", V.mesh.comm)
+    _check_foot_threshold(ode, conf.foot)
     foot = ExponentialFoot(
         A=conf.foot.A,
         tau_F=ms(conf.foot.tau_F),

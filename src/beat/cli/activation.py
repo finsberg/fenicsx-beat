@@ -28,6 +28,7 @@ import dolfinx
 import h5py
 import io4dolfinx
 import numpy as np
+import numpy.typing as npt
 import pint
 import ufl
 
@@ -75,6 +76,30 @@ ACTIVATION_TIME = "activation_time"
 PREPARED_ATTRIBUTE = "beat_activation"
 #: The version of that attribute and of how the times are computed. It is part of the fingerprint
 PREPARED_FORMAT = 1
+#: Round-off (ms) allowed in the comparisons of times
+_TIME_TOL = 1e-9
+
+
+def refuse_early(times: npt.ArrayLike, what: str | None, comm: MPI.Intracomm) -> None:
+    """Refuse activation ``times`` (ms, with ``activation.start``) of which one is before t = 0:
+    the run starts after it, so what it activates would miss that beat, without a word.
+
+    ``what`` names the times in the error, such as ``"nodes"``; None is a source's one time.
+    ``times`` are those this rank owns, so that each counts once; with times that every rank
+    has, ``comm`` is ``MPI.COMM_SELF``. Those that are not finite do not count. Collective over
+    ``comm``, all of whose ranks raise, or none.
+    """
+    values = np.atleast_1d(np.asarray(times).real)
+    early = values[np.isfinite(values) & (values < -_TIME_TOL)]
+    count = comm.allreduce(len(early), op=MPI.SUM)
+    if not count:
+        return
+    first = comm.allreduce(float(early.min(initial=np.inf)), op=MPI.MIN)
+    who, at = ("it", "at") if what is None else (f"{count} {what}", "the first at")
+    raise ConfigError(
+        f"{who} would fire before the run starts at t = 0, {at} {first:.6g} ms, and so miss that "
+        "beat: set a larger activation.start",
+    )
 
 
 def _mesh_extent(mesh: dolfinx.mesh.Mesh, unit: str) -> str:
@@ -525,6 +550,15 @@ def endocardial_name(i: int) -> str:
     return f"endocardial_time_{i}"
 
 
+@dataclass(frozen=True, slots=True)
+class Prepared:
+    """An ``activation.h5`` that :func:`ensure_prepared` found or made up to date."""
+
+    path: Path
+    #: The :func:`fingerprint` of the config it holds the times of
+    fingerprint: str
+
+
 def needs_preparing(conf: Config, recipe: Recipe | None) -> bool:
     """Whether the method of ``conf`` uses times that are computed from the mesh: the eikonal
     ones (but for a ``field`` source, which gives them), or a ``durrer`` source's."""
@@ -699,9 +733,12 @@ def ensure_prepared(
     comm: MPI.Intracomm,
     *,
     prepare: bool,
-) -> Path | None:
+) -> Prepared | None:
     """Compute the times ``conf`` needs into :func:`prepared_path`, unless that file is up to date;
     None if it needs none.
+
+    ``geo`` must be the geometry that ``conf.geometry`` describes: whether the file is up to date
+    is decided from ``conf`` alone, so another mesh (refined or deformed, say) would go unseen.
 
     Without ``prepare`` nothing is computed, and a missing or stale file is a
     :class:`ConfigError` that points at ``beat activation``. A file of that name which beat did not
@@ -730,7 +767,7 @@ def ensure_prepared(
     record, current = _broadcast(comm, look)
     if current:
         logger.info(f"The activation times in {path} are up to date")
-        return path
+        return Prepared(path, record["fingerprint"])
     if not prepare:
         raise ConfigError(
             f"The activation times in {path} are missing or out of date with the recipe, the "
@@ -744,17 +781,35 @@ def ensure_prepared(
     del functions
     gc.collect()  # collective destructors must fire together on every rank
     comm.barrier()
-    return path
+    return Prepared(path, record["fingerprint"])
+
+
+def _refuse_replaced(prepared: Prepared, comm: MPI.Intracomm) -> None:
+    """Refuse a file that no longer has the fingerprint :func:`ensure_prepared` left it with."""
+
+    def check() -> None:
+        found = _recorded(prepared.path)
+        if found is None or found.get("fingerprint") != prepared.fingerprint:
+            raise ConfigError(
+                f"{prepared.path} was replaced while this run was being set up. Probably another "
+                "config names the same recipe (activation.file) and prepared its own times: give "
+                "each config a recipe of its own, and start this run again",
+            )
+
+    _broadcast(comm, check)
 
 
 def read_prepared(
-    path: Path,
+    prepared: Prepared,
     geo: CLIGeometry,
     names: list[str],
 ) -> dict[str, dolfinx.fem.Function]:
-    """The functions ``names`` of the prepared file ``path``, on ``geo``'s mesh."""
+    """The functions ``names`` of the ``prepared`` file, on ``geo``'s mesh. Refused if the file
+    was replaced since :func:`ensure_prepared` returned it."""
     from cardiac_geometries.convert import read_field
 
+    path, comm = prepared.path, geo.mesh.comm
+    _refuse_replaced(prepared, comm)
     functions = {}
     for name in names:
         element = "P_1" if name == ACTIVATION_TIME else "DG_0"
@@ -763,6 +818,7 @@ def read_prepared(
         except ValueError as e:
             raise ConfigError(f"{path}: {e}; run `beat activation` to prepare it again") from e
         functions[name].x.scatter_forward()
+    _refuse_replaced(prepared, comm)  # nor while it was read
     return functions
 
 
@@ -794,7 +850,7 @@ def activation_times(
     recipe: Recipe,
     geo: CLIGeometry,
     comm: MPI.Intracomm,
-    prepared: Path | None,
+    prepared: Prepared | None,
 ) -> dolfinx.fem.Function:
     """When each node is activated under the eikonal method (P1, ms), without
     ``activation.start``: the times in ``prepared``, or those of a lone ``field`` source, which
@@ -875,8 +931,6 @@ def warn_of_cell_stimulus(cell: CellModel, conf: CellConfig) -> None:
 
 #: The period (ms) of a cell stimulus that is to fire once
 NEVER_AGAIN = 1e9
-#: Round-off (ms) allowed in the comparisons of times
-_TIME_TOL = 1e-9
 
 
 def _stimulus_parameter(key: str, given: str | None, found: str | None, cell: CellModel) -> str:
@@ -968,13 +1022,8 @@ def prescribed_parameters(
         times = _finite_field_times(activation.times, conf, geo, comm)
     V = times.function_space
     fires = ms(activation.start) + times.x.array.real
-    early = _count_nodes(fires < -_TIME_TOL, V, comm)
-    if early:
-        first = comm.allreduce(float(fires.min(initial=np.inf)), op=MPI.MIN)
-        raise ConfigError(
-            f"activation.times: {early} nodes would fire before the run starts at t = 0, the first "
-            f"at {first:.6g} ms, and so miss that beat: set a larger activation.start",
-        )
+    with naming("activation.times"):
+        refuse_early(fires[: V.dofmap.index_map.size_local], "nodes", comm)
     if activation.period is not None and known is not None and start == known.start and known.wraps:
         latest = ms(activation.period) - _stimulus_durations(cell, known, markers, len(fires))
         cut = fires > latest + _TIME_TOL

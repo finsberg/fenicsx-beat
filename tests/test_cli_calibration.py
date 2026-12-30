@@ -398,6 +398,43 @@ def test_a_calibrated_restart_without_its_results_file_finishes(shared, stub):
     assert recorded_conductivities(out) == pytest.approx(STUB)
 
 
+def files_in(folder) -> dict[str, bytes]:
+    MPI.COMM_WORLD.barrier()
+    found = {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    MPI.COMM_WORLD.barrier()
+    return found
+
+
+@pytest.mark.parametrize(("change", "refused"), [(1e-5, True), (1e-7, False)])
+def test_a_restart_with_other_calibrated_conductivities_is_refused(
+    shared,
+    stub,
+    monkeypatch,
+    change,
+    refused,
+):
+    """An older beat calibrated with the cells' own stimulus on: the same physics hash, other
+    conductivities."""
+    from beat.cli.runner import run
+
+    conf = write_cfg(shared / "a")
+    out = run(conf)
+    if MPI.COMM_WORLD.rank == 0:
+        for path in (out / "calibration").glob("*.json"):
+            record = json.loads(path.read_text())
+            record["conductivities"]["g_et"] *= 1 + change
+            path.write_text(json.dumps(record))
+    before = files_in(out)
+    conf.solver.end_time = ureg.Quantity(0.4, "ms")
+    if not refused:
+        run(conf, restart=True)
+        return
+    message = r"Cannot restart.*calibrated differently.*g_et 0\.29 .*start the run again"
+    with pytest.raises(ConfigError, match=message):
+        run(conf, restart=True)
+    assert files_in(out) == before
+
+
 def _post_run(shared, monkeypatch):
     """A calibrated run with an ECG; afterwards any calibration raises."""
     from beat.cli import calibration

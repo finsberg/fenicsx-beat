@@ -8,7 +8,6 @@ amplitude serves every source.
 
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable, Literal
 
 from mpi4py import MPI
@@ -29,12 +28,14 @@ from ..stimulation import (
 from ..units import ureg
 from ..utils import interpolation_points
 from .activation import (
+    Prepared,
     endocardial_name,
     field_times,
     marked_cells,
     marker_tags,
     random_points,
     read_prepared,
+    refuse_early,
     source_cells,
 )
 from .config import Config, ConfigError, ms
@@ -127,6 +128,7 @@ def _random(
 ) -> None:
     mesh = geo.mesh
     chosen = random_points(source, geo)
+    refuse_early(starts[0] + chosen.delays_ms, "points", MPI.COMM_SELF)  # every rank has them all
     exprs = [
         generate_random_activation(
             mesh=mesh,
@@ -178,8 +180,12 @@ def membrane_stimulus(
 ) -> Stimulus:
     """The current that switches on each cell at its time in ``times`` (DG0, ms; inf is never)
     after each of ``starts``: that of
-    :meth:`beat.activation_sequence.EndocardialActivation.stimulus`, for several starts."""
+    :meth:`beat.activation_sequence.EndocardialActivation.stimulus`, for several starts. A cell
+    whose first time is before t = 0 is refused."""
     assert conf.activation is not None
+    W = times.function_space
+    own = times.x.array[: W.dofmap.index_map.size_local]
+    refuse_early(min(starts) + own, "cells", W.mesh.comm)
     return _membrane_stimulus(
         times,
         time,
@@ -201,7 +207,7 @@ def build_stimuli(
     t_end_ms: float,
     *,
     comm: MPI.Intracomm,
-    prepared: Path | None = None,
+    prepared: Prepared | None = None,
 ) -> StimulusSet:
     """The stimuli of the ``recipe``'s sources, for every beat that starts before ``t_end_ms``.
 
@@ -256,6 +262,7 @@ def build_stimuli(
             if isinstance(source, RandomEndocardialSource):
                 _random(source, geo, time, starts, duration, amp, out)
                 continue
+            refuse_early(starts[0], None, MPI.COMM_SELF)  # the same on every rank
             pulses = _pulses(time, starts, duration, amp)
             if kinds[i] == "surface":
                 assert geo.ffun is not None and isinstance(source, MarkerSource)  # _kind

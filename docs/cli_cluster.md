@@ -131,9 +131,9 @@ But not, without `beat` refusing with an error naming the mismatch:
 `0` success, `1` a configuration error (`ConfigError`, a command-line usage error, or a missing
 `cli` extra), `2` a runtime failure (a blown-up, non-finite transmembrane potential, or any other
 unexpected error, e.g. from mesh generation or I/O). A parse-time mistake (bad TOML, wrong units, an
-unknown key, an unknown `cell.parameters` name) is always caught before any mesh is built or
-loaded; a marker-name or fiber-availability mistake (which needs the actual mesh to check) is
-caught right after that -- still well before the collective solve loop, but only cheap in wall-time
+unknown key) is always caught before any mesh is built or loaded; a marker-name or
+fiber-availability mistake (which needs the actual mesh to check) or an unknown `cell.parameters`
+name is caught right after that -- still well before the collective solve loop, but only cheap in wall-time
 if the geometry was already built/cached ahead of time (see [Mesh once, run
 many](#mesh-once-run-many)). Either way, a job script can branch on the exit code directly:
 
