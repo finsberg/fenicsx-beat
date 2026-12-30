@@ -2,13 +2,14 @@
 
 The conductivities are scaled by :func:`beat.conduction_velocity.calibrate_conductivities` until
 plane waves along and across the fibres of a slab travel at the targets. The slab shares with the
-run its element size ``dx`` (see :func:`cube_side`), the time step ``dt``, ``C_m``, ``chi``,
-the cell model and its scheme (the numpy step). The rest is beat's default, whatever the run
-uses: a 3-D slab of tetrahedra, Strang splitting with plain (not merged) half-steps, the theta
-PDE at theta = 0.5 and a consistent mass matrix. A run that differs from it there (another PDE
-type or theta, a lumped mass, Godunov splitting, a mesh of dimension below 3) gets a warning that
-names each difference, since its velocities may then miss the targets. Merged Strang half-steps,
-the CLI's default for Strang, are not warned about: like plain Strang they are second order.
+run its element size ``dx`` (see :func:`cube_side`), the time step ``dt``, ``C_m``, ``chi``, the
+cell model and its scheme (the numpy step), with the cells' own stimulus off. The rest is beat's
+default, whatever the run uses: a 3-D slab of tetrahedra, Strang splitting with plain (not merged)
+half-steps, the theta PDE at theta = 0.5 and a consistent mass matrix. A run that differs from it
+there (another PDE type or theta, a lumped mass, Godunov splitting, a mesh of dimension below 3)
+gets a warning that names each difference, since its velocities may then miss the targets. Merged
+Strang half-steps, the CLI's default for Strang, are not warned about: like plain Strang they are
+second order.
 
 That takes minutes, so the result is cached in ``<cache_dir>/calibration/<hash16>.json``, keyed
 by everything it depends on: the ``.ode`` file's contents, the scheme, the parameters and the
@@ -31,6 +32,7 @@ import numpy as np
 from pint import Quantity
 
 from ..units import ureg
+from .activation import cell_stimulus
 from .cellmodel import CellModel
 from .config import Config, ConfigError, ms
 from .geometry import CLIGeometry, mean_edge_length, mesh_unit
@@ -75,7 +77,9 @@ def _key(conf: Config, cell: CellModel, dx_mm: float) -> dict[str, Any]:
     """Everything the calibration depends on, JSON-able.
 
     The slab runs the cell's base parameters (``[cell] parameters``, region overrides left out)
-    and the model's default states, with the numpy step.
+    and the model's default states, with the numpy step. The amplitude of the cells' own stimulus,
+    if :func:`beat.cli.activation.cell_stimulus` finds one, is 0: it would fire the whole slab at
+    once.
     """
     from ..conductivities import default_conductivities
 
@@ -85,6 +89,9 @@ def _key(conf: Config, cell: CellModel, dx_mm: float) -> dict[str, Any]:
         cell.module["init_parameter_values"](**conf.cell.parameters),
         dtype=float,
     )
+    stimulus = cell_stimulus(cell.module["parameter"])
+    if stimulus is not None:
+        parameters[cell.module["parameter"][stimulus.amplitude]] = 0.0
     states = np.asarray(cell.module["init_state_values"](), dtype=float)
     start = default_conductivities(calibrate.start)
     key: dict[str, Any] = {
@@ -226,6 +233,14 @@ def calibrated_conductivities(
         logger.warning(
             "ep.conductivity.calibrate measures the velocities on a slab with numerics unlike this "
             "run, so the run's velocities will differ from the targets: " + "; ".join(differences),
+        )
+    # Under the other methods the cells' own stimulus is not to be on in the run either
+    own = conf.activation is None or conf.activation.method == "prescribed"
+    if own and comm.rank == 0 and cell_stimulus(cell_model.module["parameter"]) is None:
+        logger.warning(
+            "ep.conductivity.calibrate: the cell model has no stimulus parameters by the names "
+            "beat knows. If it has a stimulus of its own, that also fires the calibration's slab, "
+            "all at once, and the conductivities are wrong: give ep.conductivity.sigma_* instead",
         )
     outcome: tuple[str, Any] | None = None
     original: Exception | None = None

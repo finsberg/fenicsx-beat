@@ -1,10 +1,11 @@
 """``[ep.conductivity] calibrate``: conductivities tuned to target velocities, cached by content.
 
 ``beat.conduction_velocity.calibrate_conductivities`` runs plane waves on a slab and takes
-minutes, so every test here replaces it with a recording stub.
+minutes, so every test here but one coarse one replaces it with a recording stub.
 """
 
 import json
+import logging
 import math
 
 from mpi4py import MPI
@@ -16,6 +17,7 @@ import toml
 from cli_helpers import MITCHELL_SCHAEFFER_ODE, minimal_config_dict
 
 import beat.conduction_velocity as cv
+from beat.cli import TEMPLATES_DIR
 from beat.cli.calibration import calibrated_conductivities, cube_side
 from beat.cli.cellmodel import build_cell_model
 from beat.cli.config import ConfigError
@@ -474,8 +476,6 @@ BOX = {"type": "box_slab", "lx": 1.0, "ly": 1.0, "lz": 1.0, "dx": 0.5}
 )
 def test_numerics_unlike_the_slab_are_warned_about(shared, stub, caplog, folder, over, expected):
     """The slab is 3-D, Strang, theta = 0.5 and a consistent mass: a run that differs is told."""
-    import logging
-
     caplog.set_level(logging.WARNING, logger="beat.cli.calibration")
     conf = write_cfg(shared / folder, geometry=BOX, activation=None, **over)
     calibrate(conf, shared / folder / "cache")
@@ -495,3 +495,71 @@ def test_numerics_differences_are_each_named(shared):
     assert any("solver.pde.theta = 1" in d for d in found)
     assert any("2-D mesh" in d for d in found)
     assert numerics_differences(write_cfg(shared / "b", geometry=BOX, activation=None), 3) == []
+
+
+# --- the cells' own stimulus --------------------------------------------------------------
+
+TOR_ORD = (TEMPLATES_DIR / "slab" / "ToRORd_dynCl_endo.ode").read_text()
+#: Mitchell-Schaeffer with a stimulus of its own, by ten Tusscher's names
+STIMULATED = MITCHELL_SCHAEFFER_ODE.replace(
+    "v_gate = 0.13",
+    "v_gate = 0.13, stim_start = 0.0, stim_period = 100.0, stim_duration = 0.5, "
+    "stim_amplitude = 1.0",
+).replace("- v / tau_out", "- v / tau_out + stim_amplitude * Ge(stim_duration, time)")
+
+
+def test_the_slab_runs_without_the_cells_own_stimulus(shared, stub):
+    """It would fire the whole slab at once. A config that turns it off keeps its calibration:
+    its key holds the parameters as they are."""
+    off = {"tau_out": 5.0, "stim_amplitude": 0.0}
+    quiet = write_cfg(shared / "off", ode=STIMULATED, cell={"parameters": off})
+    noisy = write_cfg(shared / "on", ode=STIMULATED, cell={"parameters": {"tau_out": 5.0}})
+    # the model's default is on
+    assert not np.array_equal(defaults(noisy), defaults(noisy, stim_amplitude=0.0))
+    for conf in (quiet, noisy):
+        calibrate(conf, shared / "cache")
+    MPI.COMM_WORLD.barrier()
+    (path,) = (shared / "cache" / "calibration").glob("*.json")  # the second reads the first's
+    key = json.loads(path.read_text())["key"]
+    assert key["parameters"] == defaults(quiet, **off).tolist()
+    if MPI.COMM_WORLD.rank == 0:
+        assert stub.calls[0]["parameters"].tolist() == key["parameters"]
+
+
+@pytest.mark.parametrize(
+    ("folder", "over", "expected"),
+    [
+        ("none", {"activation": None}, True),
+        (
+            "prescribed",
+            {"activation": {"method": "prescribed", "times": "t_a", "start_parameter": "s"}},
+            True,
+        ),
+        ("stimulus", {}, False),  # the PDE's: the cells' own is not in use
+        ("known", {"activation": None, "ode": STIMULATED}, False),
+    ],
+)
+def test_an_unknown_stimulus_is_warned_about(shared, stub, caplog, folder, over, expected):
+    caplog.set_level(logging.WARNING, logger="beat.cli.calibration")
+    conf = write_cfg(shared / folder, **over)
+    calibrate(conf, shared / folder / "cache")
+    warned = "stimulus of its own" in caplog.text
+    assert warned == (expected and MPI.COMM_WORLD.rank == 0)
+
+
+def test_calibration_with_the_cells_stimulus_on_is_that_with_it_off(shared):
+    """ToR-ORd's is on by default, at t = 0. A real calibration, on a coarse slab."""
+    found = []
+    for name, parameters in (("on", {}), ("off", {"i_Stim_Amplitude": 0.0})):
+        conf = write_cfg(
+            shared / name,
+            calibrate={"longitudinal": 0.5, "transverse": 0.3, "rtol": 0.2},
+            ode=TOR_ORD,
+            geometry=BOX,
+            activation=None,
+            cell={"parameters": parameters, "scheme": "rush_larsen_2"},
+        )
+        found.append(calibrate(conf, shared / name / "cache"))
+    on, off = ({k: g.to("S/m").magnitude for k, g in values.items()} for values in found)
+    assert on == off
+    assert 0.05 < on["g_il"] < 0.5
