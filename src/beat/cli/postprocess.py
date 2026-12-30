@@ -32,6 +32,7 @@ from .runner import (
     RESTART_META,
     RESULTS,
     RUN_META,
+    _compare_with,
     _on_rank0,
     read_restart_meta,
     result_steps,
@@ -77,7 +78,8 @@ def _check_matches_run(conf: Config, comm) -> None:
             raise ConfigError(
                 f"The config's physics settings differ from the run that wrote "
                 f"{folder / RESULTS} (only [output], [postprocess] and the run length may "
-                f"change for beat post). Compare with {resolved}."
+                f"change for beat post). "
+                + _compare_with(conf)
                 + legacy_defaults_hint(conf, recorded),
             )
 

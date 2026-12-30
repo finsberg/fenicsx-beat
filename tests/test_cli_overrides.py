@@ -376,9 +376,9 @@ def test_env_solver_theta_override_maps_to_splitting(tmp_path):
     assert conf.solver.splitting == "strang"
 
 
-def _conf(tmp_path, cell=None, solver=None):
+def _conf(tmp_path, cell=None, solver=None, **over):
     """A minimal config; ``cell.scheme`` is left to the default unless ``cell`` sets it."""
-    data = minimal_config_dict(tmp_path, cell=cell or {}, solver=solver or {})
+    data = minimal_config_dict(tmp_path, cell=cell or {}, solver=solver or {}, **over)
     if "scheme" not in (cell or {}):
         data["cell"].pop("scheme")
     return Config.model_validate(data)
@@ -433,6 +433,14 @@ def test_legacy_hint_names_the_linear_solver_for_a_0_13_run(tmp_path):
     hint = legacy_defaults_hint(_conf(tmp_path), physics_hash(old))
     assert "beat <= 0.13" in hint
     assert 'linear_solver = "direct" under [solver.pde]' in hint
+
+
+def test_legacy_hint_does_not_name_a_linear_solver_without_a_pde(tmp_path):
+    no_pde = {"pde": {"type": "none"}}
+    old = _conf(tmp_path, activation=None, cell=_OLD[0], solver={**_OLD[1], **no_pde})
+    hint = legacy_defaults_hint(_conf(tmp_path, activation=None, solver=no_pde), physics_hash(old))
+    assert 'splitting = "godunov" under [solver]' in hint
+    assert "linear_solver" not in hint
 
 
 def test_legacy_hint_names_only_merge_half_steps_for_explicit_strang(tmp_path):

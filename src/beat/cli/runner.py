@@ -91,6 +91,7 @@ class Simulation:
     conf: Config
     geo: CLIGeometry
     time: dolfinx.fem.Constant
+    #: ``None`` with ``[solver.pde] type = "none"``
     pde: Any
     ode: Any
     solver: SplittingSolver
@@ -105,6 +106,11 @@ class Simulation:
     conductivities: dict[str, Any] | None = None
     #: The mesh group of results.h5 and restart.h5 this build writes (see :func:`mesh_name`).
     mesh: str = MESH
+
+    @property
+    def v(self) -> dolfinx.fem.Function:
+        """The transmembrane potential (:attr:`beat.monodomain_solver.SplittingSolver.v`)."""
+        return self.solver.v
 
 
 # Everything beat itself writes into an output folder (``beat run``: results, restarts,
@@ -333,6 +339,25 @@ def merge_meshes(
     return True
 
 
+def _compare_with(conf: Config) -> str:
+    """Where to look when the physics differ from those of the run in ``output.folder``."""
+    text = f"Compare with {conf.output.folder / 'config.resolved.toml'}"
+    if conf.activation is not None and conf.activation.file is not None:
+        text += (
+            f", and check activation.file ({conf.activation.file}), of which it holds only the path"
+        )
+    return text + "."
+
+
+def _restart_refusal(conf: Config, recorded_hash: str) -> str:
+    return (
+        "Cannot restart: the physics settings differ from the original run "
+        "(only solver.end_time/num_beats/BCL, [output] and [postprocess] may change). "
+        + _compare_with(conf)
+        + legacy_defaults_hint(conf, recorded_hash)
+    )
+
+
 def _output_decision(conf: Config, restart: bool, overwrite: bool) -> tuple[str, str]:
     """Decide (on one rank, from the filesystem) what :func:`prepare_output` must do.
 
@@ -352,12 +377,7 @@ def _output_decision(conf: Config, restart: bool, overwrite: bool) -> tuple[str,
         except ConfigError as e:
             return "error", str(e)
         if meta.get("physics_hash") != current:
-            return "error", (
-                "Cannot restart: the physics settings differ from the original run "
-                "(only solver.end_time/num_beats/BCL, [output] and [postprocess] may change). "
-                f"Compare with {folder / 'config.resolved.toml'}."
-                + legacy_defaults_hint(conf, meta.get("physics_hash", ""))
-            )
+            return "error", _restart_refusal(conf, meta.get("physics_hash", ""))
         return "restart", ""
     if (folder / RESULTS).exists() or (folder / RESTART_META).exists():
         if not overwrite:
@@ -469,8 +489,11 @@ def build_simulation(
     g = resolve_conductivities(conf, geo, comm, cell)
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers, g)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
-    pde: Any = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
-    ode = build_ode(conf.solver, cell, regions.markers, pde, time, monitor=monitor)
+    pde: Any = None
+    if conf.solver.pde.type != "none":
+        pde = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
+    v_pde = None if pde is None else pde.v
+    ode = build_ode(conf.solver, cell, regions.markers, geo.mesh, v_pde, time, monitor=monitor)
     # SolverConfig's validator always resolves merge_half_steps to a bool
     assert conf.solver.merge_half_steps is not None
     solver = SplittingSolver(
@@ -511,7 +534,7 @@ def _write(sim: Simulation, path: Path, f: dolfinx.fem.Function, t: float, name:
 
 def _save_results(sim: Simulation, t: float) -> None:
     path = sim.conf.output.folder / RESULTS
-    _write(sim, path, sim.pde.state, t, "v")
+    _write(sim, path, sim.v, t, "v")
     if sim.conf.output.fields:
         funcs = sim.ode.states_to_dolfin(sim.cell.state_names)
         for name in sim.conf.output.fields:
@@ -568,6 +591,11 @@ def _load_restart(sim: Simulation) -> tuple[int, float, np.ndarray]:
     folder = sim.conf.output.folder
     comm = sim.geo.mesh.comm
     meta = read_restart_meta(folder)
+    # decide_output and build_simulation each read activation.file: an edit in between must not
+    # continue the checkpoint with other physics.
+    recorded = meta.get("physics_hash", "")
+    if comm.allreduce(recorded != sim.physics_hash, op=MPI.LOR):
+        raise ConfigError(_restart_refusal(sim.conf, recorded))
     if meta["state_names"] != sim.cell.state_names:
         raise ConfigError(
             f"Cannot restart: checkpoint states {meta['state_names']} differ from the cell "
@@ -619,7 +647,7 @@ def _merge_outputs(sim: Simulation) -> None:
 
     def result(name: str) -> dolfinx.fem.Function:
         # Everything but v in results.h5 is an ODE state (output.fields), on the ODE space.
-        space = sim.pde.state.function_space if name == "v" else sim.V_ode
+        space = sim.v.function_space if name == "v" else sim.V_ode
         return dolfinx.fem.Function(space)
 
     spaces = {
@@ -812,7 +840,7 @@ def _time_loop(sim: Simulation, restart: bool) -> None:
             update()
         sim.solver.step((t, t + dt))
         # Collective check: every rank must agree, so no rank raises alone.
-        finite = bool(np.all(np.isfinite(sim.pde.state.x.array)))
+        finite = bool(np.all(np.isfinite(sim.v.x.array)))
         if not comm.allreduce(finite, op=MPI.LAND):
             raise SolverFailure(f"Non-finite transmembrane potential at t={t + dt} ms")
         if ckpt_stride and (step + 1) % ckpt_stride == 0 and step + 1 < n_steps:

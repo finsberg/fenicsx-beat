@@ -15,7 +15,7 @@ from ..monodomain_model import MonodomainModel
 from ..odesolver import BaseDolfinODESolver, DolfinMultiODESolver, DolfinODESolver
 from ..telemetry import NullMonitor
 from .cellmodel import CellModel, c_step
-from .config import ConfigError, DolfinODE, IrksomeODE, SolverConfig
+from .config import ConfigError, DolfinODE, IrksomeODE, NoPDE, SolverConfig
 from .stimulus import StimulusSet
 
 logger = logging.getLogger(__name__)
@@ -180,6 +180,7 @@ def build_pde(
     C_m: float,
     monitor,
 ) -> BaseModel:
+    assert not isinstance(solver.pde, NoPDE)  # the caller builds no PDE then
     petsc = layer_petsc_options(
         BaseModel.default_parameters(solver.pde.linear_solver)["petsc_options"],
         solver.petsc_options,
@@ -205,25 +206,29 @@ def build_ode(
     solver: SolverConfig,
     cell: CellModel,
     markers: dolfinx.fem.Function | None,
-    pde: BaseModel,
+    mesh: dolfinx.mesh.Mesh,
+    v_pde: dolfinx.fem.Function | None,
     time: dolfinx.fem.Constant,
     monitor,
 ) -> BaseDolfinODESolver:
-    V = ode_space(pde.mesh)
-    v_ode = dolfinx.fem.Function(V)
+    """The cell solver on ``mesh``, sharing ``v_pde`` with the PDE model; without a PDE
+    (``v_pde=None``) its own ``v_ode`` is both."""
+    v_ode = dolfinx.fem.Function(ode_space(mesh))
+    if v_pde is None:
+        v_pde = v_ode
     n = len(cell.state_names)
     multi = markers is not None
     monitor = monitor or NullMonitor()
     kind = solver.ode.type
     fun = cell.fun
     if isinstance(solver.ode, DolfinODE) and solver.ode.backend == "c":
-        fun = c_step(cell, solver.ode.threads, cast(MPI.Intracomm, pde.mesh.comm))
+        fun = c_step(cell, solver.ode.threads, cast(MPI.Intracomm, mesh.comm))
 
     if not multi:
         states, params = cell.init_states[0], cell.parameters[0]
         common = dict(
             v_ode=v_ode,
-            v_pde=pde.state,
+            v_pde=v_pde,
             num_states=n,
             v_index=cell.v_index,
             parameters=params,
@@ -255,7 +260,7 @@ def build_ode(
     ids = list(cell.init_states)
     common = dict(
         v_ode=v_ode,
-        v_pde=pde.state,
+        v_pde=v_pde,
         markers=markers,
         init_states=cell.init_states,
         num_states={i: n for i in ids},

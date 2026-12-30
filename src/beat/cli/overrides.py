@@ -465,6 +465,8 @@ def _release_hint(
         (section, key)
         for section, key in defaults
         if key not in _section(conf, section).model_fields_set
+        # [solver.pde] type = "none" has no linear_solver to add
+        and key in type(_section(conf, section)).model_fields
     ]
     if not unset:
         return ""

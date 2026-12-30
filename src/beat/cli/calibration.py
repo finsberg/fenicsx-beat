@@ -115,8 +115,12 @@ def numerics_differences(conf: Config, tdim: int) -> list[str]:
     """How the run's numerics differ from the calibration slab's (empty if it does not).
 
     The slab is 3-D, split by Strang, with the theta PDE at theta = 0.5 and a consistent mass.
+    A run without a PDE conducts no wave, so nothing differs: only the ECG reads the
+    conductivities.
     """
     solver = conf.solver
+    if solver.pde.type == "none":
+        return []
     differences: list[str] = []
     if solver.pde.type != "theta":
         differences.append(f"solver.pde.type = {solver.pde.type!r} (the slab: 'theta')")

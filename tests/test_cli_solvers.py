@@ -6,6 +6,7 @@ import toml
 from cli_helpers import minimal_config_dict
 
 import beat
+from beat.cli.calibration import numerics_differences
 from beat.cli.cellmodel import build_cell_model, build_regions
 from beat.cli.config import Config, ConfigError
 from beat.cli.fields import Field
@@ -57,13 +58,18 @@ def assemble(tmp_path, solver=None, cell=None, field=None):
         data["solver"].update(solver)
     if cell:
         data["cell"].update(cell)
+    no_pde = data["solver"].get("pde", {}).get("type") == "none"
+    if no_pde:
+        data["activation"] = None  # a PDE stimulus needs a PDE
     conf = Config.model_validate(data)
     check_backends_available(conf.solver)
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     time = dolfinx.fem.Constant(geo.mesh, 0.0)
-    M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
-    stim = stimuli_of(conf, geo, time)
-    pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
+    pde = None
+    if not no_pde:
+        M = build_conductivity(conf.ep, geo, conf.geometry.fibers)
+        stim = stimuli_of(conf, geo, time)
+        pde = build_pde(conf.solver, geo.mesh, time, M, stim, C_m=0.01, monitor=None)
     region_field = None
     if field is not None:
         f = dolfinx.fem.Function(ode_space(geo.mesh))
@@ -71,7 +77,8 @@ def assemble(tmp_path, solver=None, cell=None, field=None):
         region_field = Field(function=f, values={"low": 0, "high": 1}, source="config")
     regions = build_regions(conf.cell, geo, ode_space(geo.mesh), region_field)
     model = build_cell_model(conf.cell, tmp_path / "c", MPI.COMM_WORLD, region_ids=regions.ids)
-    ode = build_ode(conf.solver, model, regions.markers, pde, time, monitor=None)
+    v_pde = None if pde is None else pde.v
+    ode = build_ode(conf.solver, model, regions.markers, geo.mesh, v_pde, time, monitor=None)
     return pde, ode
 
 
@@ -87,6 +94,39 @@ def test_multi_region_uses_multi_solver(tmp_path):
         cell={"layers": {"source": "rule", "endo_markers": ["X0"], "epi_marker": "X1"}},
     )
     assert isinstance(ode, beat.odesolver.DolfinMultiODESolver)
+
+
+LAYERS = {"layers": {"source": "rule", "endo_markers": ["X0"], "epi_marker": "X1"}}
+
+
+@pytest.mark.parametrize(
+    "backend, cell",
+    [("dolfin", {}), ("dolfin", LAYERS), ("irksome", {}), ("external_operator", {})],
+    ids=["dolfin", "regions", "irksome", "external_operator"],
+)
+def test_without_a_pde_the_ode_keeps_its_own_potential(tmp_path, backend, cell):
+    if backend != "dolfin":
+        pytest.importorskip("irksome" if backend == "irksome" else "dolfinx_external_operator")
+    solver = {"pde": {"type": "none"}, "ode": {"type": backend}}
+    pde, ode = assemble(tmp_path, solver=solver, cell=cell)
+    assert pde is None
+    assert ode.v_pde is ode.v_ode
+    ode.v_ode.x.array[:] = 0.5
+    ode.from_dolfin()
+    ode.step(0.0, 0.1)
+    ode.to_dolfin()
+    assert np.all(ode.v_ode.x.array > 0.5)
+
+
+def test_calibrate_does_not_warn_without_a_pde(tmp_path):
+    """None of the slab's numerics differ from a run that has no PDE to conduct with."""
+    data = minimal_config_dict(
+        tmp_path,
+        activation=None,
+        solver={"pde": {"type": "none"}, "splitting": "godunov"},
+    )
+    conf = Config.model_validate(data)
+    assert numerics_differences(conf, tdim=2) == []
 
 
 def test_petsc_options_reach_the_pde(tmp_path):

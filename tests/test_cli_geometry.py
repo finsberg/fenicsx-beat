@@ -512,7 +512,7 @@ def test_the_ecg_scale_uses_the_files_unit(shared, monkeypatch):
         seen["points"] = points
 
     monkeypatch.setattr(post, "ElectrodePotentials", spy)
-    post._ecg_setup(conf, sim.geo, sim.pde.state)
+    post._ecg_setup(conf, sim.geo, sim.v)
     assert np.allclose(seen["points"]["A"], [0.001, 0.0, 0.0])  # 1 mm in the file's metres
 
 
