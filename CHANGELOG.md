@@ -6,6 +6,8 @@ releases are not listed.
 
 ## Unreleased
 
+## 0.17.2 (2026-12-15)
+
 ### Added
 
 - `[geometry] type = "file"` reads one cardiac-geometriesx geometry file (`path`) and, optionally,
