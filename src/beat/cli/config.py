@@ -1064,6 +1064,17 @@ class Config(_Base):
         return self
 
     @model_validator(mode="after")
+    def _check_ode_takes_node_parameters(self) -> "Config":
+        ode = self.solver.ode.type
+        if ode != "dolfin" and self.activation is not None:
+            if self.activation.method == "prescribed":
+                raise ValueError(
+                    f'[solver.ode] type = "{ode}" takes no parameters per node, which [activation] '
+                    'method = "prescribed" sets; use type = "dolfin"',
+                )
+        return self
+
+    @model_validator(mode="after")
     def _check_ecg_electrodes(self) -> "Config":
         # A "file" or "folder" geometry is a cardiac-geometriesx geometry, which may carry
         # electrodes: whether it does is only known when it is read (`beat post` refuses then).

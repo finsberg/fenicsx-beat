@@ -50,9 +50,14 @@ import h5py
 import io4dolfinx
 import numpy as np
 
-from ..monodomain_solver import SplittingSolver
+from ..monodomain_solver import ODESolver, SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
-from .activation import activation_times, ensure_prepared, warn_of_cell_stimulus
+from .activation import (
+    activation_times,
+    ensure_prepared,
+    prescribed_parameters,
+    warn_of_cell_stimulus,
+)
 from .calibration import FOLDER as CALIBRATION_FOLDER
 from .calibration import conductivities as resolve_conductivities
 from .cellmodel import CellModel, build_cell_model, build_regions, state_index
@@ -462,8 +467,6 @@ def build_simulation(
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
     prepared = ensure_prepared(conf, recipe, geo, comm, prepare=prepare and not restart)
     method = None if conf.activation is None else conf.activation.method
-    if method == "prescribed":
-        raise ConfigError(f'activation.method = "{method}" is not available yet')
     t_a = None
     if method == "eikonal":
         assert recipe is not None  # config_recipe
@@ -479,8 +482,11 @@ def build_simulation(
     cell = build_cell_model(conf.cell, conf.output.folder, comm, region_ids=regions.ids)
     for name in conf.output.fields:
         state_index(cell, name)
-    if method is not None:
-        warn_of_cell_stimulus(cell)
+    node_parameters = None
+    if method == "prescribed":
+        node_parameters = prescribed_parameters(conf, geo, cell, comm, regions.markers)
+    elif method is not None:
+        warn_of_cell_stimulus(cell, conf.cell)
     unit = mesh_unit(conf, geo)
     time = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(0.0))
     stimuli = build_stimuli(
@@ -500,10 +506,20 @@ def build_simulation(
     if conf.solver.pde.type != "none":
         pde = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
     v_pde = None if pde is None else pde.v
-    ode: Any = build_ode(conf.solver, cell, regions.markers, geo.mesh, v_pde, time, monitor=monitor)
+    cells = build_ode(
+        conf.solver,
+        cell,
+        regions.markers,
+        geo.mesh,
+        v_pde,
+        time,
+        monitor=monitor,
+        node_parameters=node_parameters,
+    )
+    ode: ODESolver = cells
     if t_a is not None:
         assert conf.activation is not None
-        ode = with_foot(ode, t_a, conf.activation)
+        ode = with_foot(cells, t_a, conf.activation)
     # SolverConfig's validator always resolves merge_half_steps to a bool
     assert conf.solver.merge_half_steps is not None
     solver = SplittingSolver(

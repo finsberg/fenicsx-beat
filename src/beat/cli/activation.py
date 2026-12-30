@@ -6,8 +6,9 @@ the times of a field. The second computes activation times: :func:`eikonal_times
 and :func:`durrer_activation` on the endocardium. The third keeps them in ``activation.h5``, beside
 the recipe: :func:`ensure_prepared` computes them again when the recipe, the geometry or the method
 changed, and :func:`read_prepared` reads them on any number of ranks. The last finds the cell
-model's own stimulus. Everything here is collective but :func:`fingerprint`,
-:func:`needs_preparing`, :func:`prepared_path` and that last part.
+model's own stimulus, and :func:`prescribed_parameters` sets it to fire at given times. Everything
+here is collective but :func:`fingerprint`, :func:`needs_preparing`, :func:`prepared_path`,
+:func:`cell_stimulus` and :func:`warn_of_cell_stimulus`.
 """
 
 import gc
@@ -35,7 +36,7 @@ from ..eikonal import EikonalSolver
 from ..eikonal import Source as EikonalSource
 from ..units import ureg
 from .cellmodel import CellModel
-from .config import GENERATED_GEOMETRY_TYPES, Config, ConfigError, ms
+from .config import GENERATED_GEOMETRY_TYPES, CellConfig, Config, ConfigError, ms
 from .fields import lookup_field, p1_values
 from .geometry import (
     CLIGeometry,
@@ -765,6 +766,29 @@ def read_prepared(
     return functions
 
 
+def _count_nodes(where: np.ndarray, V: dolfinx.fem.FunctionSpace, comm: MPI.Intracomm) -> int:
+    """How many nodes of the P1 space ``V`` ``where`` (one bool per local dof) is true at."""
+    return comm.allreduce(int(np.sum(where[: V.dofmap.index_map.size_local])), op=MPI.SUM)
+
+
+def _finite_field_times(
+    name: str,
+    conf: Config,
+    geo: CLIGeometry,
+    comm: MPI.Intracomm,
+) -> dolfinx.fem.Function:
+    """:func:`field_times`, refused unless every node has a finite time."""
+    assert conf.activation is not None
+    times = field_times(name, conf, geo, comm)
+    missing = _count_nodes(~np.isfinite(times.x.array), times.function_space, comm)
+    if missing:
+        raise ConfigError(
+            f"field {name!r} has no finite time at {missing} nodes, and "
+            f'activation.method = "{conf.activation.method}" needs one at every node',
+        )
+    return times
+
+
 def activation_times(
     conf: Config,
     recipe: Recipe,
@@ -780,14 +804,7 @@ def activation_times(
         assert prepared is not None  # ensure_prepared
         return read_prepared(prepared, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
     with naming(source_name(0, source)):
-        times = field_times(source.field, conf, geo, comm)
-        owned = times.x.array[: times.function_space.dofmap.index_map.size_local]
-        missing = comm.allreduce(int(np.sum(~np.isfinite(owned))), op=MPI.SUM)
-        if missing:
-            raise ConfigError(
-                f"field {source.field!r} has no finite time at {missing} nodes, and "
-                'activation.method = "eikonal" needs one at every node',
-            )
+        times = _finite_field_times(source.field, conf, geo, comm)
     times.x.array[:] += ms(source.time)
     return times
 
@@ -831,7 +848,14 @@ def cell_stimulus(names: Iterable[str]) -> CellStimulus | None:
     return None
 
 
-def warn_of_cell_stimulus(cell: CellModel) -> None:
+def _parameter_key(conf: CellConfig, region: str, name: str) -> str:
+    """The config key that sets the parameter ``name`` in ``region``."""
+    if region in conf.regions and name in conf.regions[region].parameters:
+        return f"cell.regions.{region}.parameters.{name}"
+    return f"cell.parameters.{name}"
+
+
+def warn_of_cell_stimulus(cell: CellModel, conf: CellConfig) -> None:
     """Warn if the cells' own stimulus is on beside the sources of ``[activation]``."""
     index = cell.module["parameter"]
     stimulus = cell_stimulus(index)
@@ -842,7 +866,89 @@ def warn_of_cell_stimulus(cell: CellModel) -> None:
     if not regions:
         return
     where = "" if len(cell.region_ids) == 1 else f" (in the regions {', '.join(regions)})"
+    keys = dict.fromkeys(_parameter_key(conf, name, stimulus.amplitude) for name in regions)
     logger.warning(
         f"The cell model's own stimulus is on{where}: its cells all fire at once, which hides "
-        f"the activation of [activation]. Set cell.parameters.{stimulus.amplitude} = 0",
+        f"the activation of [activation]. Set {' and '.join(f'{key} = 0' for key in keys)}",
     )
+
+
+#: The period (ms) of a cell stimulus that is to fire once
+NEVER_AGAIN = 1e9
+
+
+def _stimulus_parameter(key: str, given: str | None, found: str | None, cell: CellModel) -> str:
+    """The cell parameter that ``activation.<key>`` names, else the one ``found`` by name."""
+    if given is not None:
+        if given not in cell.module["parameter"]:
+            raise ConfigError(f"activation.{key}: the cell model has no parameter {given!r}")
+        return given
+    if found is None:
+        raise ConfigError(
+            f"activation.{key} is required: the cell model has no stimulus parameters by the "
+            "names beat knows (i_Stim_Start or stim_start, and those beside it)",
+        )
+    return found
+
+
+def prescribed_parameters(
+    conf: Config,
+    geo: CLIGeometry,
+    cell: CellModel,
+    comm: MPI.Intracomm,
+    markers: dolfinx.fem.Function | None = None,
+) -> dict[str, np.ndarray | float]:
+    """The cell parameters that make each node's own stimulus fire at its time in
+    ``activation.times``, after ``activation.start``, and again every ``activation.period``.
+
+    By name: the stimulus's start (ms), one value per dof of the P1 space, ghosts included, and
+    its period, :data:`NEVER_AGAIN` without ``activation.period``. Refused if a node would not
+    fire: one without a finite time, one in a region whose stimulus is off, or one whose time is
+    not before the period if the model's stimulus wraps. ``markers`` holds each node's
+    region; without it every region of ``cell`` counts as having nodes.
+    """
+    activation = conf.activation
+    assert activation is not None and activation.times is not None  # ActivationConfig
+    known = cell_stimulus(cell.module["parameter"])
+    start = _stimulus_parameter(
+        "start_parameter",
+        activation.start_parameter,
+        known.start if known else None,
+        cell,
+    )
+    out: dict[str, np.ndarray | float] = {}
+    if activation.period is not None or activation.period_parameter is not None or known:
+        period = _stimulus_parameter(
+            "period_parameter",
+            activation.period_parameter,
+            known.period if known else None,
+            cell,
+        )
+        out[period] = NEVER_AGAIN if activation.period is None else ms(activation.period)
+
+    if known is not None and start == known.start:
+        amplitude = cell.module["parameter"][known.amplitude]
+        for name, i in cell.region_ids.items():
+            if cell.parameters[i][amplitude] != 0:
+                continue
+            if markers is None or _count_nodes(markers.x.array == i, markers.function_space, comm):
+                raise ConfigError(
+                    f"the cell model's own stimulus is off in the region {name!r}, and "
+                    'activation.method = "prescribed" fires the cells with it: remove '
+                    f"{_parameter_key(conf.cell, name, known.amplitude)} = 0",
+                )
+
+    with naming("activation.times"):
+        times = _finite_field_times(activation.times, conf, geo, comm)
+    V = times.function_space
+    fires = ms(activation.start) + times.x.array.real
+    if activation.period is not None and known is not None and start == known.start and known.wraps:
+        late = _count_nodes(fires >= ms(activation.period), V, comm)
+        if late:
+            raise ConfigError(
+                f"activation.times: {late} nodes would never fire: this cell model counts the "
+                f"start of its stimulus ({start}) from the start of each period, so activation."
+                f"start plus the time must be less than activation.period ({activation.period})",
+            )
+    out[start] = fires
+    return out

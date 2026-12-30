@@ -211,6 +211,21 @@ def build_pde(
     )
 
 
+def _per_node(
+    parameters: np.ndarray,
+    node_parameters: Mapping[str, np.ndarray | float],
+    module: Mapping[str, Any],
+    nodes: np.ndarray,
+) -> np.ndarray:
+    """``parameters`` (one value each) at every one of ``nodes`` (one bool per dof), with those of
+    ``node_parameters`` in place: shape ``(num_parameters, number of nodes)``. C-contiguous, as
+    the C step requires."""
+    values = np.repeat(np.asarray(parameters, dtype=np.float64)[:, None], np.sum(nodes), axis=1)
+    for name, value in node_parameters.items():
+        values[module["parameter"][name]] = value[nodes] if isinstance(value, np.ndarray) else value
+    return np.ascontiguousarray(values)
+
+
 def build_ode(
     solver: SolverConfig,
     cell: CellModel,
@@ -219,9 +234,14 @@ def build_ode(
     v_pde: dolfinx.fem.Function | None,
     time: dolfinx.fem.Constant,
     monitor,
+    node_parameters: Mapping[str, np.ndarray | float] | None = None,
 ) -> BaseDolfinODESolver:
     """The cell solver on ``mesh``, sharing ``v_pde`` with the PDE model; without a PDE
-    (``v_pde=None``) its own ``v_ode`` is both."""
+    (``v_pde=None``) its own ``v_ode`` is both.
+
+    ``node_parameters`` are cell parameters, by name, that take the place of every region's: one
+    value, or one per dof of the ODE space (``[solver.ode] type = "dolfin"`` only).
+    """
     v_ode = dolfinx.fem.Function(ode_space(mesh))
     if v_pde is None:
         v_pde = v_ode
@@ -232,9 +252,17 @@ def build_ode(
     fun = cell.fun
     if isinstance(solver.ode, DolfinODE) and solver.ode.backend == "c":
         fun = c_step(cell, solver.ode.threads, cast(MPI.Intracomm, mesh.comm))
+    parameters = cell.parameters
+    if node_parameters is not None:
+        assert kind == "dolfin"  # Config refuses the others
+        region = np.zeros(v_ode.x.array.size) if markers is None else markers.x.array
+        parameters = {
+            i: _per_node(p, node_parameters, cell.module, region == i)
+            for i, p in parameters.items()
+        }
 
     if not multi:
-        states, params = cell.init_states[0], cell.parameters[0]
+        states, params = cell.init_states[0], parameters[0]
         common = dict(
             v_ode=v_ode,
             v_pde=v_pde,
@@ -274,7 +302,7 @@ def build_ode(
         init_states=cell.init_states,
         num_states={i: n for i in ids},
         v_index={i: cell.v_index for i in ids},
-        parameters=cell.parameters,
+        parameters=parameters,
         monitor=monitor,
     )
     if kind == "dolfin":

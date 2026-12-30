@@ -758,12 +758,6 @@ def test_the_recipe_is_checked_before_the_geometry_is_built(tmp_path, monkeypatc
         runner.build_simulation(conf)
 
 
-def test_prescribed_is_not_available_yet(tmp_path):
-    cfg = write_cfg(tmp_path, activation={"method": "prescribed", "times": "t_a"})
-    with pytest.raises(ConfigError, match='"prescribed" is not available yet'):
-        run(load_config(cfg, environ={}))
-
-
 def test_no_pacing_warning_with_an_activation_period(tmp_path, caplog):
     cfg = write_cfg(tmp_path, activation={"period": "2 ms"})
     conf = load_config(cfg, environ={})
@@ -778,6 +772,12 @@ def test_no_pacing_warning_with_an_activation_period(tmp_path, caplog):
 EDGE = {"type": "box", "min": [0.0, 0.0], "max": [0.25, 1.0]}
 #: A foot for Mitchell-Schaeffer, whose v goes from 0 to 1: it stops at v = 0.5
 FOOT = {"A": 0.01, "tau_F": "0.1 ms", "V_th": 0.5, "duration": "1 ms"}
+TRANSMURAL = {
+    "source": "rule",
+    "rule": "transmural",
+    "endo_markers": ["X0"],
+    "epi_marker": "X1",
+}
 
 
 def write_eikonal_cfg(tmp_path, end_time="1.6 ms", pde="theta", speed=0.6, **over):
@@ -800,6 +800,24 @@ def test_eikonal_restarts_bit_for_bit(tmp_path, pde):
     cfg = write_eikonal_cfg(tmp_path / "b", end_time="0.8 ms", pde=pde)
     run(load_config(cfg, environ={}))
     ext = load_config(cfg, environ={}, sets=['solver.end_time="1.6 ms"'])
+    run(ext, restart=True)
+    final = _final_v(full)
+    assert np.array_equal(final, _final_v(ext))
+    assert final.min() > 0.5  # every node fired
+
+
+def test_eikonal_restarts_bit_for_bit_in_its_second_beat(tmp_path):
+    """Transmural regions, and a checkpoint while the foot of the second beat is on."""
+
+    def config(folder, end_time):
+        cfg = write_eikonal_cfg(folder, end_time=end_time, cell={"layers": TRANSMURAL})
+        beats = ['activation.start="0.3 ms"', 'activation.period="2 ms"']
+        return load_config(cfg, environ={}, sets=beats)
+
+    full = config(tmp_path / "a", "4 ms")
+    run(full)
+    run(config(tmp_path / "b", "2.8 ms"))
+    ext = config(tmp_path / "b", "4 ms")
     run(ext, restart=True)
     final = _final_v(full)
     assert np.array_equal(final, _final_v(ext))
@@ -844,6 +862,62 @@ def test_beat_run_rebuilds_a_stale_activation(tmp_path, caplog):
         x = f.function_space.tabulate_dof_coordinates()[:, 0]
         fired = np.array_equal(f.x.array > 0.1, (x - 0.25) / 0.3 < 1.2)
         assert MPI.COMM_WORLD.allreduce(fired, op=MPI.LAND)
+
+
+# --- the prescribed method ----------------------------------------------------------------
+
+#: Mitchell-Schaeffer with a stimulus of its own, by ten Tusscher's names
+STIMULATED_ODE = (
+    MITCHELL_SCHAEFFER_ODE.replace(
+        "v_gate = 0.13",
+        "v_gate = 0.13, stim_start = 0.0, stim_period = 100.0, stim_duration = 0.5, "
+        "stim_amplitude = 1.0",
+    ).replace(
+        "- v / tau_out",
+        "- v / tau_out + Conditional(And(Ge(phase, stim_start), "
+        "Le(phase, stim_start + stim_duration)), stim_amplitude, 0)",
+    )
+    + "phase = time - floor(time / stim_period) * stim_period\n"
+)
+
+
+@pytest.mark.parametrize("pde", ["theta", "none"])
+def test_prescribed_restarts_bit_for_bit(tmp_path, pde):
+    """In the second beat, with regions, while the nodes fire one after the other."""
+
+    def config(folder, end_time):
+        folder.mkdir(exist_ok=True)
+        ode, times = folder / "stimulated.ode", folder / "times.h5"
+        if MPI.COMM_WORLD.rank == 0:
+            ode.write_text(STIMULATED_ODE)
+        table = {"file": str(times), "name": "t_a", "element": "P_1", "unit": "ms"}
+        cfg = write_cfg(
+            folder,
+            activation={"method": "prescribed", "times": "t_a", "start": "0.1 ms"}
+            | {"period": "2 ms"},
+            cell={"ode_file": str(ode), "layers": TRANSMURAL},
+            solver={"dt": "0.1 ms", "end_time": end_time, "pde": {"type": pde}},
+            fields={"t_a": table},
+        )
+        conf = load_config(cfg, environ={})
+        if not MPI.COMM_WORLD.bcast(times.exists(), root=0):
+            geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+            f = dolfinx.fem.Function(dolfinx.fem.functionspace(geo.mesh, ("P", 1)), name="t_a")
+            f.interpolate(lambda x: 1.2 * x[0])
+            io4dolfinx.write_function(times, f, name="t_a", backend=IO_BACKEND, on_input_mesh=True)
+            MPI.COMM_WORLD.barrier()
+        return conf
+
+    full = config(tmp_path / "a", "4 ms")
+    run(full)
+    first = config(tmp_path / "b", "2.7 ms")
+    run(first)
+    halfway = _final_v(first)
+    ext = config(tmp_path / "b", "4 ms")
+    run(ext, restart=True)
+    final = _final_v(full)
+    assert np.array_equal(final, _final_v(ext))
+    assert final.min() > 0.5 and not np.array_equal(halfway, final)
 
 
 # --- no PDE ------------------------------------------------------------------------------

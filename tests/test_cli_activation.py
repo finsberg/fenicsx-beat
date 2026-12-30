@@ -29,11 +29,13 @@ from beat.cli.activation import (
     fingerprint,
     needs_preparing,
     prepared_path,
+    prescribed_parameters,
     random_points,
     read_prepared,
     seed_times,
     source_cells,
 )
+from beat.cli.cellmodel import build_cell_model
 from beat.cli.config import Config, ConfigError, ms
 from beat.cli.geometry import CLIGeometry, build_geometry
 from beat.cli.runner import build_simulation
@@ -962,6 +964,7 @@ def test_the_geometry_is_hashed_once(shared, monkeypatch):
 # --- the eikonal method -------------------------------------------------------------------
 
 TEN_TUSSCHER = TEMPLATES_DIR / "pvc" / "tentusscher_panfilov_2006_epi_cell.ode"
+TOR_ORD = TEMPLATES_DIR / "slab" / "ToRORd_dynCl_endo.ode"
 #: Its own stimulus off
 QUIET = {"stim_amplitude": 0.0}
 #: An action potential of about 30 ms, after which the cell can fire again within 120 ms
@@ -969,6 +972,15 @@ SHORT = {**QUIET, "g_CaL": 0.0, "g_Kr": 1.5, "g_Ks": 4.0}
 STRIP = {"type": "rectangle", "lx": 3.0, "ly": 0.5, "dx": 0.25, "unit": "mm"}
 EDGE = {"type": "box", "min": [0.0, 0.0], "max": [0.25, 0.5]}
 FIELD = {"type": "field", "field": "t_a"}
+#: The strip's left half endo, its right half mid, and no node epi
+LAYERS = {
+    "source": "rule",
+    "rule": "transmural",
+    "endo_markers": ["X0"],
+    "epi_marker": "X1",
+    "endo_size": 0.5,
+    "epi_size": 0.0,
+}
 
 
 def tissue(folder, *sources, pde="theta", parameters=QUIET, end="8 ms", solver=None, **activation):
@@ -998,6 +1010,9 @@ def with_times_file(conf, folder, times, unit="ms"):
     f = dolfinx.fem.Function(dolfinx.fem.functionspace(geo.mesh, ("Lagrange", 1)), name="t_a")
     f.interpolate(times)
     path = folder / "times.h5"
+    if MPI.COMM_WORLD.rank == 0:
+        path.unlink(missing_ok=True)
+    MPI.COMM_WORLD.barrier()
     io4dolfinx.write_function(path, f, name="t_a", backend="h5py", on_input_mesh=True)
     MPI.COMM_WORLD.barrier()
     table = {"file": str(path), "name": "t_a", "element": "P_1", "unit": unit}
@@ -1048,11 +1063,14 @@ def test_eikonal_activates_each_node_at_its_time(shared, pde):
     assert_between(after, 0.0 if pde == "none" else -0.5, 2.0)
 
 
-def test_eikonal_fires_again_after_one_period(shared):
-    conf = tissue(shared, pde="none", parameters=SHORT, end="127 ms", period="120 ms")
+# with a PDE the interval is the period only once the tissue has recovered from the first beat
+@pytest.mark.parametrize(("pde", "period"), [("none", 120), ("theta", 250)])
+def test_eikonal_fires_again_after_one_period(shared, pde, period):
+    end = f"{period + 7} ms"
+    conf = tissue(shared, pde=pde, parameters=SHORT, end=end, period=f"{period} ms")
     (first, second), x = upstrokes(build_simulation(conf))
-    assert_between(first - from_the_edge(x), 0.0, 2.0)
-    assert_between(second - first - 120.0, -0.05 - 1e-9, 0.05 + 1e-9)
+    assert_between(first - from_the_edge(x), 0.0 if pde == "none" else -0.5, 2.0)
+    assert_between(second - first - period, -0.05 - 1e-9, 0.05 + 1e-9)
 
 
 def test_foot_settings_reach_the_foot(shared):
@@ -1157,8 +1175,254 @@ def test_cells_own_stimulus_warns(shared, caplog, method, amplitude):
     assert ("cell.parameters.stim_amplitude" in caplog.text) == (amplitude != 0.0)
 
 
+def test_cells_own_stimulus_warning_names_the_key_in_use(shared, caplog):
+    """A region's own value is not turned off by `cell.parameters`."""
+    data = tissue(shared, parameters={"stim_amplitude": -40.0}).model_dump(mode="json")
+    data["cell"] |= {
+        "layers": LAYERS,
+        "regions": {
+            "mid": {"parameters": {"stim_amplitude": -52.0}},
+            "epi": {"parameters": {"stim_amplitude": 0.0}},
+        },
+    }
+    with caplog.at_level(logging.WARNING):
+        build_simulation(Config.model_validate(data))
+    message = next(r.getMessage() for r in caplog.records if "own stimulus is on" in r.getMessage())
+    assert "cell.regions.mid.parameters.stim_amplitude = 0" in message
+    assert "cell.parameters.stim_amplitude = 0" in message  # endo's
+    assert "regions.endo" not in message and "epi" not in message
+
+
 def test_cells_own_stimulus_does_not_warn_without_an_activation(shared, caplog):
     data = tissue(shared, parameters={}).model_dump(mode="json")
     with caplog.at_level(logging.WARNING):
         build_simulation(Config.model_validate({**data, "activation": None}))
     assert "stim_amplitude" not in caplog.text
+
+
+# --- the prescribed method ----------------------------------------------------------------
+
+PERIOD = 20.0
+
+
+def measured(x):
+    """Activation times (ms) that tell every node of the strip apart, off the time steps."""
+    return 1.013 + 1.7 * x[0] + 0.31 * x[1]
+
+
+def prescribed(
+    folder,
+    times=measured,
+    *,
+    end="28 ms",
+    cell=None,
+    solver=None,
+    unit="ms",
+    **activation,
+):
+    """The strip without a PDE, its cells' own stimulus at ``times``."""
+    conf = tissue(folder, pde="none", parameters={}, end=end, solver=solver)
+    data = conf.model_dump(mode="json")
+    data["activation"] = {"method": "prescribed", "times": "t_a", **activation}
+    data["cell"] |= cell or {}
+    return with_times_file(Config.model_validate(data), folder, times, unit)
+
+
+def jumps(sim, rate=10.0, quiet=3.0):
+    """The start of every step at which ``v`` begins to rise faster than ``rate`` (mV/ms), as the
+    cells' own stimulus makes it do at once, after ``quiet`` ms without: one row per beat (as many
+    at every node of this rank), and the nodes' coordinates."""
+    dt = ms(sim.conf.solver.dt)
+    n = sim.v.function_space.dofmap.index_map.size_local
+    found: list[list[float]] = [[] for _ in range(n)]
+    last = np.full(n, -np.inf)
+    before = sim.v.x.array[:n].copy()
+    for step in range(round(sim.conf.solver.t_end_ms() / dt)):
+        t = step * dt
+        sim.time.value = t
+        sim.solver.step((t, t + dt))
+        v = sim.v.x.array[:n].copy()
+        rising = (v - before) / dt > rate
+        for node in np.flatnonzero(rising & (t - last > quiet)):
+            found[node].append(t)
+        last[rising] = t
+        before = v
+    counts = set().union(*MPI.COMM_WORLD.allgather({len(f) for f in found}))
+    assert len(counts) == 1, f"the nodes jumped {sorted(counts)} times"
+    x = sim.v.function_space.tabulate_dof_coordinates()[:n]
+    return np.array(found).T, x
+
+
+@pytest.mark.parametrize("backend", ["numpy", "c"])
+@pytest.mark.parametrize("model", [(TOR_ORD, "v"), (TEN_TUSSCHER, "V")], ids=["tor_ord", "tt"])
+def test_prescribed_fires_each_node_at_its_time_and_again(shared, model, backend, caplog):
+    ode_file, v_name = model
+    conf = prescribed(
+        shared,
+        cell={"ode_file": str(ode_file), "v_name": v_name},
+        solver={"ode": {"type": "dolfin", "backend": backend}},
+        start="1 ms",
+        period=f"{PERIOD} ms",
+    )
+    with caplog.at_level(logging.WARNING):
+        sim = build_simulation(conf)
+    assert "own stimulus is on" not in caplog.text  # it is the activation
+    (first, second), x = jumps(sim)
+    times = 1.0 + measured(x.T)
+    assert_between(first - times, -0.05, 0.05)
+    assert_between(second - times - PERIOD, -0.05, 0.05)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "c"])
+def test_prescribed_beside_regions(shared, backend):
+    cell = {
+        "layers": LAYERS,
+        "steady_state": {"num_beats": 1, "BCL": "30 ms"},
+        "regions": {
+            "mid": {"parameters": {"g_CaL": 0.0}},
+            "epi": {"parameters": {"stim_amplitude": 0.0}},  # no node is epi
+        },
+    }
+    solver = {"ode": {"type": "dolfin", "backend": backend}}
+    conf = prescribed(shared, cell=cell, solver=solver, period=f"{PERIOD} ms")
+    sim = build_simulation(conf)
+    paced = build_cell_model(conf.cell, shared / "without").init_states
+    ids = sim.cell.region_ids
+    assert not np.allclose(paced[ids["mid"]], paced[ids["endo"]])
+    n = sim.ode.markers.function_space.dofmap.index_map.size_local
+    counts = {
+        name: MPI.COMM_WORLD.allreduce(int(np.sum(sim.ode.markers.x.array[:n] == i)))
+        for name, i in ids.items()
+    }
+    assert counts["mid"] > 0 and counts["endo"] > 0 and counts["epi"] == 0
+    for i in ids.values():
+        states = sim.ode.values(i)
+        assert_same(states, np.repeat(paced[i][:, None], states.shape[1], axis=1))
+        assert sim.ode.parameters[i].shape == (sim.ode.num_parameters(i), sim.ode.num_points(i))
+    (first, second), x = jumps(sim)
+    assert_between(first - measured(x.T), -0.05, 0.05)
+    assert_between(second - measured(x.T) - PERIOD, -0.05, 0.05)
+
+
+def test_prescribed_without_period_fires_once(shared):
+    """Not again after the cell model's own period either. The recipe is not read."""
+    cell = {"parameters": {"stim_period": PERIOD}}
+    conf = prescribed(shared, cell=cell, file=str(shared / "no-such.toml"))
+    sim = build_simulation(conf)
+    (only,), x = jumps(sim)
+    assert_between(only - measured(x.T), -0.05, 0.05)
+    assert not (shared / "no-such.h5").exists()
+
+
+def test_prescribed_unit_is_applied(shared):
+    conf = prescribed(shared, lambda x: 1e-3 * measured(x), end="8 ms", unit="s")
+    (only,), x = jumps(build_simulation(conf))
+    assert_between(only - measured(x.T), -0.05, 0.05)
+
+
+#: A model whose stimulus has names of its own
+OTHER_NAMES = """
+parameters(k = 0.1, on_at = 0.0, every = 1e9, amplitude = 20.0)
+states(v = 0.0)
+phase = time - on_at - floor((time - on_at) / every) * every
+dv_dt = Conditional(And(Ge(time, on_at), Le(phase, 1.0)), amplitude, 0) - k * v
+"""
+
+
+def other_names(folder):
+    ode = folder / "other.ode"
+    if MPI.COMM_WORLD.rank == 0:
+        ode.write_text(OTHER_NAMES)
+    MPI.COMM_WORLD.barrier()
+    return {"ode_file": str(ode), "v_name": "v"}
+
+
+def test_prescribed_takes_the_names_of_another_model(shared):
+    conf = prescribed(
+        shared,
+        cell=other_names(shared),
+        start_parameter="on_at",
+        period_parameter="every",
+        period=f"{PERIOD} ms",
+    )
+    (first, second), x = jumps(build_simulation(conf))
+    assert_between(first - measured(x.T), -0.05, 0.05)
+    assert_between(second - measured(x.T) - PERIOD, -0.05, 0.05)
+
+
+def test_given_names_win_over_the_detected_ones(shared):
+    conf = prescribed(shared, start_parameter="stim_duration", period_parameter="g_Na")
+    cell = build_cell_model(conf.cell, shared / "cache")
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    assert set(prescribed_parameters(conf, geo, cell, MPI.COMM_WORLD)) == {"stim_duration", "g_Na"}
+
+
+@pytest.mark.parametrize(
+    ("amplitude", "message"),
+    [
+        ({"parameters": {"stim_amplitude": 0.0}}, r"cell\.parameters\.stim_amplitude"),
+        (
+            {
+                "layers": LAYERS,
+                "regions": {"mid": {"parameters": {"stim_amplitude": 0.0}}},
+            },
+            r"mid.*cell\.regions\.mid\.parameters\.stim_amplitude",
+        ),
+    ],
+)
+def test_prescribed_refuses_a_stimulus_that_is_off(shared, amplitude, message):
+    """Review Focus 3: every config with a PDE stimulus turns the cells' own off."""
+    with pytest.raises(ConfigError, match=message):
+        build_simulation(prescribed(shared, cell=amplitude))
+
+
+def test_prescribed_accepts_an_amplitude_a_region_turns_on(shared):
+    regions = {name: {"parameters": {"stim_amplitude": -52.0}} for name in ("mid", "endo")}
+    cell = {"parameters": QUIET, "layers": LAYERS, "regions": regions}
+    build_simulation(prescribed(shared, cell=cell))
+
+
+@pytest.mark.parametrize("missing", [np.inf, np.nan])
+def test_prescribed_refuses_nodes_without_a_time(shared, missing):
+    """Review Focus 5: scar, or tissue never mapped."""
+    conf = prescribed(shared, lambda x: np.where(x[0] > 3.0 - 1e-9, missing, x[0]))
+    with pytest.raises(ConfigError, match=r"activation\.times.*'t_a'.* 3 nodes.*prescribed"):
+        build_simulation(conf)
+
+
+def test_prescribed_refuses_a_model_without_the_parameters(shared):
+    cell = other_names(shared)
+    with pytest.raises(ConfigError, match=r"activation\.start_parameter"):
+        build_simulation(prescribed(shared, cell=cell))
+    conf = prescribed(shared, cell=cell, start_parameter="on_at", period="20 ms")
+    with pytest.raises(ConfigError, match=r"activation\.period_parameter"):
+        build_simulation(conf)
+    for key in ("start_parameter", "period_parameter"):
+        names = {"start_parameter": "on_at", key: "nonsense"}
+        with pytest.raises(ConfigError, match=rf"activation\.{key}.*nonsense"):
+            build_simulation(prescribed(shared, cell=cell, **names))
+
+
+@pytest.mark.parametrize("ode", ["irksome", "external_operator"])
+def test_prescribed_refuses_the_other_cell_steps(shared, ode):
+    with pytest.raises(ValueError, match=rf"solver\.ode.*{ode}.*prescribed"):
+        prescribed(shared, solver={"ode": {"type": ode}})
+
+
+def test_prescribed_refuses_nodes_that_would_never_fire(shared):
+    """Ten Tusscher's stimulus starts at ``start`` of each period from t = 0; ToR-ORd's counts
+    its periods from ``start``."""
+
+    def late(x):  # the 3 vertices of the right edge a whole period after t = 0, with the start
+        return np.where(x[0] > 3.0 - 1e-9, 18.0, x[0])
+
+    beats = {"start": "2 ms", "period": f"{PERIOD} ms"}
+    with pytest.raises(ConfigError, match=r" 3 nodes.*activation\.period"):
+        build_simulation(prescribed(shared, late, **beats))
+    build_simulation(prescribed(shared, late, start="2 ms"))
+    tor_ord = {"ode_file": str(TOR_ORD), "v_name": "v"}
+    (first, second), x = jumps(
+        build_simulation(prescribed(shared, late, cell=tor_ord, end="41 ms", **beats)),
+    )
+    assert_between(first - 2.0 - late(x.T), -0.05, 0.05)
+    assert_between(second - first, PERIOD - 0.05 - 1e-9, PERIOD + 0.05 + 1e-9)
