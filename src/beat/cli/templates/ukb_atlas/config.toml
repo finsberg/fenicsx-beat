@@ -47,15 +47,11 @@ parameters = { celltype = 0 }
 [cell.regions.epi]
 parameters = { celltype = 1 }
 
-[[stimulus]]
-type = "random_endocardial"   # mimics Purkinje-fibre-like near-simultaneous activation
-markers = ["LV_ENDO", "RV_ENDO"]
-num_points = 900
-delay_range = ["0 ms", "4 ms"]
-tol = 1.0
+[activation]
+file = "activation.toml"      # where: random points on the endocardium
+method = "stimulus"           # a current in the PDE
 amplitude = "50000 uA/cm**3"
 duration = "2 ms"
-start = "0 ms"
 
 [solver]
 dt = "0.05 ms"

@@ -23,13 +23,11 @@ v_name = "V"
 scheme = "rush_larsen_2"   # second order: the default Strang splitting needs it
 parameters = { stim_amplitude = 0.0 }   # PDE stimulus only
 
-[[stimulus]]
-type = "box"
-min = [0.0, 0.0, 0.0]
-max = [1.5, 1.5, 1.5]
+[activation]
+file = "activation.toml"   # where: the benchmark's corner
+method = "stimulus"        # a current in the PDE
 amplitude = "50000 uA/cm**3"
 duration = "2 ms"
-start = "0 ms"
 
 [solver]
 dt = "0.05 ms"

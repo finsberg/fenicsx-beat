@@ -30,7 +30,7 @@ sigma_et = "0.14 S/m"
 [cell]
 ode_file = "tentusscher_panfilov_2006_epi_cell.ode"
 v_name = "V"
-# No [[stimulus]]: all cells are paced simultaneously by the cell model's own internal periodic
+# No [activation]: all cells are paced simultaneously by the cell model's own internal periodic
 # stimulus (stim_start/stim_period below), exactly as in the demo.
 parameters = { stim_start = 100.0, stim_period = 1000.0 }
 

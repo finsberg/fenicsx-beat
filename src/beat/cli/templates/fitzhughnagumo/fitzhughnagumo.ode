@@ -1,5 +1,5 @@
 # FitzHugh-Nagumo model, transcribed from the `rhs` function in demos/fitzhughnagumo.py.
-# No internal stimulus term: the CLI always applies its own PDE stimulus (see [[stimulus]] in
+# No internal stimulus term: the CLI always applies its own PDE stimulus (see [activation] in
 # config.toml), so unlike the demo's `rhs` this cell model has no stim_amplitude/stim_start/
 # stim_duration parameters at all.
 parameters(

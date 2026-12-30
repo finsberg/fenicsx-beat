@@ -135,7 +135,8 @@ def test_skill_cli_keys_exist():
 
     # A name followed by "(" is a Python call on a solver object (`solver.synchronize()`), not a key
     pattern = r"`(%s)\.([A-Za-z_]+)(?:\.([A-Za-z_]+))?(?![\w(])" % "|".join(CONFIG_SECTIONS)
-    keys = set(re.findall(pattern, _skill_text()))
+    text = _skill_text().replace("`activation.toml`", "")  # a file, not a key
+    keys = set(re.findall(pattern, text))
     assert keys, "the skill should name CLI config keys"
     bad = []
     for section, field, sub in sorted(keys):
@@ -173,3 +174,19 @@ def test_skill_cli_values_exist():
     named = set(re.findall(r'geometry\.type = "([^"]+)"', text))
     named |= set(re.findall(r"^\| `([a-z_]+)` \|", table, flags=re.MULTILINE))
     assert named <= types, f"not CLI geometry types: {named - types}"
+
+
+def test_skill_activation_names_exist():
+    """The activation methods and sources the skill names are the CLI's, and it names them all."""
+    from beat.cli.config import ActivationConfig
+    from beat.cli.sources import Recipe
+
+    methods = _literals(ActivationConfig.model_fields["method"].annotation)
+    named = set(re.findall(r'activation\.method = "([^"]+)"', _skill_text()))
+    assert named and named <= methods, f"not activation methods: {named - methods}"
+
+    models = _models(Recipe.model_fields["source"].annotation)
+    types = {v for m in models for v in _literals(m.model_fields["type"].annotation)}
+    recipe = (_skill_dir() / "SKILL.md").read_text().split("[[source]]", 1)[1]
+    line = next(line for line in recipe.splitlines() if line.startswith("type = "))
+    assert set(re.findall(r"[a-z_]+", line)) - {"type", "or"} == types

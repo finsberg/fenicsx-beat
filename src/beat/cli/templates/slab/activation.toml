@@ -1,0 +1,5 @@
+# Where the tissue is stimulated; config.toml's [activation] says how, how strongly and how long.
+
+[[source]]
+type = "marker"
+marker = "X0"               # the x=0 end face, as in the demo's S1_subdomain

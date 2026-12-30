@@ -37,10 +37,11 @@ ode_file = "ToRORd_dynCl_endo.ode"
 v_name = "v"
 parameters = { i_Stim_Amplitude = 0.0 }   # PDE stimulus only, as in the demo
 
-[[stimulus]]
-type = "marker"
-marker = "X0"               # the x=0 end face, as in the demo's S1_subdomain
-amplitude = "5000 uA/cm**2"
+[activation]
+file = "activation.toml"    # where: the x=0 end face
+method = "stimulus"         # a current in the PDE
+amplitude = "5000 uA/cm**2" # per area: the source is a surface
+duration = "2 ms"
 
 [solver]
 dt = "0.05 ms"

@@ -1,0 +1,9 @@
+# Where and when the tissue is stimulated; config.toml's [activation] says how, how strongly and
+# how long.
+
+[[source]]
+type = "random_endocardial"   # mimics Purkinje-fibre-like near-simultaneous activation
+markers = ["LV_ENDO", "RV_ENDO"]
+num_points = 900
+delay_range = ["0 ms", "4 ms"]
+tol = 1.0

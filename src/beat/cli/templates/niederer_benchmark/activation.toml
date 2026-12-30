@@ -1,0 +1,6 @@
+# Where the tissue is stimulated; config.toml's [activation] says how, how strongly and how long.
+
+[[source]]
+type = "box"
+min = [0.0, 0.0, 0.0]
+max = [1.5, 1.5, 1.5]

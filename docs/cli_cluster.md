@@ -28,10 +28,24 @@ may each generate it, but every job generates into a private temporary folder th
 renamed into place; whichever finishes first wins, and the others reuse its mesh and discard their
 own copy. Warming the cache with `beat geometry` first (once per distinct geometry) avoids that
 duplicated work. It's also the cheapest way to surface a marker-name typo
-(`[[stimulus]]`, `cell.layers`) or a missing fiber field (`fibers = "from_geometry"`) ahead of the
+(a source of `activation.toml`, `cell.layers`) or a missing fiber field (`fibers = "from_geometry"`) ahead of the
 timed sweep: those checks need the actual mesh, so they only run once `beat run` has built or
 loaded the geometry (see {ref}`Exit codes <exit-codes>`) -- with the mesh already cached, that
 happens within seconds rather than after a from-scratch mesh generation inside the job.
+
+If the config uses `activation.method = "eikonal"` or a `durrer` source, prepare its activation times
+once as well, after the geometry:
+
+```bash
+beat activation config.toml        # writes activation.h5 beside activation.toml
+```
+
+Every task then reads that file (see {ref}`What beat activation prepares <beat-activation>`), and
+`beat run --no-prepare` makes a task fail at once, rather than compute, if it is stale. The tasks
+share the file, so a sweep over the geometry or `activation.method` needs a recipe file per variant:
+with one recipe, the tasks would replace each other's `activation.h5` while they run. Copy
+`activation.toml` under another name for each, and add, for example,
+`--set "activation.file=\"activation-${SLURM_ARRAY_TASK_ID}.toml\""` to the task's command.
 
 ## A SLURM array job for a parameter sweep
 
@@ -98,7 +112,7 @@ except the run length (`solver.end_time`/`solver.num_beats`/`solver.BCL`) and ev
 
 - Extend `solver.end_time` or `solver.num_beats`, or switch between `end_time` and
   `num_beats`/`BCL`, to run longer than originally configured. (`BCL` only sets the run length,
-  `num_beats x BCL`; it doesn't pace anything -- pacing comes from a stimulus `period`.)
+  `num_beats x BCL`; it doesn't pace anything -- pacing comes from `activation.period`.)
 - Change anything under `[output]` (`save_every`, `checkpoint_every`, `performance`, `log_every`,
   `fields`) or `[postprocess]`.
 - Run on a **different number of MPI ranks** than the original job used (the checkpoint is read
@@ -108,7 +122,7 @@ But not, without `beat` refusing with an error naming the mismatch:
 
 - `solver.dt`, `solver.splitting`, `solver.pde`/`solver.ode` settings, `[ep]`, `[cell]` (including
   `cell.ode_file`'s *contents*, not just its path -- editing the `.ode` file itself also counts as
-  a physics change), `[[stimulus]]`, or `[geometry]` (except `geometry.folder` for a *generated*
+  a physics change), `[activation]` (including what `activation.toml` says), or `[geometry]` (except `geometry.folder` for a *generated*
   geometry type, which is just a cache location there, not the physics itself -- it does count for
   `geometry.type = "folder"`, where it's the actual mesh being simulated).
 

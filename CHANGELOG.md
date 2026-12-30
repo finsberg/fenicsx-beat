@@ -6,6 +6,48 @@ releases are not listed.
 
 ## Unreleased
 
+### Added
+
+- `[activation]` in the config says how the tissue is activated, and a recipe beside it,
+  `activation.toml`, where and when. `method` is `"stimulus"` (a current in the PDE from the recipe's
+  sources), `"eikonal"` (reaction-eikonal: a foot current in the cells at the times of an eikonal
+  solve from the sources, with the velocities of the recipe's `[eikonal]` table) or `"prescribed"`
+  (the cell model's own stimulus, at the times of the field `times`). `start` and `period` hold for
+  all three. The physics hash holds what the recipe says and the keys the method reads.
+- Six types of `[[source]]` in `activation.toml`, each with a `time`: `box`, `point`, `marker`,
+  `random_endocardial`, `durrer` (the endocardial activation of `EndocardialActivation`) and `field`
+  (each point at the time a field gives).
+- `beat activation` computes the activation times that `method = "eikonal"` or a `durrer` source needs
+  into `activation.h5`, beside the recipe. `beat run` does so too when they are missing or out of
+  date; `beat run --no-prepare` and `--restart` refuse them instead.
+- `[solver.pde] type = "none"` steps the cells without diffusion, for `"eikonal"`,
+  `"prescribed"` or the cell model's own stimulus.
+- The `unit` of a `[fields.<name>]` table or of a geometry file's field is applied to a field of
+  activation times (`s` is converted to ms). Other fields are not converted, as before.
+- `beat run` warns when the cell model's own stimulus is on beside a PDE stimulus or `"eikonal"`: it
+  fires all cells at once and hides the activation.
+
+### Removed
+
+- **Breaking:** the `[[stimulus]]` tables of the config. They are refused with a message that points
+  to `[activation]`; the CLI guide shows a config before and after. `amplitude`, `duration`, `start`
+  and `period` move to `[activation]` and are the same for all sources, and the rest moves to a
+  `[[source]]`. A run started with `[[stimulus]]` can be neither restarted nor post-processed with
+  this version. A config without a PDE stimulus keeps its physics hash.
+- `num_pulses`: a finite train is one source per pulse, each with its `time`, and no `period`.
+
+### Fixed
+
+- `[ep.conductivity] calibrate` switches the cells' own stimulus off on the calibration slab. A
+  config with it on (the default of ToR-ORd and ten Tusscher) fired the whole slab at once, which
+  spoiled the measured velocities; such a config is calibrated again and gets other, correct
+  conductivities. For a cell model whose stimulus parameters beat does not know, a warning says so.
+- Two stimuli on cells, such as two boxes, in one run no longer end it with an `AssertionError`.
+- A marker that tags nothing in the mesh is refused. A stimulus on it did nothing, without a word.
+- Names chosen by the user or the cell model (parameters, regions, fields, points, electrodes) keep
+  their case in `--set` and `BEAT_*` variables. One that differed from a config key only in its case
+  was changed to that key: the parameter `bcl` became `BCL`.
+
 ## 0.17.2 (2026-12-15)
 
 ### Added

@@ -1,0 +1,5 @@
+# Where the tissue is stimulated; config.toml's [activation] says how, how strongly and how long.
+
+[[source]]
+type = "marker"
+marker = "ENDO"
