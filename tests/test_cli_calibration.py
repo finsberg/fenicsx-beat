@@ -477,7 +477,7 @@ def test_numerics_unlike_the_slab_are_warned_about(shared, stub, caplog, folder,
     import logging
 
     caplog.set_level(logging.WARNING, logger="beat.cli.calibration")
-    conf = write_cfg(shared / folder, geometry=BOX, stimulus=[], **over)
+    conf = write_cfg(shared / folder, geometry=BOX, activation=None, **over)
     calibrate(conf, shared / folder / "cache")
     warned = "numerics unlike" in caplog.text
     if MPI.COMM_WORLD.rank != 0 or expected is None:  # rank 0 alone warns
@@ -494,4 +494,4 @@ def test_numerics_differences_are_each_named(shared):
     assert any("solver.splitting = 'godunov'" in d for d in found)
     assert any("solver.pde.theta = 1" in d for d in found)
     assert any("2-D mesh" in d for d in found)
-    assert numerics_differences(write_cfg(shared / "b", geometry=BOX, stimulus=[]), 3) == []
+    assert numerics_differences(write_cfg(shared / "b", geometry=BOX, activation=None), 3) == []

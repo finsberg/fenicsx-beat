@@ -268,22 +268,13 @@ def file_cfg(folder, unit=None, recipe=True, **sections):
     if comm.rank == 0:
         write_recipe(folder)
     comm.barrier()
-    data = minimal_config_dict(folder, **sections)
+    data = minimal_config_dict(folder, box=[0.0005] * 3, **sections)
     geometry = {"type": "file", "path": "slab.h5"}
     if recipe:
         geometry["recipe"] = "slab.toml"
     if unit is not None:
         geometry["unit"] = unit
     data["geometry"] = geometry
-    data["stimulus"] = [
-        {
-            "type": "box",
-            "min": [0.0, 0.0, 0.0],
-            "max": [0.0005, 0.0005, 0.0005],
-            "amplitude": "50000 uA/cm**3",
-            "duration": "1 ms",
-        },
-    ]
     data["output"] = {"folder": "out", "save_every": "0.1 ms"}
     path = folder / "config.toml"
     if comm.rank == 0:

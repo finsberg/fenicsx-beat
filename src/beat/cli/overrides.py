@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shlex
+import typing
 import warnings
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -16,7 +17,7 @@ import toml
 from pint import Quantity
 from pydantic import ValidationError
 
-from .config import ALL_MODELS, Config, ConfigError
+from .config import ALL_MODELS, ActivationConfig, Config, ConfigError
 
 ENV_PREFIX = "BEAT_"
 
@@ -27,8 +28,28 @@ _KEY_CASE: dict[str, str] = {
 }
 
 
-def _canonical(key: str) -> str:
-    return _KEY_CASE.get(key.lower(), key)
+def _is_table_of_names(annotation: Any) -> bool:
+    return typing.get_origin(annotation) is dict or any(
+        _is_table_of_names(a) for a in typing.get_args(annotation)
+    )
+
+
+# Fields whose keys are names the user or the cell model chose (`parameters`, `regions`,
+# `points`, ...). Those keep their case: `cell.parameters.a` is not `activation.foot.A`.
+_TABLES_OF_NAMES = {
+    name
+    for model in ALL_MODELS
+    for name, field in model.model_fields.items()
+    if _is_table_of_names(field.annotation)
+}
+
+
+def _canonical(keys: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for key in keys:
+        is_name = bool(out) and out[-1] in _TABLES_OF_NAMES
+        out.append(key if is_name else _KEY_CASE.get(key.lower(), key))
+    return out
 
 
 def parse_value(raw: str) -> Any:
@@ -40,7 +61,7 @@ def parse_value(raw: str) -> Any:
 
 
 def apply_override(data: dict, dotted: str, value: Any) -> None:
-    parts = [_canonical(p) for p in dotted.split(".")]
+    parts = _canonical(dotted.split("."))
     node: Any = data
     for i, part in enumerate(parts):
         last = i == len(parts) - 1
@@ -85,7 +106,7 @@ def env_overrides(environ: Mapping[str, str]) -> list[tuple[str, Any]]:
                     stacklevel=2,
                 )
             continue
-        dotted = ".".join(_canonical(p) for p in name.split("__"))
+        dotted = ".".join(_canonical(name.split("__")))
         out.append((dotted, parse_value(raw)))
     return out
 
@@ -190,6 +211,8 @@ def load_config(
         field.file = _resolve(base, field.file)
     if conf.postprocess.ecg is not None and conf.postprocess.ecg.file is not None:
         conf.postprocess.ecg.file = _resolve(base, conf.postprocess.ecg.file)
+    if conf.activation is not None and conf.activation.file is not None:
+        conf.activation.file = _resolve(base, conf.activation.file)
     conf.output.folder = _resolve(base, conf.output.folder)
     if output_folder is not None:
         conf.output.folder = Path(output_folder).resolve()
@@ -302,6 +325,28 @@ def _drop_unset(data: dict[str, Any], section: str, *keys: str) -> None:
             target.pop(key, None)
 
 
+#: The `[activation]` keys each method reads, besides the recipe
+_ACTIVATION_KEYS: dict[str, tuple[str, ...]] = {
+    "stimulus": ("amplitude", "duration"),
+    "eikonal": ("foot",),
+    "prescribed": ("times", "start_parameter", "period_parameter"),
+}
+
+
+def _activation_physics(activation: ActivationConfig, dumped: dict[str, Any]) -> dict[str, Any]:
+    """The `[activation]` entries that are physics: the keys its method reads and, in place of
+    the recipe's path, what it says (its `[eikonal]` only under that method)."""
+    from .sources import load_recipe  # it imports this module
+
+    keys = ("method", "start", "period", *_ACTIVATION_KEYS[activation.method])
+    physics = {key: dumped[key] for key in keys}
+    if activation.method != "prescribed":
+        assert activation.file is not None  # ActivationConfig requires it
+        exclude = None if activation.method == "eikonal" else {"eikonal"}
+        physics["recipe"] = load_recipe(activation.file).model_dump(mode="json", exclude=exclude)
+    return physics
+
+
 def physics_hash(conf: Config) -> str:
     """Hash of everything that must not change across a restart.
 
@@ -311,12 +356,18 @@ def physics_hash(conf: Config) -> str:
     geometry.folder is kept only for geometry.type == "folder", where it *is* the mesh being
     simulated; for every other (generated) geometry type it's just a cache location, so it's
     dropped like any other non-physics path.
+    activation.file's path is replaced by the recipe's contents (see _activation_physics).
     """
     data = conf.model_dump(
         mode="json",
         exclude={"output": True, "postprocess": True, "solver": {"end_time", "num_beats", "BCL"}},
     )
     data["cell"]["ode_file"] = file_hash(conf.cell.ode_file)
+    if conf.activation is None:
+        del data["activation"]
+        data["stimulus"] = []  # as beat <= 0.17 without a [[stimulus]]
+    else:
+        data["activation"] = _activation_physics(conf.activation, data["activation"])
     # beat <= 0.12 stored the splitting as solver.theta; hash it the old way so a checkpoint
     # written before solver.splitting existed still restarts.
     data["solver"]["theta"] = {"godunov": 1.0, "strang": 0.5}[data["solver"].pop("splitting")]

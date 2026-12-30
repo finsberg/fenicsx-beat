@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 SKILL_NAME = "beat-simulation"
 TEMPLATES = ROOT / "src" / "beat" / "cli" / "templates"
-CONFIG_SECTIONS = ("geometry", "ep", "cell", "stimulus", "solver", "output", "postprocess")
+CONFIG_SECTIONS = ("geometry", "ep", "cell", "activation", "solver", "output", "postprocess")
 
 
 def _marketplace() -> dict:

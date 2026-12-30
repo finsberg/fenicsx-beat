@@ -31,7 +31,7 @@ def test_minimal_config_validates_and_converts_units(tmp_path):
     assert ms(conf.solver.dt) == pytest.approx(0.1)
     assert conf.solver.t_end_ms() == pytest.approx(1.0)
     assert conf.geometry.fibers.type == "isotropic"  # default for rectangle
-    assert conf.stimulus == []
+    assert conf.activation is None
     assert conf.cell.steady_state is None  # opt-in
 
 
@@ -65,12 +65,6 @@ def test_geometry_invalid_unit_string_is_rejected(tmp_path):
         )
 
 
-def test_stimulus_invalid_unit_string_is_rejected(tmp_path):
-    stim = {"type": "marker", "marker": "X0", "amplitude": "5 banana"}
-    with pytest.raises(ValidationError, match="valid quantity"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
 def test_end_time_or_beats_exactly_one(tmp_path):
     with pytest.raises(ValidationError, match="exactly one"):
         Config.model_validate(base(tmp_path, solver={"dt": "0.1 ms"}))
@@ -85,42 +79,6 @@ def test_end_time_or_beats_exactly_one(tmp_path):
         base(tmp_path, solver={"dt": "0.1 ms", "num_beats": 2, "BCL": "1 s"}),
     )
     assert conf.solver.t_end_ms() == pytest.approx(2000.0)
-
-
-def test_stimulus_amplitude_must_be_a_current_density(tmp_path):
-    stim = {"type": "marker", "marker": "X0", "amplitude": "5 mV"}
-    with pytest.raises(ValidationError, match="current"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
-def test_stimulus_period_must_exceed_duration(tmp_path):
-    stim = {
-        "type": "marker",
-        "marker": "X0",
-        "amplitude": "1 uA/cm**2",
-        "duration": "5 ms",
-        "period": "2 ms",
-    }
-    with pytest.raises(ValidationError, match="period"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
-def test_num_pulses_requires_period(tmp_path):
-    stim = {"type": "marker", "marker": "X0", "amplitude": "1 uA/cm**2", "num_pulses": 3}
-    with pytest.raises(ValidationError, match="period"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
-def test_box_min_max_checked(tmp_path):
-    stim = {"type": "box", "min": [0.0, 1.0], "max": [1.0, 0.5], "amplitude": "1 uA/cm**3"}
-    with pytest.raises(ValidationError, match="min < max"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
-def test_random_endocardial_requires_at_least_one_marker(tmp_path):
-    stim = {"type": "random_endocardial", "markers": [], "amplitude": "1 uA/cm**3"}
-    with pytest.raises(ValidationError, match="at least 1 item"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
 
 
 def test_regions_require_layers(tmp_path):
@@ -184,37 +142,6 @@ def test_irksome_backends_parse(tmp_path):
     )
     assert conf.solver.pde.stages == 2
     assert conf.solver.ode.type == "external_operator"
-
-
-@pytest.mark.parametrize("stim_type", ["marker", "box", "random_endocardial"])
-def test_stimulus_amplitude_per_length_is_rejected(tmp_path, stim_type):
-    """The effective stimulus dimension is only ever 2 (facet marker) or 3 (cell marker, box,
-    random_endocardial): uA/cm is never valid."""
-    stim = {"type": stim_type, "amplitude": "1 uA/cm", **_STIM_EXTRA[stim_type]}
-    with pytest.raises(ValidationError, match="amplitude"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
-@pytest.mark.parametrize("stim_type", ["box", "random_endocardial"])
-def test_volumetric_stimulus_requires_per_volume_amplitude(tmp_path, stim_type):
-    stim = {"type": stim_type, "amplitude": "1 uA/cm**2", **_STIM_EXTRA[stim_type]}
-    with pytest.raises(ValidationError, match="uA/cm\\*\\*3"):
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-    stim["amplitude"] = "1 uA/mm**3"
-    Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
-def test_marker_stimulus_accepts_areal_and_volumetric_amplitude(tmp_path):
-    for amp in ("1 uA/cm**2", "1 uA/cm**3"):
-        stim = {"type": "marker", "marker": "X0", "amplitude": amp}
-        Config.model_validate(base(tmp_path, stimulus=[stim]))
-
-
-_STIM_EXTRA = {
-    "marker": {"marker": "X0"},
-    "box": {"min": [0.0, 0.0], "max": [1.0, 1.0]},
-    "random_endocardial": {},
-}
 
 
 def test_solver_run_length_fields_are_documented():

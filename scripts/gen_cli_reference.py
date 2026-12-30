@@ -1,4 +1,4 @@
-"""Regenerate docs/cli_reference.md from the beat.cli.config pydantic models.
+"""Regenerate docs/cli_reference.md from the beat.cli config and recipe pydantic models.
 
 Run after any change to src/beat/cli/config.py:
 

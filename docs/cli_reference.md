@@ -1,6 +1,6 @@
 # CLI configuration reference
 
-Generated from `beat.cli.config` by `scripts/gen_cli_reference.py` -- do not edit.
+Generated from `beat.cli.config` and `beat.cli.sources` by `scripts/gen_cli_reference.py` -- do not edit.
 Quantities are strings with units, e.g. `"0.05 ms"`.
 
 ## `[geometry]`
@@ -260,48 +260,40 @@ Each node's region from the geometry's cell tags, the regions named after their 
 |---|---|---|---|
 | `source` | 'cell_tags' | `'cell_tags'` |  |
 
-## `[[stimulus]]`
+## `[activation]`
 
-### MarkerStimulus (`marker`)
+### ActivationConfig
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `amplitude` | str | **required** | Current density: uA/cm**2 for a marker stimulus on a facet marker, uA/cm**3 for a marker stimulus on a cell marker and for box/random_endocardial stimuli (any mesh dimension); see beat.stimulation.define_stimulus |
-| `duration` | Quantity | `'2 ms'` |  |
-| `start` | Quantity | `'0 ms'` |  |
-| `period` | Quantity (optional) | – | If set, repeat the pulse every period |
-| `num_pulses` | int (optional) | – | Number of pulses (requires period). Default: until the end time |
-| `type` | 'marker' | `'marker'` |  |
-| `marker` | str | **required** | Facet or cell marker name from the geometry |
+How the tissue is activated. Without this table only the cell model's own stimulus, if it
+has one, activates it.
 
-### BoxStimulus (`box`)
+The keys of the methods not in use are allowed and ignored, so that `method` alone switches
+between them.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `amplitude` | str | **required** | Current density: uA/cm**2 for a marker stimulus on a facet marker, uA/cm**3 for a marker stimulus on a cell marker and for box/random_endocardial stimuli (any mesh dimension); see beat.stimulation.define_stimulus |
-| `duration` | Quantity | `'2 ms'` |  |
-| `start` | Quantity | `'0 ms'` |  |
-| `period` | Quantity (optional) | – | If set, repeat the pulse every period |
-| `num_pulses` | int (optional) | – | Number of pulses (requires period). Default: until the end time |
-| `type` | 'box' | `'box'` |  |
-| `min` | list[float] | **required** |  |
-| `max` | list[float] | **required** |  |
+| `file` | path (optional) | – | The activation recipe (`activation.toml`: `[[source]]`, `[eikonal]`), relative to the config's folder. Required by stimulus and eikonal |
+| `method` | 'stimulus' \| 'eikonal' \| 'prescribed' | **required** | stimulus = a current in the PDE from the recipe's sources; eikonal = a foot current in the cells at the times of an eikonal solve from them; prescribed = the cell model's own stimulus, at the times of the field `times` |
+| `start` | Quantity | `'0 ms'` | When the first beat starts; added to every source's and field's time |
+| `period` | Quantity (optional) | – | If set, activate again every period |
+| `amplitude` | str (optional) | – | stimulus: current density of every source. uA/cm**3 for box, point, random_endocardial and a marker on cells, uA/cm**2 for a marker on facets (required, for any mesh dimension); durrer and field sources take uA/cm**2 of membrane, 40 by default, or uA/cm**3 |
+| `duration` | Quantity | `'2 ms'` | stimulus: how long each source is on |
+| `foot` | FootConfig | `FootConfig(A=0.91, tau_F=Quantity(0.25, "millisecond"), V_th=-30.0, duration=Quantity(5, "millisecond"))` | eikonal: the foot current |
+| `times` | str (optional) | – | prescribed: name of a scalar P1 field of activation times (a `[fields.<name>]` table or the geometry's). Required by prescribed |
+| `start_parameter` | str (optional) | – | prescribed: the cell model's parameter for the start of its stimulus. Default: found by name |
+| `period_parameter` | str (optional) | – | prescribed: the cell model's parameter for the period of its stimulus. Default: found by name |
 
-### RandomEndocardialStimulus (`random_endocardial`)
+### FootConfig
+
+The exponential foot current (beat.reaction_eikonal.ExponentialFoot) that starts the
+action potential at each node's activation time. Read by `method = "eikonal"`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `amplitude` | str | **required** | Current density: uA/cm**2 for a marker stimulus on a facet marker, uA/cm**3 for a marker stimulus on a cell marker and for box/random_endocardial stimuli (any mesh dimension); see beat.stimulation.define_stimulus |
-| `duration` | Quantity | `'2 ms'` |  |
-| `start` | Quantity | `'0 ms'` |  |
-| `period` | Quantity (optional) | – | If set, repeat the pulse every period |
-| `num_pulses` | int (optional) | – | Number of pulses (requires period). Default: until the end time |
-| `type` | 'random_endocardial' | `'random_endocardial'` |  |
-| `markers` | list[str] (optional) | – | Facet markers of the endocardium. Default: ["ENDO"] if present, else ["LV_ENDO", "RV_ENDO"] (UKB) if present, else ["LV", "RV"] (BiV ellipsoid) |
-| `num_points` | int | `200` |  |
-| `delay_range` | tuple[Quantity, Quantity] | `('0 ms', '4 ms')` |  |
-| `seed` | int | `0` |  |
-| `tol` | float | `1.0` | Radius around each point (the mesh unit: the file's for type = "file", else geometry.unit) |
+| `A` | float | `0.91` | Amplitude (mV) |
+| `tau_F` | Quantity | `'0.25 ms'` | Time constant |
+| `V_th` | float | `-30.0` | The foot stops at this potential (mV) |
+| `duration` | Quantity | `'5 ms'` | Longest time the foot is on |
 
 ## `[solver]`
 
@@ -314,8 +306,8 @@ Each node's region from the geometry's cell tags, the regions named after their 
 | `merge_half_steps` | bool (optional) | – | Merge consecutive Strang ODE half-steps: still second order at Godunov's cost per step, with a larger error than plain Strang at the same dt. The state is synchronized at every save and checkpoint. Default: true for splitting = 'strang', false for 'godunov' |
 | `end_time` | Quantity (optional) | – | Simulated end time. Give either this or num_beats and BCL |
 | `num_beats` | int (optional) | – | Run length in beats: end time = num_beats x BCL |
-| `BCL` | Quantity (optional) | – | Basic cycle length, only used for the run length (num_beats x BCL). It does not pace anything: set a [[stimulus]] period for that |
-| `pde` | ThetaPDE \| IrksomePDE | `ThetaPDE(type='theta', theta=0.5, linear_solver='iterative', lump_mass=False)` |  |
+| `BCL` | Quantity (optional) | – | Basic cycle length, only used for the run length (num_beats x BCL). It does not pace anything: set `[activation] period` for that |
+| `pde` | ThetaPDE \| IrksomePDE \| NoPDE | `ThetaPDE(type='theta', theta=0.5, linear_solver='iterative', lump_mass=False)` |  |
 | `ode` | DolfinODE \| IrksomeODE \| ExternalOperatorODE | `DolfinODE(type='dolfin', backend='numpy', threads=1)` |  |
 | `petsc_options` | dict[str, str \| int \| float \| bool] | `{}` |  |
 
@@ -339,6 +331,15 @@ Each node's region from the geometry's cell tags, the regions named after their 
 | `stages` | int | `1` |  |
 | `linear_solver` | 'direct' \| 'iterative' | `'direct'` |  |
 | `lump_mass` | bool | `False` | Not supported by the irksome PDE: only false is accepted. Use type = 'theta' to lump the mass matrix |
+
+### NoPDE (`none`)
+
+No diffusion: the cells are stepped on their own. For `[activation] method = "eikonal"`
+(reaction-eikonal without the PDE), `"prescribed"` or the cell model's own stimulus.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `type` | 'none' | `'none'` |  |
 
 ## `[solver.ode]`
 
@@ -422,3 +423,113 @@ inside it.
 | `leads` | 'none' \| 'twelve-lead' | `'none'` | Derived lead system written to ecg_leads.csv: none or twelve-lead |
 | `reference` | 'potential' \| 'position' | `'potential'` | How the leads' reference points are formed: potential = Wilson terminal from the potentials, position = potentials evaluated at the derived points (needs leads = twelve-lead) |
 | `sigma_b` | float | `1.0` | Bath conductivity |
+
+## `activation.toml`
+
+### Recipe
+
+The whole file.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `source` | list[BoxSource \| PointSource \| MarkerSource \| RandomEndocardialSource \| DurrerSource \| FieldSource] | **required** | The `[[source]]` tables |
+| `eikonal` | EikonalConfig (optional) | – |  |
+
+### BoxSource (`box`)
+
+The cells wholly inside a box.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'box' | `'box'` |  |
+| `min` | list[float] | **required** | Lower corner, in the mesh unit |
+| `max` | list[float] | **required** | Upper corner, in the mesh unit |
+
+### PointSource (`point`)
+
+The cells whose midpoint is within `radius` of a point, and always the nearest cell.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'point' | `'point'` |  |
+| `point` | list[float] | **required** | Position, in the mesh unit |
+| `radius` | Quantity | `'0 mm'` | Radius around the point; 0 is one cell |
+
+### MarkerSource (`marker`)
+
+The facets or the cells with a marker.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'marker' | `'marker'` |  |
+| `marker` | str | **required** | Facet or cell marker name from the geometry |
+
+### RandomEndocardialSource (`random_endocardial`)
+
+Random endocardial points, each with a random delay (a crude Purkinje network).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'random_endocardial' | `'random_endocardial'` |  |
+| `markers` | list[str] (optional) | – | Facet markers of the endocardium. Default: ["ENDO"] if present, else ["LV_ENDO", "RV_ENDO"] (UKB) if present, else ["LV", "RV"] (BiV ellipsoid) |
+| `num_points` | int | `200` |  |
+| `delay_range` | tuple[Quantity, Quantity] | `('0 ms', '4 ms')` | Range of the points' delays, added to `time` |
+| `seed` | int | `0` |  |
+| `tol` | float | `1.0` | Radius around each point, in the mesh unit |
+
+### DurrerSource (`durrer`)
+
+The endocardial activation of both ventricles from Durrer's early sites
+(beat.activation_sequence.EndocardialActivation).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'durrer' | `'durrer'` |  |
+| `anterior` | AnteriorRegion \| AnteriorPoint | **required** | What lies in front of the heart, such as the pulmonary valve: `{ region = ... }` or `{ point = [...] }` |
+| `velocity` | Quantity | `'2 mm/ms'` | Conduction velocity along the endocardium (a bare number is mm/ms) |
+| `max_height` | float | `0.85` | Endocardium above this height (0 at the apex, 1 at the base) is not a source |
+| `cells` | 'myocardium' \| 'all' | `'myocardium'` | 'myocardium' leaves out the endocardial facets of valve regions |
+
+### AnteriorRegion
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `region` | str | **required** | Cell marker whose volume centroid is the anterior point |
+
+### AnteriorPoint
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `point` | list[float] | **required** | The anterior point, in the mesh unit |
+
+### FieldSource (`field`)
+
+Each point starts at the time a field gives.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'field' | `'field'` |  |
+| `field` | str | **required** | Name of a scalar P1 field of times (a `[fields.<name>]` table or the geometry's), in ms unless its `unit` says otherwise |
+
+### EikonalConfig
+
+Read only by `method = "eikonal"`.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `velocity` | EikonalVelocity | **required** |  |
+| `latency` | Quantity | `'0 ms'` | Added to every time the eikonal solve gives (not to a `field` source's) |
+
+### EikonalVelocity
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `fibre` | Quantity | **required** | Conduction velocity along the fibres (a bare number is mm/ms). Alone it needs isotropic fibres |
+| `sheet` | Quantity (optional) | – | Conduction velocity along the sheets |
+| `normal` | Quantity (optional) | – | Conduction velocity along the sheet normal. Default: `sheet` |

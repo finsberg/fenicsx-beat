@@ -358,7 +358,7 @@ def test_restart_with_a_file_geometry_field_regions_and_calibration(tmp_path, mo
     stub = Recorder()
     monkeypatch.setattr(cv, "calibrate_conductivities", stub)
     _build(tmp_path, "g", value=120.0, info={"unit": "ms"})  # a P1 field `celltype`, no recipe
-    data = minimal_config_dict(tmp_path) if comm.rank == 0 else None
+    data = minimal_config_dict(tmp_path, box=[0.0005] * 3) if comm.rank == 0 else None
     data = comm.bcast(data, root=0)
     data["geometry"] = {"type": "file", "path": "g.h5"}
     data["fields"] = {
@@ -367,9 +367,6 @@ def test_restart_with_a_file_geometry_field_regions_and_calibration(tmp_path, mo
     data["cell"]["layers"] = {"source": "field", "field": "f"}
     data["cell"]["regions"] = {"slow": {"parameters": {"tau_close": 120.0}}}
     data["ep"] = {"conductivity": {"calibrate": {"longitudinal": 0.6, "transverse": 0.3}}}
-    data["stimulus"] = [
-        {**data["stimulus"][0], "min": [0.0, 0.0, 0.0], "max": [0.0005, 0.0005, 0.0005]},
-    ]
     data["solver"]["end_time"] = "0.5 ms"
     data["output"] = {"folder": "out", "save_every": "0.1 ms", "checkpoint_every": "0.1 ms"}
     cfg = tmp_path / "config.toml"

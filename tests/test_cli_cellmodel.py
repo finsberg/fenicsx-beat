@@ -6,7 +6,7 @@ from mpi4py import MPI
 import dolfinx
 import numpy as np
 import pytest
-from cli_helpers import minimal_config_dict
+from cli_helpers import minimal_config_dict, without_activation
 
 from beat.cli.cellmodel import build_cell_model, build_regions, state_index
 from beat.cli.config import Config, ConfigError
@@ -400,15 +400,18 @@ def test_regions_need_layers(tmp_path):
 
 
 def test_plain_parameters_keep_their_physics_hash(tmp_path):
-    """The slab template (one region, plain parameters) hashes as in beat 0.17.1."""
+    """The slab template (one region, plain parameters), without its activation, hashes as in
+    beat 0.17.2 (computed at e8513aa with `stimulus = []`)."""
     from beat.cli import main
     from beat.cli.overrides import load_config, physics_hash
 
     comm = MPI.COMM_WORLD
     cfg = tmp_path / "config.toml"
     assert main(["init", str(cfg), "--template", "slab"]) == 0  # collective, as `main` is
+    if comm.rank == 0:
+        without_activation(cfg)
     comm.barrier()
-    literal = "5996920b7ebf6b8bc33825f334d2f9e3bac32fe28f52d044bc560e25c6fc46da"
+    literal = "ecf32c5c2c1163d2d2dbf0286a1b254de669582ec85b37a4e8293c751ec7ddb9"
     assert physics_hash(load_config(cfg, environ={})) == literal
 
 
@@ -424,15 +427,13 @@ def test_the_runner_builds_regions_from_the_geometry_file(tmp_path, ode):
     comm = MPI.COMM_WORLD
     tmp_path = comm.bcast(tmp_path, root=0)
     path = _build(tmp_path, "g", value=2.0)
-    data = minimal_config_dict(tmp_path) if comm.rank == 0 else None
+    data = minimal_config_dict(tmp_path, box=[0.0005] * 3) if comm.rank == 0 else None
     comm.barrier()
     data = comm.bcast(data, root=0)
     data["geometry"] = {"type": "file", "path": str(path)}
     data["cell"]["layers"] = {"source": "field", "field": "celltype"}
     data["cell"]["regions"] = {"b": {"parameters": {"tau_close": 120.0}}}
     data["solver"]["ode"] = {"type": ode}
-    data["stimulus"] = [{**data["stimulus"][0], "min": [0.0, 0.0, 0.0], "max": [0.0005] * 3}]
-    data["stimulus"][0]["amplitude"] = "50000 uA/cm**3"
     conf = Config.model_validate(data)
     sim = build_simulation(conf, comm)
     assert sim.cell.region_ids == {"a": 0, "b": 1}
