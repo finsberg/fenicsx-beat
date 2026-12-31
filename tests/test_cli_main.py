@@ -7,7 +7,7 @@ from mpi4py import MPI
 
 import pytest
 import toml
-from cli_helpers import minimal_config_dict
+from cli_helpers import minimal_config_dict, put_sources_in_config
 
 import beat
 from beat.cli import main
@@ -358,6 +358,17 @@ def test_validate_config_checks_the_activation_recipe(cfg, tmp_path, caplog):
     MPI.COMM_WORLD.barrier()
     assert main(["validate-config", str(cfg)]) == 1
     assert "activation.toml" in caplog.text and "blob" in caplog.text
+
+
+def test_validate_config_checks_the_sources_in_the_config(cfg, caplog):
+    put_sources_in_config(cfg)
+    assert main(["validate-config", str(cfg)]) == 0
+    argv = ["validate-config", str(cfg), "--set"]
+    assert main([*argv, 'activation.method="eikonal"']) == 1
+    assert "[activation.eikonal]" in caplog.text
+    caplog.clear()
+    assert main([*argv, 'activation.source.0.type="blob"']) == 1
+    assert "blob" in caplog.text
 
 
 # --- beat activation --------------------------------------------------------------------------

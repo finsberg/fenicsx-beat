@@ -52,7 +52,7 @@ beat post case/config.toml                   # activation times, pseudo-ECG, VTX
 ```
 
 `beat init --template NAME` copies `NAME`'s `config.toml` (and its companion files, e.g. the `.ode`
-model and `activation.toml`) from the package's built-in templates -- see the [templates
+model) from the package's built-in templates -- see the [templates
 table](#templates) for the full list, one per row. Without `--template`, it defaults to `slab`, a
 thin box of tissue stimulated at one end (the simplest possible geometry, good for checking the CLI
 wiring itself) with `geometry.type = "box_slab"` -- a structured tetrahedral box built directly by
@@ -160,14 +160,14 @@ new spelling, and so is a cell parameter given as a table, such as `{ field = "c
 (activation)=
 ## Activation
 
-`[activation]` in the config says how the tissue is activated, and a file beside it, the recipe
-`activation.toml`, says where and when. `method` chooses between three ways:
+`[activation]` says how the tissue is activated, and its sources, the `[[activation.source]]`
+tables, where and when. `method` chooses between three ways:
 
 | `method` | What activates the tissue | Reads |
 |---|---|---|
-| `"stimulus"` | a current in the PDE, from the recipe's sources | the recipe, `amplitude`, `duration` |
-| `"eikonal"` | a foot current in every cell, at the time an eikonal wave from the sources arrives (reaction-eikonal) | the recipe with its `[eikonal]` table, `[activation.foot]` |
-| `"prescribed"` | the cell model's own stimulus, at the times of a field | `times`; no recipe |
+| `"stimulus"` | a current in the PDE, from the sources | the sources, `amplitude`, `duration` |
+| `"eikonal"` | a foot current in every cell, at the time an eikonal wave from the sources arrives (reaction-eikonal) | the sources, `[activation.eikonal]`, `[activation.foot]` |
+| `"prescribed"` | the cell model's own stimulus, at the times of a field | `times`; no sources |
 
 `start` (default 0 ms) is when the first beat starts, and `period`, if given, starts another beat
 every period until the end of the run. A time before t = 0, where the run starts, would miss its
@@ -179,25 +179,20 @@ stimulus, if it has one, activates the tissue, as in the `pvc` template.
 
 ### A stimulus in the PDE
 
-A slab stimulated in one corner. In the config:
+A slab stimulated in one corner:
 
 ```toml
 [activation]
-file = "activation.toml"          # relative to the config
 method = "stimulus"
 amplitude = "50000 uA/cm**3"      # a box is a volume, so per volume
 duration = "2 ms"                 # the default
-```
 
-and in `activation.toml`:
-
-```toml
-[[source]]
+[[activation.source]]
 type = "box"
 min = [0.0, 0.0, 0.0]             # in the mesh's unit, here m
 max = [0.0015, 0.0015, 0.0015]
 
-[eikonal]                         # read only by method = "eikonal"
+[activation.eikonal]              # read only by method = "eikonal"
 velocity = { fibre = "0.5728 mm/ms", sheet = "0.2104 mm/ms", normal = "0.2104 mm/ms" }
 latency = "1.5146 ms"
 ```
@@ -207,12 +202,12 @@ negative if `start` makes up for it: times before t = 0 are refused. S1-S2
 pacing is therefore one source per stimulus, without a `period`:
 
 ```toml
-[[source]]                        # S1: the left edge
+[[activation.source]]             # S1: the left edge
 type = "box"
 min = [0.0, 0.0]
 max = [1.0, 50.0]
 
-[[source]]                        # S2: a quarter of the sheet
+[[activation.source]]             # S2: a quarter of the sheet
 type = "box"
 min = [0.0, 0.0]
 max = [25.0, 25.0]
@@ -220,6 +215,12 @@ time = "310 ms"
 ```
 
 A finite train of pulses is written in the same way.
+
+`--set` reaches the sources by their place in the config, counted from 0:
+
+```bash
+beat run config.toml --set 'activation.source.1.time="290 ms"'
+```
 
 (activation-sources)=
 ### The sources
@@ -238,8 +239,11 @@ misses the mesh is refused with the mesh's unit and extent. The defaults are in 
 [reference](cli_reference.md).
 
 - `random_endocardial` picks other points on another number of MPI ranks, for the same `seed`. Under
-  `"eikonal"` the points are those of the run that prepared `activation.h5`, on whatever number of
-  ranks that was, and a later run on another number keeps them.
+  `"eikonal"` the points are those of the run that [prepared the times](#beat-activation), on whatever
+  number of ranks that was, and a later run on another number keeps them. The cells of a point are
+  those whose midpoint is within `tol` of it along every axis. `tol` is a number in the mesh's unit
+  (default 1.0), so on a mesh in metres it must be set, or every point activates the whole heart
+  (`beat` warns then).
 - `durrer` needs a 3-D mesh of both ventricles with facet markers for the two endocardial surfaces
   (`LV_ENDO` and `RV_ENDO`, or the older `LV` and `RV`), the epicardium (`EPI`) and the base
   (`BASE`, or the valve planes `MV`, `AV`, `TV` and `PV`).
@@ -254,7 +258,7 @@ misses the mesh is refused with the mesh's unit and extent. The defaults are in 
 (activation-amplitude)=
 ### The amplitude
 
-One `amplitude` serves every source of the recipe. Its unit depends on what the sources stimulate:
+One `amplitude` serves every source. Its unit depends on what the sources stimulate:
 
 | Stimulates | Sources | `amplitude` |
 |---|---|---|
@@ -274,12 +278,11 @@ The slab above becomes a reaction-eikonal run when `method` changes:
 
 ```toml
 [activation]
-file = "activation.toml"
 method = "eikonal"
 ```
 
-`beat` solves the eikonal equation from the sources with the velocities in the recipe's `[eikonal]`
-table, and starts the action potential of each node at the time the wave arrives, with a foot
+`beat` solves the eikonal equation from the sources with the velocities in `[activation.eikonal]`,
+and starts the action potential of each node at the time the wave arrives, with a foot
 current (`beat.reaction_eikonal.FootCurrentODESolver`). The PDE still runs, without a stimulus: this
 is R-E$^+$. Without the PDE as well, it is R-E$^-$:
 
@@ -302,7 +305,7 @@ stimulus. `method = "stimulus"` is refused, since its current is in the PDE.
 - `latency` is added to every time of the eikonal solve, for the delay between a stimulus and the
   wave it starts.
 - A `field` source gives the activation times themselves. It must then be the only source, needs no
-  `[eikonal]`, and must have a finite time at every node.
+  `[activation.eikonal]`, and must have a finite time at every node.
 - The mesh must be 2-D or 3-D, so the cables (`geometry.type = "interval"`) of the `pvc` and
   `pace_train` templates cannot use `"eikonal"`.
 - A point of a `random_endocardial` source keeps its own delay even if the wave from another point
@@ -312,21 +315,17 @@ A beat of a whole heart, started from Durrer's sites and repeated every 800 ms:
 
 ```toml
 [activation]
-file = "activation.toml"
 method = "eikonal"
 start = "130 ms"
 period = "800 ms"
-```
 
-```toml
-# activation.toml
-[[source]]
+[[activation.source]]
 type = "durrer"
 anterior = { region = "PULMONARY_VALVE" }     # a cell marker of the geometry
 velocity = "2 mm/ms"                          # along the endocardium
 max_height = 0.85                             # no source above it (0 = apex, 1 = base)
 
-[eikonal]                                     # through the wall
+[activation.eikonal]                          # through the wall
 velocity = { fibre = "1.106 mm/ms", sheet = "0.737 mm/ms", normal = "0.369 mm/ms" }
 ```
 
@@ -335,14 +334,10 @@ a default, and here `anterior` is a point:
 
 ```toml
 [activation]
-file = "activation.toml"
 method = "stimulus"
 period = "1000 ms"
-```
 
-```toml
-# activation.toml
-[[source]]
+[[activation.source]]
 type = "durrer"
 anterior = { point = [0.0384, -0.0403, 0.0223] }     # in the mesh's unit, here m
 ```
@@ -364,7 +359,7 @@ element = "P_1"
 unit = "ms"
 ```
 
-There is no recipe. `times` is a scalar P1 field, from a `[fields.<name>]` table or the geometry
+There are no sources. `times` is a scalar P1 field, from a `[fields.<name>]` table or the geometry
 file, with a finite time at every node.
 
 - The cell model's stimulus must be on: a config with its amplitude at 0 is refused, naming the
@@ -374,7 +369,8 @@ file, with a finite time at every node.
   `period_parameter`.
 - Times that would not fire are refused. `start` plus the time must not be negative. Ten Tusscher's
   stimulus is cut off at the end of each period, so with a `period`, `start` plus the time plus the
-  stimulus duration must not exceed it.
+  stimulus duration must not exceed it. With either model, a `period` no longer than the stimulus
+  is refused, because the stimulus would never go off.
 - `solver.ode.type` must be `"dolfin"` (the numpy or the C step).
 
 (activation-fields)=
@@ -419,22 +415,54 @@ parameters = { i_Stim_Amplitude = 0.0 }       # stim_amplitude for ten Tusscher
 
 Two kinds of activation need times that are computed from the mesh first: `method = "eikonal"` (but
 for a `field` source), and a `durrer` source under `"stimulus"`. `beat activation config.toml`
-computes them and stores them beside the recipe, under its name: `activation.h5` for
-`activation.toml`. For any other config it says that there is nothing to prepare.
+computes them and stores them in the output folder, as `activation/<hash>.h5`. For any other config
+it says that there is nothing to prepare. The hash is that of everything the times depend on: the
+method and the geometry with its tags, and under `"eikonal"` the sources, the velocities and the
+fibres, under `"stimulus"` the `durrer` sources. The runs of a sweep therefore keep a file each, and
+`--overwrite` leaves them in place.
 
-`beat run` does the same when the file is missing or out of date: when the recipe, the geometry with
-its tags and fibres, the method, or the file of a field that a source names has changed. A later run
-reuses the file, on any number of ranks. `beat run --no-prepare` and `beat run --restart` compute
-nothing, and refuse a missing or stale file, naming `beat activation`. A file of that name that
-`beat` did not write is never overwritten.
+`beat run` does the same when the file is missing. A later run reuses the file, on any number of
+ranks. `beat run --no-prepare` refuses a missing file, naming `beat activation`. Give both
+commands the same `--output-folder`, if any.
 
-Two configs that name the same recipe share one `activation.h5`. If their methods or meshes differ,
-each replaces the other's, so give each its own recipe file. `--set` does not reach the recipe
-either; choose another file instead:
+`beat run --restart` computes nothing either, and continues only with the times the run started with.
+It is refused if their file is missing, or if it was prepared again on another number of ranks: the
+times then differ, if only by round-off. Put the original file back then, or prepare it again on the
+number of ranks in `restart.json` (`activation_times`), or start the run again.
 
-```bash
-beat run config.toml --set 'activation.file="activation-fast.toml"'
+(activation-file)=
+### Sources in a file of their own
+
+Configs that share their sources can keep them in one file, a recipe, and name it:
+
+```toml
+[activation]
+file = "activation.toml"          # relative to the config
+method = "eikonal"
 ```
+
+The recipe has the same tables, without the `activation.` in front:
+
+```toml
+# activation.toml
+[[source]]
+type = "box"
+min = [0.0, 0.0, 0.0]
+max = [0.0015, 0.0015, 0.0015]
+
+[eikonal]
+velocity = { fibre = "0.5728 mm/ms", sheet = "0.2104 mm/ms", normal = "0.2104 mm/ms" }
+```
+
+- A config has either `file` or sources of its own; both together are refused.
+- `--set` and `BEAT_*` do not reach the recipe. Name another one instead:
+  `--set 'activation.file="activation-fast.toml"'`.
+- `config.resolved.toml` holds only the path of the recipe, so keep the recipe with the results.
+- The prepared times are stored beside the recipe, under its name: `activation.h5` for
+  `activation.toml`. All configs that name the recipe share that file, and it is computed again when
+  it is out of date. If the methods or the meshes of the configs differ, each replaces the other's
+  times, so give each a recipe of its own. A file of that name that `beat` did not write is never
+  overwritten.
 
 (from-stimulus)=
 ### From `[[stimulus]]` to `[activation]`
@@ -451,22 +479,17 @@ start = "5 ms"
 period = "800 ms"
 ```
 
-After, in the config:
+After:
 
 ```toml
 [activation]
-file = "activation.toml"
 method = "stimulus"
 amplitude = "2000 uA/cm**2"
 duration = "1 ms"
 start = "5 ms"
 period = "800 ms"
-```
 
-and in `activation.toml`:
-
-```toml
-[[source]]
+[[activation.source]]
 type = "marker"
 marker = "ENDO"
 ```
@@ -490,10 +513,10 @@ by every subcommand, either before or after the subcommand name: `beat -v run co
 | Command | Behaviour |
 |---|---|
 | `beat init [config.toml] [--template NAME] [--force]` | Write a starter config from a template (default: `slab`); `--force` overwrites existing files. |
-| `beat validate-config config.toml` | Parse + validate + print the resolved config, and check that its input files exist (`cell.ode_file`, a file geometry's `path` or `recipe`, `activation.file`, each `[fields.*]` `file`, `postprocess.ecg.file`). Also checks the activation recipe. Builds nothing (no mesh, no MPI-collective work). |
+| `beat validate-config config.toml` | Parse + validate + print the resolved config, and check that its input files exist (`cell.ode_file`, a file geometry's `path` or `recipe`, `activation.file`, each `[fields.*]` `file`, `postprocess.ecg.file`). Also checks the sources of `[activation]`. Builds nothing (no mesh, no MPI-collective work). |
 | `beat geometry config.toml` | Generate (or load) the geometry and stop. For a generated type the mesh is cached in `geometry.folder/<hash>/` and reused across the other commands and reruns. |
-| `beat activation config.toml` | Compute the activation times that the config needs into `activation.h5`, beside the recipe, and stop; see [What `beat activation` prepares](#beat-activation). Builds the geometry first if needed. |
-| `beat run config.toml [--restart] [--overwrite] [--no-prepare] [--output-folder P] [--petsc-options "..."]` | Run the simulation. It first builds a file geometry from its recipe and `activation.h5` if they are missing or stale; `--no-prepare` refuses them instead. |
+| `beat activation config.toml [--output-folder P]` | Compute the activation times that the config needs into the output folder (or beside `activation.file`), and stop; see [What `beat activation` prepares](#beat-activation). Builds the geometry first if needed. |
+| `beat run config.toml [--restart] [--overwrite] [--no-prepare] [--output-folder P] [--petsc-options "..."]` | Run the simulation. It first builds a file geometry from its recipe and the activation times if they are missing or stale; `--no-prepare` refuses them instead. |
 | `beat post config.toml [--output-folder P]` | Activation times, the pseudo-ECG (with `[postprocess.ecg]`, see [Pseudo-ECG](#pseudo-ecg)), VTX conversion and visualizations from `results.h5`. |
 | `beat version` | Versions of beat, dolfinx, mpi4py, petsc4py. |
 
@@ -524,17 +547,17 @@ PDE/ODE solve loop (except a restart checkpoint that doesn't match, which is fou
 loaded):
 
 - Bad TOML, wrong units, an unknown TOML key or geometry/source/solver `type` (in the config
-  or the activation recipe), a missing `cell.ode_file` or an unknown `cell.scheme` -- all
+  or the file of `activation.file`), a missing `cell.ode_file` or an unknown `cell.scheme` -- all
   reported before any mesh is built or loaded.
 - A `cell.parameters`/`cell.regions.*.parameters` name that the cell model doesn't have is reported
   when the cell model is generated, which is after the geometry has been built or loaded.
-- Marker names (the sources of `activation.toml`, `cell.layers`) and fiber availability (`fibers = "from_geometry"`
+- Marker names (the sources of `[activation]`, `cell.layers`) and fiber availability (`fibers = "from_geometry"`
   needing an `f0` from the geometry) can only be checked once the mesh has actually been built or
   loaded, since they *are* properties of that mesh -- so these are reported early in `beat run`,
   right after the geometry step, but not before it.
 - The other errors of `[activation]` that need the mesh or the cell model are not found earlier
   either: a box or a point that misses the mesh, an `amplitude` in the wrong unit for a marker, an
-  `[eikonal]` velocity that does not go with the fibres, nodes that no source reaches, a field
+  `[activation.eikonal]` velocity that does not go with the fibres, nodes that no source reaches, a field
   without a finite time where one is needed, times before t = 0, a `foot.V_th` that the cell model
   starts at or above, and with `"prescribed"` a cell stimulus that is off or unknown. The last three
   come after the cell model is generated.
@@ -669,10 +692,10 @@ Config values can come from four places, in order of increasing precedence:
    - `--set 'postprocess.points.P1=[0,0,0]'`
    - List elements are addressed **by index**: `--set postprocess.points.P1.0=0.5` sets the first
      coordinate of the point `P1`.
-   - `--set` and `BEAT_*` do not reach `activation.toml`. Name another recipe instead:
-     `--set 'activation.file="activation-fast.toml"'`.
+   - The same goes for the sources: `--set 'activation.source.0.time="5 ms"'`. Those in
+     [a file of their own](#activation-file) are out of reach.
    - Unknown keys are an error (`ConfigError`), never silently dropped.
-4. Dedicated flags on `beat run`/`beat post`: `--output-folder` and (on `beat run`)
+4. Dedicated flags on `beat activation`/`beat run`/`beat post`: `--output-folder` and (on `beat run`)
    `--petsc-options`.
 
 `--output-folder` overrides `output.folder` and, unlike every path *inside* the config file,
@@ -693,8 +716,8 @@ matters once a cluster job script `cd`s elsewhere before running `srun beat run 
 
 Whatever the config resolves to after all four layers, it's written out in full to
 `output/config.resolved.toml` at the start of every `beat run` -- the single source of truth for
-"what actually ran". Of the activation recipe it holds only the path, so keep `activation.toml`
-unchanged beside the results, or copy it.
+"what actually ran". Of a recipe named by `activation.file` it holds only the path, so keep that
+file unchanged beside the results, or copy it.
 
 pydantic-settings' `CliSettingsSource` is deliberately not used here (poor support for lists of
 discriminated unions, and an unwieldy auto-generated `--help`).
@@ -711,9 +734,10 @@ output/
   cell_model_<hash>.py      # gotranx-generated code for cell.ode_file (hash: file contents + scheme + stiff_states); kept by --overwrite
   init_states/<region>_<hash>.npy   # cached single-cell steady state (only if cell.steady_state is set); kept by --overwrite
   calibration/<hash>.json   # cached calibrated conductivities (only with ep.conductivity.calibrate); kept by --overwrite
+  activation/<hash>.h5      # prepared activation times (only for method = "eikonal" or a durrer source, written in the config); kept by --overwrite
   results.h5               # io4dolfinx: v (+ output.fields), every output.save_every; the calibrated conductivities (S/m) as the attributes "conductivity", which `beat post` reads
   restart.h5                # io4dolfinx: v and every ODE state, every output.checkpoint_every and at the end
-  restart.json              # {"ep": {t, step, mesh, physics_hash, functions, state_names, solver}}: the latest complete checkpoint, the mesh group of restart.h5 holding it, and a hash of the run's physics (beat <= 0.7.2 wrote these keys at the top level, beat <= 0.17 no mesh; still read)
+  restart.json              # {"ep": {t, step, mesh, physics_hash, activation_times, functions, state_names, solver}}: the latest complete checkpoint, the mesh group of restart.h5 holding it, and a hash of the run's physics (beat <= 0.7.2 wrote these keys at the top level, beat <= 0.17 no mesh; still read)
   performance.json          # timing summary (only with output.performance = true)
   post/                     # written by `beat post`, see below
 ```
@@ -833,8 +857,8 @@ Re-running into a non-empty output folder (e.g. an array-job index collision, or
 by hand) is refused by default -- `beat` never silently deletes anything:
 
 - `--overwrite` deletes *only the artifacts `beat` itself wrote* (everything listed above, plus
-  `post/`, except the content-hashed `cell_model_<hash>.py`/`init_states/`/`calibration/` caches, which stay valid
-  and are reused) and starts fresh. It does so only *after* the new config has been fully
+  `post/`, except the content-hashed `cell_model_<hash>.py`/`init_states/`/`calibration/`/`activation/`
+  caches, which stay valid and are reused) and starts fresh. It does so only *after* the new config has been fully
   validated (the simulation is built first), so a mistake in the config never costs the previous
   results. Anything else in that folder -- notably your own `config.toml`/`.ode` files, if the
   output folder happens to be the config's own directory -- is left untouched.
@@ -849,8 +873,10 @@ by hand) is refused by default -- `beat` never silently deletes anything:
   `[postprocess]` setting, freely across a restart). `geometry.folder` only matters for
   `geometry.type = "folder"` (where it *is* the mesh being simulated); for every generated
   geometry type it's just a cache location and is excluded like any other non-physics path.
-  Of `[activation]` the hash holds the keys its method reads and what the recipe says, not the
-  recipe's path. A restart never computes `activation.h5`: a stale one is refused.
+  Of `[activation]` the hash holds the keys its method reads and the sources, not where they are
+  written: moving them between the config and a recipe is no change. A restart never computes
+  activation times, and is refused if those it would use are
+  [not the ones its run started with](#beat-activation).
   Restarting on a **different number of MPI ranks** than the original run is allowed. If the run
   stopped before its first checkpoint there is no `restart.json` yet, and both `--restart` and a
   plain rerun are refused with a message saying so -- use `--overwrite` to start over.
@@ -890,10 +916,9 @@ mesh is loaded for a `marker`, since only the mesh knows whether it is on facets
 (templates)=
 ## Templates
 
-Each template under `src/beat/cli/templates/<name>/` is a runnable `config.toml` (plus its companion
-files: the `.ode` model and, for all but `pvc`, the activation recipe `activation.toml`) reproducing
-one of the tissue-level demos as closely as the CLI schema allows; `beat init --template NAME`
-copies it (and its companions) into place. Where a demo does something the schema can't express yet,
+Each template under `src/beat/cli/templates/<name>/` is a runnable `config.toml` (plus its `.ode`
+model) reproducing one of the tissue-level demos as closely as the CLI schema allows;
+`beat init --template NAME` copies both into place. Where a demo does something the schema can't express yet,
 the template's header comment documents the deviation -- summarized here:
 
 | Template | Demo | Known deviation |

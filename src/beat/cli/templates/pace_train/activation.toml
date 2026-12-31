@@ -1,8 +1,0 @@
-# Where the tissue is stimulated; config.toml's [activation] says how, how strongly and when.
-# The box is wider than the demo's 2*dx, so that it still covers at least one whole element when
-# the mesh is coarsened (e.g. in the CI shrink test).
-
-[[source]]
-type = "box"
-min = [0.0]
-max = [0.9]                 # a left-end region, wider than the demo's 2*dx subdomain

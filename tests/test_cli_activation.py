@@ -1,4 +1,4 @@
-"""Where and when the sources of ``activation.toml`` start: cells, points and time fields."""
+"""Where and when the sources of ``[activation]`` start: cells, points and time fields."""
 
 import dataclasses
 import logging
@@ -36,11 +36,19 @@ from beat.cli.activation import (
     source_cells,
 )
 from beat.cli.cellmodel import build_cell_model
-from beat.cli.config import Config, ConfigError, ms
+from beat.cli.config import (
+    BoxSource,
+    Config,
+    ConfigError,
+    PointSource,
+    RandomEndocardialSource,
+    ms,
+)
 from beat.cli.geometry import CLIGeometry, build_geometry
 from beat.cli.runner import _load_restart, build_simulation, read_restart_meta, run
-from beat.cli.sources import BoxSource, PointSource, RandomEndocardialSource, Recipe, load_recipe
+from beat.cli.sources import Recipe, config_recipe, load_recipe
 from beat.cli.stimulus import build_stimuli
+from beat.stimulation import generate_random_activation
 from beat.units import ureg
 
 
@@ -353,6 +361,7 @@ def test_eikonal_seeds_random_points_with_their_delays():
         seed=3,
         delay_range=("1 ms", "2 ms"),
         time="10 ms",
+        tol=1e-9,  # no cell's midpoint
     )
     x, t = global_values(seed_times(source, conf, geo, "mm"))
     chosen = random_points(source, geo)
@@ -362,6 +371,65 @@ def test_eikonal_seeds_random_points_with_their_delays():
         assert near.sum() == 2
         expected[near] = np.minimum(expected[near], 10 + delay)
     assert_same(t, expected, rtol=1e-14)
+
+
+def test_eikonal_seeds_the_cells_the_stimulus_would_fire():
+    """The same `tol` selects the same cells under both methods, each at its point's delay."""
+    conf = square_conf(dx=0.125)
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    source = RandomEndocardialSource(
+        markers=["X0"],
+        num_points=2,
+        seed=3,
+        delay_range=("1 ms", "2 ms"),
+        tol=0.2,
+    )
+    seeds = seed_times(source, conf, geo, "mm")
+    V = seeds.function_space
+    chosen = random_points(source, geo)
+    n = geo.mesh.topology.index_map(2).size_local
+    everywhere = dolfinx.mesh.compute_midpoints(geo.mesh, 2, np.arange(n, dtype=np.int32))
+    vertices = V.tabulate_dof_coordinates()
+    x, t = global_values(seeds)
+    expected = np.full(len(x), np.inf)
+    cells = 0
+    for p, delay in zip(chosen.points, chosen.delays_ms):
+        stimulated = generate_random_activation(  # as the stimulus has it: on, at any time
+            geo.mesh,
+            dolfinx.fem.Constant(geo.mesh, float(delay) + 0.5),
+            points=p[None, :],
+            delays=np.array([delay]),
+            stim_start=0.0,
+            stim_duration=1.0,
+            stim_amplitude=1.0,
+            tol=0.2,
+        )
+        W = dolfinx.fem.functionspace(geo.mesh, ("DG", 0))
+        on = dolfinx.fem.Function(W)
+        on.interpolate(dolfinx.fem.Expression(stimulated, W.element.interpolation_points))
+        fired = np.flatnonzero(on.x.array[:n] > 0)
+        np.testing.assert_array_equal(
+            fired,
+            np.flatnonzero(np.all(np.abs(everywhere - p) <= 0.2, axis=1)),
+        )
+        cells += len(fired)
+        mine = vertices[np.unique(V.dofmap.list[fired])]
+        for vertex in np.concatenate(MPI.COMM_WORLD.allgather(mine)):
+            at = np.linalg.norm(x - vertex, axis=1) < 1e-12
+            expected[at] = np.minimum(expected[at], delay)
+    assert MPI.COMM_WORLD.allreduce(cells) > 4
+    assert_same(t, expected, rtol=1e-14)
+
+
+def test_a_tol_as_large_as_the_mesh_warns(caplog):
+    """The default 1.0 on a mesh in metres: every point selects every cell."""
+    geo = square()
+    source = {"markers": ["X0"], "num_points": 2}
+    with caplog.at_level(logging.WARNING):
+        random_points(RandomEndocardialSource(**source, tol=0.9), geo)
+        assert "tol" not in caplog.text
+        random_points(RandomEndocardialSource(**source), geo)
+    assert "whole mesh at once: its tol, 1, " in caplog.text
 
 
 @pytest.mark.parametrize("late", ["0 ms", "0.2 ms", "5 ms"])
@@ -737,7 +805,39 @@ def prepare(conf, comm=MPI.COMM_WORLD, geo=None, prepare=True):
 def test_prepared_path_is_beside_the_recipe():
     for name in ("activation", "a-re", "a.b"):
         conf = square_conf(file=f"case/{name}.toml")
-        assert prepared_path(conf) == Path(f"case/{name}.h5")
+        assert prepared_path(conf, "0123") == Path(f"case/{name}.h5")
+
+
+def inline_case(folder, *sources, speed=0.6, method="eikonal"):
+    """A config with ``sources`` in it, and its results in ``folder/output``."""
+    data = square_conf(method=method).model_dump(mode="json")
+    data["activation"] |= {"file": None, "source": list(sources), "eikonal": None}
+    data["activation"]["eikonal"] = {"velocity": {"fibre": speed}}
+    data["output"] = {"folder": str(folder / "output")}
+    return Config.model_validate(data)
+
+
+def test_times_of_sources_in_the_config_are_kept_in_the_output_folder(shared):
+    """Each set of sources under its own name, so that the runs of a sweep that share a folder
+    do not replace each other's."""
+    geo = square()
+    source = box([0.0, 0.0], [0.25, 1.0])
+    kept = {}
+    for speed in (0.6, 0.3):
+        conf = inline_case(shared, source, speed=speed)
+        recipe = config_recipe(conf)
+        prepared = ensure_prepared(conf, recipe, geo, MPI.COMM_WORLD, prepare=True)
+        assert prepared.path.parent == shared / "output" / "activation"
+        assert prepared.path.name == f"{prepared.fingerprint[:16]}.h5"
+        kept[speed] = prepared
+    assert kept[0.6].path != kept[0.3].path
+    for speed, prepared in kept.items():
+        conf = inline_case(shared, source, speed=speed)
+        recipe = config_recipe(conf)
+        assert ensure_prepared(conf, recipe, geo, MPI.COMM_WORLD, prepare=False) == prepared
+        times = read_prepared(prepared, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
+        x = times.function_space.tabulate_dof_coordinates()[:, 0]
+        assert_same(times.x.array, np.maximum(x - 0.25, 0) / speed, atol=1e-10)
 
 
 def test_what_needs_preparing():
@@ -836,6 +936,7 @@ def test_a_file_replaced_after_the_check_is_refused(biv, shared, method):
     """Two runs that share a recipe, started together: the second prepares its own times between
     the first's check and its read."""
     comm = MPI.COMM_WORLD
+    later = {"time": "3 ms"} if method == "stimulus" else {}  # its times do not read the fibres
     if method == "eikonal":
         geometry = square_conf().geometry.model_dump(mode="json")
         source, unit = box([0.0, 0.0], [0.25, 0.25]), "mm"
@@ -862,11 +963,13 @@ def test_a_file_replaced_after_the_check_is_refused(biv, shared, method):
         return build_stimuli(first, recipe, geo, time, unit, 1.0, comm=comm, prepared=prepared)
 
     read()
+    write(path, {"source": [{**source, **later}], "eikonal": {"velocity": velocity}})
     prepare(second)
     message = r"activation\.h5 .*another config.*activation\.file.*recipe of its own"
     with pytest.raises(ConfigError, match=message):
         read()
     comm.barrier()
+    write(path, {"source": [source], "eikonal": {"velocity": velocity}})
     prepare(first, geo=geo)
     read()
 
@@ -881,7 +984,7 @@ def test_file_does_not_depend_on_ranks(biv, shared, kind):
         method, names = "stimulus", [endocardial_name(0)]
     conf = prepared_case(shared, *sources, geometry=geometry, method=method)
     recipe = load_recipe(conf.activation.file)
-    path = prepared_path(conf)
+    path = prepared_path(conf, "")
     everywhere = build_geometry(conf.geometry, comm)
     alone = build_geometry(conf.geometry, MPI.COMM_SELF)
 
@@ -902,7 +1005,7 @@ def test_file_does_not_depend_on_ranks(biv, shared, kind):
     if comm.rank == 0:
         path.unlink()
     comm.barrier()
-    ensure_prepared(conf, recipe, everywhere, comm, prepare=True)
+    prepared = ensure_prepared(conf, recipe, everywhere, comm, prepare=True)
     ensure_prepared(conf, recipe, alone, MPI.COMM_SELF, prepare=False)
     assert_same(read(alone), serial, atol=1e-5)  # another solve
     assert_same(read(alone), read(everywhere))
@@ -935,25 +1038,40 @@ def test_loading_a_folder_keeps_the_fingerprint(shared):
 
 
 def test_the_fingerprint_follows_what_the_times_depend_on(shared):
+    """And nothing else, or `--no-prepare` and restarts are refused for no reason."""
     write(shared / "lat.h5", "a")
-    source = {"type": "field", "field": "lat"}
-    conf = prepared_case(shared, source, durrer(), method="stimulus")
-    recipe = load_recipe(conf.activation.file)
+    field = {"type": "field", "field": "lat"}
+    conf = prepared_case(shared, field, durrer(), method="stimulus")
     data = conf.model_dump(mode="json")
     table = {"file": str(shared / "lat.h5"), "name": "t", "element": "P_1", "unit": "ms"}
-    conf = Config.model_validate({**data, "fields": {"lat": table}})
+    fibers = {"type": "axis", "direction": "x"}
+    fields = {"fields": {"lat": table}}
+    conf = Config.model_validate({**data, **fields})
+    along_x = Config.model_validate(
+        {**data, **fields, "geometry": {**data["geometry"], "fibers": fibers}},
+    )
+    recipe = load_recipe(conf.activation.file)
     first = fingerprint(conf, recipe, "mm")
+
+    # a stimulus prepares the times of its durrer sources alone, on the endocardium
     conf.activation.start = ureg.Quantity(5, "ms")  # added at run time
-    recipe.eikonal = None  # not read by a stimulus
+    recipe.eikonal = None
     assert fingerprint(conf, recipe, "mm") == first
     MPI.COMM_WORLD.barrier()
     write(shared / "lat.h5", "b")
-    assert fingerprint(conf, recipe, "mm") != first
-    fibers = {"type": "axis", "direction": "x"}
+    assert fingerprint(conf, recipe, "mm") == first
+    assert fingerprint(along_x, recipe, "mm") == first
+    edited = recipe_of({**field, "time": "3 ms"}, durrer())
+    assert fingerprint(conf, edited, "mm") == first
+    assert fingerprint(conf, recipe_of(field, durrer(time="3 ms")), "mm") != first
+    assert fingerprint(conf, recipe_of(durrer(), field), "mm") != first  # named by their places
+
+    # the eikonal equation reads all of the recipe, and the fibres
     square = {"type": "rectangle", "lx": 1.0, "ly": 1.0, "dx": 0.25, "unit": "mm"}
     plain, along_x = square_conf(), eikonal_conf({**square, "fibers": fibers})
-    recipe = recipe_of(box([0, 0], [1, 1]))
+    recipe, moved = recipe_of(box([0, 0], [1, 1])), recipe_of(box([0, 0], [1, 0.5]))
     assert fingerprint(plain, recipe, "mm") != fingerprint(along_x, recipe, "mm")
+    assert fingerprint(plain, recipe, "mm") != fingerprint(plain, moved, "mm")
 
 
 @pytest.mark.parametrize("contents", ["hdf5", "text"])
@@ -1608,3 +1726,18 @@ def test_a_start_parameter_alone_warns_of_the_models_own_period(shared, caplog):
 
     assert warned(start_parameter="on_at")
     assert not warned(start_parameter="on_at", period_parameter="every")
+
+
+@pytest.mark.parametrize("model", [(TOR_ORD, "v"), (TEN_TUSSCHER, "V")], ids=["tor_ord", "tt"])
+def test_prescribed_refuses_a_period_no_longer_than_the_pulse(shared, model):
+    """The cells' own stimulus would never go off."""
+    ode_file, v_name = model
+    cell = {"ode_file": str(ode_file), "v_name": v_name}
+    for period in ("0.5 ms", "1 ms"):  # both models' pulses last 1 ms
+        with pytest.raises(ConfigError, match=r"activation\.period.*longer than.*= 1 ms"):
+            build_simulation(prescribed(shared, lambda x: 0 * x[0], period=period, cell=cell))
+    # in the regions the tissue has: the right half is mid
+    duration = "i_Stim_PulseDuration" if ode_file == TOR_ORD else "stim_duration"
+    cell |= {"layers": LAYERS, "regions": {"mid": {"parameters": {duration: 9.0}}}}
+    with pytest.raises(ConfigError, match=r"activation\.period.*longer than.*= 9 ms"):
+        build_simulation(prescribed(shared, lambda x: 0 * x[0], period="5 ms", cell=cell))

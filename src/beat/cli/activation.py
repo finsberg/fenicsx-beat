@@ -1,14 +1,14 @@
-"""Where and when the sources of ``activation.toml`` start, and the activation times computed
+"""Where and when the sources of ``[activation]`` start, and the activation times computed
 from them.
 
 The first part gives the cells of a box, a point or a marker, the random endocardial points and
 the times of a field. The second computes activation times: :func:`eikonal_times` at every vertex,
-and :func:`durrer_activation` on the endocardium. The third keeps them in ``activation.h5``, beside
-the recipe: :func:`ensure_prepared` computes them again when the recipe, the geometry or the method
-changed, and :func:`read_prepared` reads them on any number of ranks. The last finds the cell
-model's own stimulus, and :func:`prescribed_parameters` sets it to fire at given times. Everything
-here is collective but :func:`fingerprint`, :func:`needs_preparing`, :func:`prepared_path`,
-:func:`cell_stimulus` and :func:`warn_of_cell_stimulus`.
+and :func:`durrer_activation` on the endocardium. The third keeps them in a file, that of
+:func:`prepared_path`: :func:`ensure_prepared` computes them again when the sources, the geometry
+or the method changed, and :func:`read_prepared` reads them on any number of ranks. The last finds
+the cell model's own stimulus, and :func:`prescribed_parameters` sets it to fire at given times.
+Everything here is collective but :func:`fingerprint`, :func:`needs_preparing`,
+:func:`prepared_path`, :func:`cell_stimulus` and :func:`warn_of_cell_stimulus`.
 """
 
 import gc
@@ -37,7 +37,22 @@ from ..eikonal import EikonalSolver
 from ..eikonal import Source as EikonalSource
 from ..units import ureg
 from .cellmodel import CellModel
-from .config import GENERATED_GEOMETRY_TYPES, CellConfig, Config, ConfigError, ms
+from .config import (
+    GENERATED_GEOMETRY_TYPES,
+    AnteriorPoint,
+    BoxSource,
+    CellConfig,
+    Config,
+    ConfigError,
+    DurrerSource,
+    EikonalVelocity,
+    FieldSource,
+    MarkerSource,
+    PointSource,
+    RandomEndocardialSource,
+    Source,
+    ms,
+)
 from .fields import lookup_field, p1_values
 from .geometry import (
     CLIGeometry,
@@ -49,20 +64,7 @@ from .geometry import (
     mesh_unit,
 )
 from .overrides import file_hash
-from .sources import (
-    AnteriorPoint,
-    BoxSource,
-    DurrerSource,
-    EikonalVelocity,
-    FieldSource,
-    MarkerSource,
-    PointSource,
-    RandomEndocardialSource,
-    Recipe,
-    Source,
-    naming,
-    source_name,
-)
+from .sources import Recipe, naming, source_name
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,8 @@ ACTIVATION_TIME = "activation_time"
 PREPARED_ATTRIBUTE = "beat_activation"
 #: The version of that attribute and of how the times are computed. It is part of the fingerprint
 PREPARED_FORMAT = 1
+#: The folder (under the output folder) of the times of sources that are written in the config
+PREPARED_FOLDER = "activation"
 #: Round-off (ms) allowed in the comparisons of times
 _TIME_TOL = 1e-9
 
@@ -102,12 +106,17 @@ def refuse_early(times: npt.ArrayLike, what: str | None, comm: MPI.Intracomm) ->
     )
 
 
+def _corners(mesh: dolfinx.mesh.Mesh) -> tuple[np.ndarray, np.ndarray]:
+    """The smallest and the largest coordinates of the mesh, over all ranks."""
+    x = mesh.geometry.x[:, : mesh.geometry.dim]
+    low = np.min(mesh.comm.allgather(x.min(axis=0, initial=np.inf)), axis=0)
+    high = np.max(mesh.comm.allgather(x.max(axis=0, initial=-np.inf)), axis=0)
+    return low, high
+
+
 def _mesh_extent(mesh: dolfinx.mesh.Mesh, unit: str) -> str:
     """Where the mesh is, for the error of a source that misses it."""
-    x = mesh.geometry.x[:, : mesh.geometry.dim]
-    lo = np.min(mesh.comm.allgather(x.min(axis=0, initial=np.inf)), axis=0)
-    hi = np.max(mesh.comm.allgather(x.max(axis=0, initial=-np.inf)), axis=0)
-    corners = " to ".join(str([float(f"{a:.6g}") for a in corner]) for corner in (lo, hi))
+    corners = " to ".join(str([float(f"{a:.6g}") for a in corner]) for corner in _corners(mesh))
     return f"the coordinates are in the mesh unit, {unit}, and the mesh extends from {corners}"
 
 
@@ -217,12 +226,20 @@ def random_points(source: RandomEndocardialSource, geo: CLIGeometry) -> RandomPo
     """The midpoints of ``num_points`` random facets on the source's markers, with their delays.
 
     Picked on rank 0 from the seed, so every rank has the same. Another number of ranks lists
-    the facets in another order, and so gives other points for the same seed.
+    the facets in another order, and so gives other points for the same seed. Warns if ``tol``
+    makes every point select the whole mesh.
     """
     mesh = geo.mesh
     fdim = mesh.topology.dim - 1
     if geo.ffun is None:
         raise ConfigError("random endocardial points need facet markers")
+    low, high = _corners(mesh)
+    if np.all(high - low <= source.tol):
+        logger.warning(
+            "The random_endocardial source activates the whole mesh at once: its tol, "
+            f"{source.tol:g}, is not smaller than the mesh, {np.max(high - low):.3g} across. "
+            "tol is a number in the mesh's unit",
+        )
     markers = source.markers or default_endo_markers(geo)
     facets = np.concatenate([geo.ffun.find(get_marker(geo, m)[0]) for m in markers])
     facets = facets[facets < mesh.topology.index_map(fdim).size_local].astype(np.int32)
@@ -414,11 +431,28 @@ def _facet_dofs(V: dolfinx.fem.FunctionSpace, facets: np.ndarray) -> np.ndarray:
     return _vertex_to_dof(V)[np.array([f_to_v.links(f) for f in facets])]
 
 
+def _delays_of_cells(points: RandomPoints, tol: float, geo: CLIGeometry) -> np.ndarray:
+    """The delay (ms) of each of this rank's cells: the smallest of the points that its midpoint is
+    within ``tol`` of along every axis, and inf without one. They are the cells that
+    :func:`beat.stimulation.generate_random_activation` stimulates."""
+    mesh = geo.mesh
+    tdim = mesh.topology.dim
+    owned = np.arange(mesh.topology.index_map(tdim).size_local, dtype=np.int32)
+    midpoints = dolfinx.mesh.compute_midpoints(mesh, tdim, owned)
+    delays = np.full(len(owned), np.inf)
+    # one point at a time: all the pairs at once would not fit in memory where tol is large
+    for x, delay in zip(points.points, points.delays_ms):
+        near = np.all(np.abs(midpoints - x) <= tol, axis=1)
+        delays[near] = np.minimum(delays[near], delay)
+    return delays
+
+
 def seed_times(source: Source, conf: Config, geo: CLIGeometry, unit: str) -> dolfinx.fem.Function:
     """Where and when an eikonal solve starts from ``source``: P1, in ms with the source's
     ``time``, and inf at the vertices that are not the source's.
 
-    They are the vertices of the cells or facets the source selects, and for ``durrer`` those of
+    They are the vertices of the cells or facets the source selects (for ``random_endocardial``
+    the cells within ``tol`` of a point, and the point's own facet), and for ``durrer`` those of
     the endocardium below ``max_height``. A vertex of several random points takes the smallest
     delay. ``unit`` is the mesh's.
     """
@@ -432,9 +466,18 @@ def seed_times(source: Source, conf: Config, geo: CLIGeometry, unit: str) -> dol
     if isinstance(source, RandomEndocardialSource):
         chosen = random_points(source, geo)
         mine = np.flatnonzero(chosen.facets >= 0)
-        dofs = _facet_dofs(V, chosen.facets[mine])
-        delays = np.repeat(chosen.delays_ms[mine], dofs.shape[1])
-        return _seeds(V, dofs.ravel(), time + delays)
+        facet_dofs = _facet_dofs(V, chosen.facets[mine])
+        cell_delays = _delays_of_cells(chosen, source.tol, geo)
+        cells = np.flatnonzero(np.isfinite(cell_delays))
+        cell_dofs = V.dofmap.list[cells]
+        dofs = np.concatenate([facet_dofs.ravel(), cell_dofs.ravel()])
+        delays = np.concatenate(
+            [
+                np.repeat(chosen.delays_ms[mine], facet_dofs.shape[1]),
+                np.repeat(cell_delays[cells], cell_dofs.shape[1]),
+            ],
+        )
+        return _seeds(V, dofs, time + delays)
     if isinstance(source, MarkerSource):
         tags, value = marker_tags(source.marker, geo)
         if tags.dim < geo.mesh.topology.dim:
@@ -552,11 +595,17 @@ def endocardial_name(i: int) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Prepared:
-    """An ``activation.h5`` that :func:`ensure_prepared` found or made up to date."""
+    """A file of activation times that :func:`ensure_prepared` found or made up to date."""
 
     path: Path
     #: The :func:`fingerprint` of the config it holds the times of
     fingerprint: str
+    #: The sha256 of the times as the file holds them. Only the number of ranks they were computed
+    #: on gives the same again: another picks other ``random_endocardial`` points, and orders and
+    #: rounds the times differently
+    times: str
+    #: That number
+    ranks: int
 
 
 def needs_preparing(conf: Config, recipe: Recipe | None) -> bool:
@@ -569,16 +618,21 @@ def needs_preparing(conf: Config, recipe: Recipe | None) -> bool:
     return any(isinstance(source, DurrerSource) for source in recipe.source)
 
 
-def prepared_path(conf: Config) -> Path:
-    """The file the times are kept in: beside the recipe, with its name (``activation.h5``)."""
-    assert conf.activation is not None and conf.activation.file is not None
-    return conf.activation.file.with_suffix(".h5")
+def prepared_path(conf: Config, fingerprint: str) -> Path:
+    """The file the times with this :func:`fingerprint` are kept in: beside ``activation.file``,
+    with its name (``activation.h5``), or in the output folder for sources written in the config,
+    ``activation/<hash16>.h5``. The hash in the name keeps the runs of a sweep over the sources
+    apart, as for the calibrated conductivities. ``--overwrite`` leaves that folder alone."""
+    assert conf.activation is not None
+    if conf.activation.file is not None:
+        return conf.activation.file.with_suffix(".h5")
+    return conf.output.folder / PREPARED_FOLDER / f"{fingerprint[:16]}.h5"
 
 
 def _geometry_sha256(conf: Config) -> str:
-    """The sha256 of the mesh, its tags and fibres: of the geometry file, with the metadata an
-    older one keeps beside it, or of the ``[geometry]`` table of a mesh made in memory. The same
-    on any number of ranks."""
+    """The sha256 of the mesh and its tags: of the geometry file (with the fibres in it), with the
+    metadata an older one keeps beside it, or of the ``[geometry]`` table of a mesh made in memory,
+    without its fibres. The same on any number of ranks."""
     from cardiac_geometries.geometry import find_geometry_file
 
     geometry = conf.geometry
@@ -589,7 +643,7 @@ def _geometry_sha256(conf: Config) -> str:
     elif geometry.type in GENERATED_GEOMETRY_TYPES:
         path = find_geometry_file(cache_folder(geometry))
     else:
-        table = geometry.model_dump(mode="json", exclude={"folder", "unit"})
+        table = geometry.model_dump(mode="json", exclude={"folder", "unit", "fibers"})
         return hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()
     if path is None:
         raise ConfigError(f"[geometry] type = {geometry.type!r}: its geometry file does not exist")
@@ -609,28 +663,27 @@ def fingerprint(
     geo_unit: str,
     geometry: str | None = None,
 ) -> str:
-    """The sha256 of everything the prepared times depend on: the method, what the recipe says
-    (its ``[eikonal]`` only under that method), the geometry with its unit and the fibres in use,
-    and the files of the fields the sources name. Read on this rank alone. ``geometry`` is
-    :func:`_geometry_sha256` of ``conf``, if the caller has it already."""
+    """The sha256 of everything :func:`_compute` reads: the method, the geometry with its unit,
+    and under eikonal all of the recipe and the fibres in use, under stimulus the ``durrer``
+    sources with their places in the recipe. A ``field`` source is in neither: its times are not
+    prepared. Read on this rank alone. ``geometry`` is :func:`_geometry_sha256` of ``conf``, if
+    the caller has it already."""
     assert conf.activation is not None
-    method = conf.activation.method
-    names = {source.field for source in recipe.source if isinstance(source, FieldSource)}
-    fields = {
-        name: conf.fields[name].model_dump(mode="json", exclude={"file", "description"})
-        | {"file": file_hash(conf.fields[name].file)}
-        for name in names & set(conf.fields)
-    }
-    exclude = None if method == "eikonal" else {"eikonal"}
-    data = {
+    data: dict[str, Any] = {
         "format": PREPARED_FORMAT,
-        "method": method,
-        "recipe": recipe.model_dump(mode="json", exclude=exclude),
+        "method": conf.activation.method,
         "geometry": geometry or _geometry_sha256(conf),
-        "fibers": conf.geometry.fibers.model_dump(mode="json"),
         "unit": str(ureg.Unit(geo_unit)),
-        "fields": fields,
     }
+    if conf.activation.method == "eikonal":
+        data["recipe"] = recipe.model_dump(mode="json")
+        data["fibers"] = conf.geometry.fibers.model_dump(mode="json")
+    else:
+        data["durrer"] = {
+            str(i): source.model_dump(mode="json")
+            for i, source in enumerate(recipe.source)
+            if isinstance(source, DurrerSource)
+        }
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
@@ -644,8 +697,8 @@ def _recorded(path: Path) -> dict[str, Any] | None:
             return dict(json.loads(f.attrs[PREPARED_ATTRIBUTE]))
     except (OSError, KeyError, TypeError, ValueError) as e:
         raise ConfigError(
-            f"{path} is not a file that beat prepared, and beat does not overwrite it: rename it, "
-            "or activation.file, which gives the prepared file its name",
+            f"{path} is not a file that beat prepared, and beat does not overwrite it: move it, or "
+            "rename the activation.file that gives the prepared file its name",
         ) from e
 
 
@@ -682,16 +735,33 @@ def _compute(
     return functions
 
 
+def _values_sha256(file: h5py.File) -> str:
+    """The sha256 of every dataset of ``file``, by name."""
+    found: dict[str, bytes] = {}
+
+    def visit(name: str, item: Any) -> None:
+        if isinstance(item, h5py.Dataset):
+            found[name] = np.asarray(item).tobytes()
+
+    file.visititems(visit)
+    digest = hashlib.sha256()
+    for name in sorted(found):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(found[name]).digest())
+    return digest.hexdigest()
+
+
 def _write_prepared(
     path: Path,
     functions: dict[str, dolfinx.fem.Function],
     record: dict[str, Any],
     comm: MPI.Intracomm,
-) -> None:
+) -> str:
     """Write ``functions`` and the ``record`` into a temporary file, which then replaces ``path``:
-    a write that fails leaves ``path`` as it was."""
+    a write that fails leaves ``path`` as it was. Returns ``Prepared.times``, which is added to
+    the record."""
     name = f".{path.stem}-{os.getpid()}-{uuid.uuid4().hex[:8]}.h5"
     tmp = path.with_name(comm.bcast(name, root=0))
+    _broadcast(comm, lambda: path.parent.mkdir(parents=True, exist_ok=True))
     # Made here, and not by the first write, so that a folder that cannot be written to raises
     # on every rank.
     _broadcast(comm, lambda: h5py.File(tmp, "w").close())
@@ -705,12 +775,14 @@ def _write_prepared(
                 on_input_mesh=True,  # else the values are read back in another order
             )
 
-        def install() -> None:
+        def install() -> str:
             with h5py.File(tmp, "r+") as f:
-                f.attrs[PREPARED_ATTRIBUTE] = json.dumps(record)
+                times = _values_sha256(f)
+                f.attrs[PREPARED_ATTRIBUTE] = json.dumps({**record, "times": times})
             os.replace(tmp, path)
+            return times
 
-        _broadcast(comm, install)
+        return _broadcast(comm, install)
     except BaseException:
         # No collective here: the ranks may fail independently.
         if comm.rank == 0:
@@ -733,6 +805,7 @@ def ensure_prepared(
     comm: MPI.Intracomm,
     *,
     prepare: bool,
+    restart: bool = False,
 ) -> Prepared | None:
     """Compute the times ``conf`` needs into :func:`prepared_path`, unless that file is up to date;
     None if it needs none.
@@ -740,48 +813,61 @@ def ensure_prepared(
     ``geo`` must be the geometry that ``conf.geometry`` describes: whether the file is up to date
     is decided from ``conf`` alone, so another mesh (refined or deformed, say) would go unseen.
 
-    Without ``prepare`` nothing is computed, and a missing or stale file is a
-    :class:`ConfigError` that points at ``beat activation``. A file of that name which beat did not
-    prepare is always refused. The times of a ``random_endocardial`` source are those of the run
+    Without ``prepare``, and for a ``restart``, nothing is computed, and a missing or stale file is
+    a :class:`ConfigError` that points at ``beat activation``. A file of that name which beat did
+    not prepare is always refused. The times of a ``random_endocardial`` source are those of the run
     that prepared them: another number of ranks picks other points.
     """
     if not needs_preparing(conf, recipe):
         return None
-    assert recipe is not None and conf.activation is not None and conf.activation.file is not None
-    recipe_file, path, unit = conf.activation.file, prepared_path(conf), mesh_unit(conf, geo)
+    assert recipe is not None and conf.activation is not None
+    recipe_file, unit = conf.activation.file, mesh_unit(conf, geo)
 
-    def look() -> tuple[dict[str, Any], bool]:
+    def look() -> tuple[Path, dict[str, Any], Prepared | None]:
         from .. import __version__
 
         geometry = _geometry_sha256(conf)
+        expected = fingerprint(conf, recipe, unit, geometry)
         record = {
             "format": PREPARED_FORMAT,
-            "fingerprint": fingerprint(conf, recipe, unit, geometry),
+            "fingerprint": expected,
             "beat": __version__,
             "geometry": geometry,
-            "recipe": file_hash(recipe_file),
+            "ranks": comm.size,
         }
+        if recipe_file is not None:
+            record["recipe"] = file_hash(recipe_file)
+        path = prepared_path(conf, expected)
         found = _recorded(path)
-        return record, found is not None and found.get("fingerprint") == record["fingerprint"]
+        if found is None or found.get("fingerprint") != expected or "times" not in found:
+            return path, record, None
+        return path, record, Prepared(path, expected, found["times"], found["ranks"])
 
-    record, current = _broadcast(comm, look)
-    if current:
+    path, record, prepared = _broadcast(comm, look)
+    if prepared is not None:
         logger.info(f"The activation times in {path} are up to date")
-        return Prepared(path, record["fingerprint"])
+        return prepared
+    if restart:
+        raise ConfigError(
+            f"Cannot restart: the activation times in {path} are missing or out of date. Put the "
+            "original file back, or start the run again. `beat activation` computes them again, "
+            "which gives the same times only on the number of ranks they were first computed on "
+            "(activation_times in restart.json)",
+        )
     if not prepare:
         raise ConfigError(
-            f"The activation times in {path} are missing or out of date with the recipe, the "
+            f"The activation times in {path} are missing or out of date with the sources, the "
             "geometry or activation.method; this command computes none: run `beat activation`",
         )
-    logger.info(f"Computing the activation times of {recipe_file}")
+    logger.info(f"Computing the activation times of {recipe_file or '[activation]'}")
     functions = _compute(conf, recipe, geo, unit)
-    _write_prepared(path, functions, record, comm)
+    times = _write_prepared(path, functions, record, comm)
     first, last = _finite_range(functions, comm)
     logger.info(f"Wrote the activation times to {path}: from {first:.6g} ms to {last:.6g} ms")
     del functions
     gc.collect()  # collective destructors must fire together on every rank
     comm.barrier()
-    return Prepared(path, record["fingerprint"])
+    return Prepared(path, record["fingerprint"], times, comm.size)
 
 
 def _refuse_replaced(prepared: Prepared, comm: MPI.Intracomm) -> None:
@@ -789,7 +875,8 @@ def _refuse_replaced(prepared: Prepared, comm: MPI.Intracomm) -> None:
 
     def check() -> None:
         found = _recorded(prepared.path)
-        if found is None or found.get("fingerprint") != prepared.fingerprint:
+        # `times` too: the same config prepared on another number of ranks may give others
+        if found is None or found.get("times") != prepared.times:
             raise ConfigError(
                 f"{prepared.path} was replaced while this run was being set up. Probably another "
                 "config names the same recipe (activation.file) and prepared its own times: give "
@@ -977,7 +1064,8 @@ def prescribed_parameters(
     By name: the stimulus's start (ms), one value per dof of the P1 space, ghosts included, and
     its period, :data:`NEVER_AGAIN` without ``activation.period``. Refused if a node would not
     fire: one without a finite time or with one before t = 0, one in a region whose stimulus is
-    off, or one whose stimulus the end of the period would cut, if the model's stimulus wraps.
+    off, or one whose stimulus the end of the period would cut, if the model's stimulus wraps; or
+    if its stimulus would never go off, because it lasts for the whole ``activation.period``.
     ``markers`` holds each node's region; without it every region of ``cell`` counts as having
     nodes.
     """
@@ -1024,10 +1112,18 @@ def prescribed_parameters(
     fires = ms(activation.start) + times.x.array.real
     with naming("activation.times"):
         refuse_early(fires[: V.dofmap.index_map.size_local], "nodes", comm)
-    if activation.period is not None and known is not None and start == known.start and known.wraps:
-        latest = ms(activation.period) - _stimulus_durations(cell, known, markers, len(fires))
+    if activation.period is not None and known is not None and start == known.start:
+        durations = _stimulus_durations(cell, known, markers, len(fires))
+        owned = durations[: V.dofmap.index_map.size_local]
+        longest = comm.allreduce(float(owned.max(initial=0.0)), op=MPI.MAX)
+        if ms(activation.period) <= longest:
+            raise ConfigError(
+                f"activation.period ({activation.period}) must be longer than the cell model's own "
+                f"stimulus ({known.duration} = {longest:.6g} ms), which would never go off",
+            )
+        latest = ms(activation.period) - durations
         cut = fires > latest + _TIME_TOL
-        late = _count_nodes(cut, V, comm)
+        late = _count_nodes(cut, V, comm) if known.wraps else 0
         if late:
             last = comm.allreduce(float(latest[cut].min(initial=np.inf)), op=MPI.MIN)
             raise ConfigError(

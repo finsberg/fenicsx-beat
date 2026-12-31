@@ -1,4 +1,4 @@
-"""PDE stimuli from the sources of ``activation.toml`` (``[activation] method = "stimulus"``).
+"""PDE stimuli from the sources of ``[activation]`` (``method = "stimulus"``).
 
 There are three kinds of source. A ``volume`` of tissue (box, point, random_endocardial, a marker
 on cells) and a ``surface`` (a marker on facets) take a current through the tissue; a ``membrane``
@@ -38,21 +38,20 @@ from .activation import (
     refuse_early,
     source_cells,
 )
-from .config import Config, ConfigError, ms
-from .geometry import CLIGeometry, get_marker
-from .sources import (
-    MEMBRANE_SOURCES,
+from .config import (
     BoxSource,
+    Config,
+    ConfigError,
     DurrerSource,
     FieldSource,
     MarkerSource,
     PointSource,
     RandomEndocardialSource,
-    Recipe,
     Source,
-    naming,
-    source_name,
+    ms,
 )
+from .geometry import CLIGeometry, get_marker
+from .sources import MEMBRANE_SOURCES, Recipe, naming, source_name
 
 logger = logging.getLogger(__name__)
 
@@ -212,7 +211,7 @@ def build_stimuli(
     """The stimuli of the ``recipe``'s sources, for every beat that starts before ``t_end_ms``.
 
     None without ``[activation]`` or with another method than ``"stimulus"``. ``unit`` is the
-    mesh's, and ``prepared`` the ``activation.h5`` with the times of the ``durrer`` sources. The
+    mesh's, and ``prepared`` the file with the times of the ``durrer`` sources. The
     recipe must have passed :func:`beat.cli.sources.check_recipe`.
     """
     out = StimulusSet()

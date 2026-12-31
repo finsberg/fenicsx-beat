@@ -26,10 +26,15 @@ v_name = "V"
 parameters = { stim_amplitude = 0.0 }   # PDE stimulus only, as in the demo
 
 [activation]
-file = "activation.toml"    # where: a box in the corner
 method = "stimulus"         # a current in the PDE
 amplitude = "50000 uA/cm**3"
 duration = "2 ms"
+
+# The box is larger than the demo's, so that it still covers a whole element when coarsened.
+[[activation.source]]
+type = "box"
+min = [0.0, 0.0]
+max = [0.3, 0.3]             # slightly larger than the demo's S1_subdomain (x <= 0.2, y <= 0.2)
 
 [solver]
 dt = "0.05 ms"

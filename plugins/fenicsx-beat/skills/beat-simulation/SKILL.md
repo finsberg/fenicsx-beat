@@ -45,7 +45,7 @@ beat version   # only if the CLI route is likely; needs the `cli` extra
   the number: `python -c "import beat, inspect; print(inspect.signature(beat.SplittingSolver))"` must
   show `splitting` and `merge_half_steps`. The PDE's iterative default (CG + BoomerAMG) is beat 0.17
   or later: `beat.MonodomainModel.default_parameters()["petsc_options"]["ksp_type"]` is `"cg"`
-  there and `"preonly"` (LU) before. `[activation]` and `activation.toml` in the CLI (and with them
+  there and `"preonly"` (LU) before. `[activation]` in the CLI (and with it
   the Durrer sequence, reaction-eikonal and prescribed activation times) came after beat 0.17:
   `python -c "import beat.cli.sources"` fails before, and the stimuli are tables of the config
   there. If the installed beat is older, say so: recommend
@@ -112,37 +112,34 @@ interface, dt, mesh size, end time, ranks) and get an explicit yes before buildi
 
 ```bash
 beat init --template <closest> config.toml   # templates listed in problems.md
-# edit config.toml, and activation.toml beside it, for the agreed setup
+# edit config.toml for the agreed setup
 beat validate-config config.toml             # prints the resolved config; fix every error
 ```
 
-`[activation]` in the config says how the tissue is activated, and `activation.toml` where and when
-(`--set` does not reach that file). The same recipe serves a PDE stimulus and reaction-eikonal:
+`[activation]` in the config says how the tissue is activated, and its sources where and when. The
+same sources serve a PDE stimulus and reaction-eikonal:
 
 ```toml
-# config.toml
 [activation]
-file = "activation.toml"
 method = "stimulus"                # or "eikonal" (reaction-eikonal); "prescribed" takes a field of times
 amplitude = "50000 uA/cm**3"       # per volume (box, point, random_endocardial, a cell marker);
                                    # "uA/cm**2" for a facet marker; durrer and field have a default
 duration = "2 ms"
 # period = "800 ms"                # to activate again every beat
 
-# activation.toml
-[[source]]                         # one table per source, each with its own `time` (S1-S2: two sources)
+[[activation.source]]              # one table per source, each with its own `time` (S1-S2: two sources)
 type = "box"                       # or point, marker, random_endocardial, durrer, field
 min = [0.0, 0.0, 0.0]
 max = [1.5, 1.5, 1.5]
 
-[eikonal]                          # only read by method = "eikonal"
+[activation.eikonal]               # only read by method = "eikonal"
 velocity = { fibre = "0.6 mm/ms", sheet = "0.3 mm/ms" }
 ```
 
 The CLI guide's section "Activation" (https://finsberg.github.io/fenicsx-beat/docs/cli.html) has each
 source, the amplitude's unit and the limits. `beat activation config.toml` computes the times that
-reaction-eikonal and a `durrer` source need into `activation.h5`; `beat run` does it too when they are
-missing or stale.
+reaction-eikonal and a `durrer` source need into the output folder; `beat run` does it too when they
+are missing. Several configs can share their sources in a file that `activation.file` names.
 
 Show the user the resolved values that matter (geometry, `cell.scheme`, `solver.dt`,
 `solver.end_time`, `[activation]`, `output.save_every`). Config keys and allowed values: the comments in

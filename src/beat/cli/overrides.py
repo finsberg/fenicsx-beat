@@ -258,6 +258,8 @@ def dump_config(conf: Config, path: Path) -> None:
         warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
         dumped = conf.model_dump(mode="python", exclude_none=True)
     _drop_unset(dumped, "", "fields")  # no empty [fields] table
+    if "activation" in dumped:
+        _drop_unset(dumped, "activation", "source")
     data = _toml_safe(dumped)
     Path(path).write_text(toml.dumps(data))
 
@@ -341,16 +343,15 @@ def _activation_physics(
     dumped: dict[str, Any],
     recipe: "Recipe | None",
 ) -> dict[str, Any]:
-    """The `[activation]` entries that are physics: the keys its method reads and, in place of
-    the recipe's path, what it says. Its `[eikonal]` only if there is something to solve: not
+    """The `[activation]` entries that are physics: the keys its method reads and what the
+    recipe says, wherever it is written. Its `[eikonal]` only if there is something to solve: not
     under another method, nor for a `field` source, which gives the times itself."""
-    from .sources import load_recipe  # it imports this module
+    from .sources import read_recipe  # it imports this module
 
     keys = ("method", "start", "period", *_ACTIVATION_KEYS[activation.method])
     physics = {key: dumped[key] for key in keys}
     if activation.method != "prescribed":
-        assert activation.file is not None  # ActivationConfig requires it
-        recipe = recipe or load_recipe(activation.file)
+        recipe = recipe or read_recipe(activation)
         solved = activation.method == "eikonal" and [s.type for s in recipe.source] != ["field"]
         exclude = None if solved else {"eikonal"}
         physics["recipe"] = recipe.model_dump(mode="json", exclude=exclude)
@@ -366,8 +367,8 @@ def physics_hash(conf: Config, recipe: "Recipe | None" = None) -> str:
     geometry.folder is kept only for geometry.type == "folder", where it *is* the mesh being
     simulated; for every other (generated) geometry type it's just a cache location, so it's
     dropped like any other non-physics path.
-    activation.file's path is replaced by the recipe's contents (see _activation_physics):
-    ``recipe``, if the caller has loaded it, else what the file holds now.
+    The sources hash the same in the config as in activation.file, whose path is no physics (see
+    _activation_physics): ``recipe``, if the caller has loaded it, else what they are now.
     """
     data = conf.model_dump(
         mode="json",

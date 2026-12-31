@@ -46,10 +46,13 @@ parameters = { celltype = 0 }
 parameters = { celltype = 1 }
 
 [activation]
-file = "activation.toml"   # where: the endocardium
 method = "stimulus"        # a current in the PDE
 amplitude = "2000 uA/cm**2"   # per area: the source is a surface
 duration = "1 ms"
+
+[[activation.source]]
+type = "marker"
+marker = "ENDO"
 
 [solver]
 dt = "0.05 ms"

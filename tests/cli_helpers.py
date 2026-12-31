@@ -1,6 +1,9 @@
 """Shared fixtures/data for the CLI tests."""
 
+from pathlib import Path
 from typing import Any, Sequence
+
+from mpi4py import MPI
 
 import numpy as np
 import toml
@@ -92,3 +95,15 @@ def in_input_order(function) -> np.ndarray:
     cells = np.concatenate(mesh.comm.allgather(mesh.topology.original_cell_index[:num_cells]))
     values = np.concatenate(mesh.comm.allgather(values))
     return values[np.argsort(cells, kind="stable")].ravel()
+
+
+def put_sources_in_config(cfg: Path) -> None:
+    """Move the sources of the ``activation.toml`` beside ``cfg`` into it (on rank 0)."""
+    if MPI.COMM_WORLD.rank == 0:
+        recipe = cfg.with_name("activation.toml")
+        data = toml.loads(cfg.read_text())
+        del data["activation"]["file"]
+        data["activation"] |= toml.loads(recipe.read_text())
+        cfg.write_text(toml.dumps(data))
+        recipe.unlink()
+    MPI.COMM_WORLD.barrier()

@@ -35,12 +35,18 @@ v_name = "V"
 parameters = { stim_amplitude = 0.0 }   # PDE stimulus only, as in the demo
 
 [activation]
-file = "activation.toml"    # where: the left end of the cable
 method = "stimulus"         # a current in the PDE
 amplitude = "50000 uA/cm**3"
 duration = "2 ms"           # demo's stim_duration = 2.0
 start = "10 ms"             # demo's start = 10.0
 period = "100 ms"           # demo's (rapid) stim_period = 100.0
+
+# The box is wider than the demo's 2*dx, so that it still covers at least one whole element when
+# the mesh is coarsened (e.g. in the CI shrink test).
+[[activation.source]]
+type = "box"
+min = [0.0]
+max = [0.9]                 # a left-end region, wider than the demo's 2*dx subdomain
 
 [solver]
 dt = "0.01 ms"

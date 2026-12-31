@@ -122,9 +122,15 @@ def setup_parser() -> argparse.ArgumentParser:
 
     activation = add_parser(
         "activation",
-        help="Compute the activation times the config needs into activation.h5",
+        help="Compute the activation times the config needs into the output folder",
     )
     _add_config_args(activation)
+    activation.add_argument(
+        "--output-folder",
+        type=Path,
+        default=None,
+        help="As for `beat run`: the times of sources written in the config are kept there",
+    )
 
     run = add_parser("run", help="Run a simulation")
     _add_config_args(run)
@@ -133,8 +139,8 @@ def setup_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--no-prepare",
         action="store_true",
-        help="Do not build a geometry file from its recipe, nor activation.h5: refuse a missing "
-        "or stale one (`beat geometry` and `beat activation` build them)",
+        help="Do not build a geometry file from its recipe, nor the activation times: refuse a "
+        "missing or stale one (`beat geometry` and `beat activation` build them)",
     )
     run.add_argument(
         "--output-folder",
@@ -303,8 +309,7 @@ def _check_paths_exist(conf: "Config") -> None:
             )
     activation = conf.activation
     if activation is not None and activation.method != "prescribed":
-        assert activation.file is not None  # ActivationConfig requires it
-        if not activation.file.is_file():
+        if activation.file is not None and not activation.file.is_file():
             raise ConfigError(f"activation.file {activation.file} does not exist")
     for name, field in conf.fields.items():
         if not field.file.is_file():

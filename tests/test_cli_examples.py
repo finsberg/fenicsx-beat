@@ -10,7 +10,7 @@ import pytest
 from beat.cli import TEMPLATES_DIR, _available_templates, main
 from beat.cli.overrides import load_config
 from beat.cli.runner import run
-from beat.cli.sources import check_recipe, load_recipe
+from beat.cli.sources import config_recipe
 
 # Irksome must be imported before any UFL form is built in this process (see
 # beat.cli.solvers.check_backends_available's docstring); a module-level import (as
@@ -45,6 +45,7 @@ SHRINK = {
         # while still being much coarser than the template's default (2.0).
         "geometry.char_length_max=8.0",
         "geometry.char_length_min=8.0",
+        "activation.source.0.num_points=10",
     ],
     "irksome_model_gotranx": ["geometry.dx=0.25"],
     "external_operator_gotranx": ["geometry.dx=0.25"],
@@ -67,21 +68,20 @@ def test_all_demo_templates_exist():
 
 @pytest.mark.parametrize("name", sorted(SHRINK))
 def test_templates_use_activation(name, tmp_path):
-    """`beat init` copies each template's activation recipe, which goes with its config. In `pvc`
-    the cells' own stimulus paces the tissue."""
+    """Each template's sources are in its config and go with it. In `pvc` the cells' own stimulus
+    paces the tissue."""
     tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
     config = tmp_path / "config.toml"
     assert main(["init", str(config), "--template", name]) == 0  # collective, as `main` is
     MPI.COMM_WORLD.barrier()
     conf = load_config(config, environ={})
-    recipe = tmp_path / "activation.toml"
+    assert not (tmp_path / "activation.toml").exists()
     if name == "pvc":
         assert conf.activation is None
-        assert not recipe.exists()
         return
-    assert conf.activation is not None
-    assert conf.activation.file == recipe.resolve()
-    check_recipe(conf, load_recipe(recipe))
+    assert conf.activation is not None and conf.activation.file is None
+    recipe = config_recipe(conf)
+    assert recipe is not None and len(recipe.source) == 1
 
 
 @pytest.mark.parametrize("name", sorted(SHRINK))
@@ -95,11 +95,6 @@ def test_template_runs(name, tmp_path):
     tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
     if MPI.COMM_WORLD.rank == 0:
         shutil.copytree(TEMPLATES_DIR / name, tmp_path / name)
-        if name == "ukb_atlas":  # --set does not reach the recipe
-            recipe = tmp_path / name / "activation.toml"
-            text = recipe.read_text()
-            assert "num_points = 900" in text
-            recipe.write_text(text.replace("num_points = 900", "num_points = 10"))
     MPI.COMM_WORLD.barrier()
     sets = [*SHRINK[name], 'output.save_every="0.1 ms"', *_short_run(tmp_path / name)]
     conf = load_config(tmp_path / name / "config.toml", sets=sets, environ={})

@@ -183,8 +183,8 @@ phi_e = record()["P_E"]
 | `PerformanceMonitor` | timings and Krylov statistics, with a summary | `BaseMonitor` | [c_backend](../demos/c_backend.py) |
 | `NumbaWarning`, `PlottingWarning` | warnings from `beat.single_cell` (single-cell pacing to steady state) | `UserWarning` | — |
 
-The `beat` command-line interface (`beat.cli`) builds these same objects from a TOML file, and the
-activation from a second one, `activation.toml`: `Stimulus` objects for the PDE, or activation times for
+The `beat` command-line interface (`beat.cli`) builds these same objects from a TOML file. Its
+`[activation]` gives `Stimulus` objects for the PDE, or activation times for
 `FootCurrentODESolver` (`beat activation` computes these, and those of `EndocardialActivation`, ahead
 of a run). See [the CLI guide](cli.md).
 

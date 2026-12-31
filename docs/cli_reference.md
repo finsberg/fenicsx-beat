@@ -272,8 +272,10 @@ between them.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `file` | path (optional) | – | The activation recipe (`activation.toml`: `[[source]]`, `[eikonal]`), relative to the config's folder. Required by stimulus and eikonal |
-| `method` | 'stimulus' \| 'eikonal' \| 'prescribed' | **required** | stimulus = a current in the PDE from the recipe's sources; eikonal = a foot current in the cells at the times of an eikonal solve from them; prescribed = the cell model's own stimulus, at the times of the field `times` |
+| `file` | path (optional) | – | A recipe with the sources (`[[source]]`, `[eikonal]`) in a file of its own, relative to the config's folder, for configs that share them. Not with `source` or `eikonal` |
+| `source` | list[BoxSource \| PointSource \| MarkerSource \| RandomEndocardialSource \| DurrerSource \| FieldSource] | `[]` | The `[[activation.source]]` tables: where and when the tissue is activated. stimulus and eikonal need at least one, or `file` |
+| `eikonal` | EikonalConfig (optional) | – | eikonal: the velocities. Required unless the only source is a `field` |
+| `method` | 'stimulus' \| 'eikonal' \| 'prescribed' | **required** | stimulus = a current in the PDE from the sources; eikonal = a foot current in the cells at the times of an eikonal solve from them; prescribed = the cell model's own stimulus, at the times of the field `times` |
 | `start` | Quantity | `'0 ms'` | When the first beat starts; added to every source's and field's time |
 | `period` | Quantity (optional) | – | If set, activate again every period |
 | `amplitude` | str (optional) | – | stimulus: current density of every source. uA/cm**3 for box, point, random_endocardial and a marker on cells, uA/cm**2 for a marker on facets (required, for any mesh dimension); durrer and field sources take uA/cm**2 of membrane, 40 by default, or uA/cm**3 |
@@ -294,6 +296,109 @@ action potential at each node's activation time. Read by `method = "eikonal"`.
 | `tau_F` | Quantity | `'0.25 ms'` | Time constant |
 | `V_th` | float | `-30.0` | The foot stops at this potential (mV) |
 | `duration` | Quantity | `'5 ms'` | Longest time the foot is on |
+
+## `[[activation.source]]`
+
+### BoxSource (`box`)
+
+The cells wholly inside a box.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'box' | `'box'` |  |
+| `min` | list[float] | **required** | Lower corner, in the mesh unit |
+| `max` | list[float] | **required** | Upper corner, in the mesh unit |
+
+### PointSource (`point`)
+
+The cells whose midpoint is within `radius` of a point, and always the nearest cell.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'point' | `'point'` |  |
+| `point` | list[float] | **required** | Position, in the mesh unit |
+| `radius` | Quantity | `'0 mm'` | Radius around the point; 0 is one cell |
+
+### MarkerSource (`marker`)
+
+The facets or the cells with a marker.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'marker' | `'marker'` |  |
+| `marker` | str | **required** | Facet or cell marker name from the geometry |
+
+### RandomEndocardialSource (`random_endocardial`)
+
+Random endocardial points, each with a random delay (a crude Purkinje network).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'random_endocardial' | `'random_endocardial'` |  |
+| `markers` | list[str] (optional) | – | Facet markers of the endocardium. Default: ["ENDO"] if present, else ["LV_ENDO", "RV_ENDO"] (UKB) if present, else ["LV", "RV"] (BiV ellipsoid) |
+| `num_points` | int | `200` |  |
+| `delay_range` | tuple[Quantity, Quantity] | `('0 ms', '4 ms')` | Range of the points' delays, added to `time`. Under eikonal a point that the wave from the others reaches first still keeps its own delay |
+| `seed` | int | `0` |  |
+| `tol` | float | `1.0` | The cells whose midpoint is within this distance of a point along every axis start with it, in the mesh unit |
+
+### DurrerSource (`durrer`)
+
+The endocardial activation of both ventricles from Durrer's early sites
+(beat.activation_sequence.EndocardialActivation).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'durrer' | `'durrer'` |  |
+| `anterior` | AnteriorRegion \| AnteriorPoint | **required** | What lies in front of the heart, such as the pulmonary valve: `{ region = ... }` or `{ point = [...] }` |
+| `velocity` | Quantity | `'2 mm/ms'` | Conduction velocity along the endocardium (a bare number is mm/ms) |
+| `max_height` | float | `0.85` | Endocardium above this height (0 at the apex, 1 at the base) is not a source |
+| `cells` | 'myocardium' \| 'all' | `'myocardium'` | 'myocardium' leaves out the endocardial facets that belong to no cell of the myocardium, only to a valve region or a bath |
+
+### AnteriorRegion
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `region` | str | **required** | Cell marker whose volume centroid is the anterior point |
+
+### AnteriorPoint
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `point` | list[float] | **required** | The anterior point, in the mesh unit |
+
+### FieldSource (`field`)
+
+Each point starts at the time a field gives.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
+| `type` | 'field' | `'field'` |  |
+| `field` | str | **required** | Name of a scalar P1 field of times (a `[fields.<name>]` table or the geometry's), in ms unless its `unit` says otherwise |
+
+## `[activation.eikonal]`
+
+### EikonalConfig
+
+Read only by `method = "eikonal"`.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `velocity` | EikonalVelocity | **required** |  |
+| `latency` | Quantity | `'0 ms'` | Added to every time the eikonal solve gives (not to a `field` source's) |
+
+### EikonalVelocity
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `fibre` | Quantity | **required** | Conduction velocity along the fibres (a bare number is mm/ms). Alone it needs isotropic fibres |
+| `sheet` | Quantity (optional) | – | Conduction velocity along the sheets |
+| `normal` | Quantity (optional) | – | Conduction velocity along the sheet normal. Default: `sheet` |
 
 ## `[solver]`
 
@@ -428,7 +533,7 @@ inside it.
 
 ### Recipe
 
-The whole file.
+The whole file that `activation.file` names: the tables of `[activation]` above.
 
 The mesh unit of the coordinates is the one a `type = "file"` geometry records, else
 `geometry.unit` of the config.
@@ -437,102 +542,3 @@ The mesh unit of the coordinates is the one a `type = "file"` geometry records, 
 |---|---|---|---|
 | `source` | list[BoxSource \| PointSource \| MarkerSource \| RandomEndocardialSource \| DurrerSource \| FieldSource] | **required** | The `[[source]]` tables |
 | `eikonal` | EikonalConfig (optional) | – |  |
-
-### BoxSource (`box`)
-
-The cells wholly inside a box.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
-| `type` | 'box' | `'box'` |  |
-| `min` | list[float] | **required** | Lower corner, in the mesh unit |
-| `max` | list[float] | **required** | Upper corner, in the mesh unit |
-
-### PointSource (`point`)
-
-The cells whose midpoint is within `radius` of a point, and always the nearest cell.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
-| `type` | 'point' | `'point'` |  |
-| `point` | list[float] | **required** | Position, in the mesh unit |
-| `radius` | Quantity | `'0 mm'` | Radius around the point; 0 is one cell |
-
-### MarkerSource (`marker`)
-
-The facets or the cells with a marker.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
-| `type` | 'marker' | `'marker'` |  |
-| `marker` | str | **required** | Facet or cell marker name from the geometry |
-
-### RandomEndocardialSource (`random_endocardial`)
-
-Random endocardial points, each with a random delay (a crude Purkinje network).
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
-| `type` | 'random_endocardial' | `'random_endocardial'` |  |
-| `markers` | list[str] (optional) | – | Facet markers of the endocardium. Default: ["ENDO"] if present, else ["LV_ENDO", "RV_ENDO"] (UKB) if present, else ["LV", "RV"] (BiV ellipsoid) |
-| `num_points` | int | `200` |  |
-| `delay_range` | tuple[Quantity, Quantity] | `('0 ms', '4 ms')` | Range of the points' delays, added to `time`. Under eikonal a point that the wave from the others reaches first still keeps its own delay |
-| `seed` | int | `0` |  |
-| `tol` | float | `1.0` | Radius around each point, in the mesh unit |
-
-### DurrerSource (`durrer`)
-
-The endocardial activation of both ventricles from Durrer's early sites
-(beat.activation_sequence.EndocardialActivation).
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
-| `type` | 'durrer' | `'durrer'` |  |
-| `anterior` | AnteriorRegion \| AnteriorPoint | **required** | What lies in front of the heart, such as the pulmonary valve: `{ region = ... }` or `{ point = [...] }` |
-| `velocity` | Quantity | `'2 mm/ms'` | Conduction velocity along the endocardium (a bare number is mm/ms) |
-| `max_height` | float | `0.85` | Endocardium above this height (0 at the apex, 1 at the base) is not a source |
-| `cells` | 'myocardium' \| 'all' | `'myocardium'` | 'myocardium' leaves out the endocardial facets that belong to no cell of the myocardium, only to a valve region or a bath |
-
-### AnteriorRegion
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `region` | str | **required** | Cell marker whose volume centroid is the anterior point |
-
-### AnteriorPoint
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `point` | list[float] | **required** | The anterior point, in the mesh unit |
-
-### FieldSource (`field`)
-
-Each point starts at the time a field gives.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `time` | Quantity | `'0 ms'` | When the source starts, after the start of each beat |
-| `type` | 'field' | `'field'` |  |
-| `field` | str | **required** | Name of a scalar P1 field of times (a `[fields.<name>]` table or the geometry's), in ms unless its `unit` says otherwise |
-
-### EikonalConfig
-
-Read only by `method = "eikonal"`.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `velocity` | EikonalVelocity | **required** |  |
-| `latency` | Quantity | `'0 ms'` | Added to every time the eikonal solve gives (not to a `field` source's) |
-
-### EikonalVelocity
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `fibre` | Quantity | **required** | Conduction velocity along the fibres (a bare number is mm/ms). Alone it needs isotropic fibres |
-| `sheet` | Quantity (optional) | – | Conduction velocity along the sheets |
-| `normal` | Quantity (optional) | – | Conduction velocity along the sheet normal. Default: `sheet` |

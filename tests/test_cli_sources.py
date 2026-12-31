@@ -8,18 +8,20 @@ from cli_helpers import minimal_config_dict
 from pydantic import ValidationError
 
 from beat.cli import TEMPLATES_DIR
-from beat.cli.config import ActivationConfig, Config, ConfigError, ms
-from beat.cli.overrides import dump_config, load_config, physics_hash
-from beat.cli.sources import (
+from beat.cli.config import (
+    ActivationConfig,
     BoxSource,
+    Config,
+    ConfigError,
     DurrerSource,
     FieldSource,
     MarkerSource,
     PointSource,
     RandomEndocardialSource,
-    check_recipe,
-    load_recipe,
+    ms,
 )
+from beat.cli.overrides import dump_config, load_config, physics_hash
+from beat.cli.sources import check_recipe, config_recipe, load_recipe
 
 BOX = {"type": "box", "min": [0.0, 0.0], "max": [0.3, 0.3]}
 POINT = {"type": "point", "point": [0.0, 0.0]}
@@ -133,10 +135,10 @@ def test_stimulus_table_is_refused(tmp_path):
     data = minimal_config_dict(tmp_path)
     path = tmp_path / "config.toml"
     path.write_text(toml.dumps(data))
-    with pytest.raises(ConfigError, match=r"activation\.toml.*\[activation\]"):
+    with pytest.raises(ConfigError, match=r"\[activation\].*\[\[activation\.source\]\]"):
         load_config(path, sets=['stimulus.0.start="1 ms"'], environ={})
     path.write_text(toml.dumps({**data, "stimulus": [{"type": "marker", "marker": "X0"}]}))
-    with pytest.raises(ConfigError, match=r"activation\.toml.*\[activation\]"):
+    with pytest.raises(ConfigError, match=r"\[activation\].*\[\[activation\.source\]\]"):
         load_config(path, environ={})
 
 
@@ -150,8 +152,12 @@ def test_empty_stimulus_list_of_an_old_resolved_config_loads(tmp_path):
 @pytest.mark.parametrize(
     ("settings", "message"),
     [
-        ({"method": "stimulus"}, "activation.file"),
-        ({"method": "eikonal"}, "activation.file"),
+        ({"method": "stimulus"}, r"\[\[activation.source\]\].*activation.file"),
+        ({"method": "eikonal"}, r"\[\[activation.source\]\].*activation.file"),
+        ({"file": "a.toml", "method": "stimulus", "source": [BOX]}, "activation.file.*remove"),
+        ({"file": "a.toml", "method": "eikonal", "eikonal": EIKONAL}, "activation.file.*remove"),
+        ({"method": "stimulus", "source": [{"type": "blob"}]}, "blob"),
+        ({"method": "stimulus", "source": [{**BOX, "amplitude": "1 uA/cm**3"}]}, "amplitude"),
         ({"method": "prescribed"}, "activation.times"),
         ({"file": "a.toml"}, "method"),
         ({"file": "a.toml", "method": "stimulus", "period": "2 ms"}, "activation.duration"),
@@ -317,6 +323,68 @@ def test_a_field_source_has_no_eikonal_physics(tmp_path):
 
     assert hashed(FIELD, eikonal=faster) == hashed(FIELD, eikonal=EIKONAL) == hashed(FIELD)
     assert hashed(BOX, eikonal=faster) != hashed(BOX, eikonal=EIKONAL)
+
+
+def inline(tmp_path, *sources, **settings):
+    """The minimal config with its sources in it."""
+    data = minimal_config_dict(tmp_path)
+    del data["activation"]["file"]
+    data["activation"] |= {"source": list(sources), **settings}
+    return data
+
+
+def test_sources_in_the_config_are_the_recipe_of_a_file(tmp_path):
+    """The same sources, wherever they are written: the same recipe and the same physics."""
+    sources = [{**BOX, "time": "3 ms"}, POINT, MARKER]
+    for method in ("stimulus", "eikonal"):
+        written = inline(tmp_path, *sources, method=method, eikonal=EIKONAL)
+        conf = Config.model_validate(written)
+        path = write_recipe(tmp_path / "shared.toml", *sources, eikonal=EIKONAL)
+        data = minimal_config_dict(tmp_path, activation={"file": str(path), "method": method})
+        shared = Config.model_validate(data)
+        assert config_recipe(conf) == config_recipe(shared)
+        assert physics_hash(conf) == physics_hash(shared)
+        moved = Config.model_validate(inline(tmp_path, BOX, method=method, eikonal=EIKONAL))
+        assert physics_hash(moved) != physics_hash(conf)
+
+
+def test_sources_in_the_config_are_checked_against_it(tmp_path):
+    conf = Config.model_validate(inline(tmp_path, BOX, method="eikonal"))
+    with pytest.raises(ConfigError, match=r"\[activation\.eikonal\]"):
+        config_recipe(conf)
+    conf = Config.model_validate(inline(tmp_path, BOX, amplitude="1 uA/cm**2"))
+    with pytest.raises(ConfigError, match=r"source\.0 \(box\).*uA/cm\*\*3"):
+        config_recipe(conf)
+
+
+def test_overrides_reach_the_sources_in_the_config(tmp_path):
+    path = tmp_path / "config.toml"
+    settings = {"method": "eikonal", "eikonal": EIKONAL}
+    path.write_text(toml.dumps(inline(tmp_path, BOX, MARKER, **settings)))
+    conf = load_config(
+        path,
+        environ={"BEAT_ACTIVATION__SOURCE__1__TIME": "4 ms"},
+        sets=["activation.source.0.max=[0.5, 0.5]", 'activation.eikonal.latency="2 ms"'],
+    )
+    box, marker = conf.activation.source
+    assert isinstance(box, BoxSource) and box.max == [0.5, 0.5]
+    assert ms(marker.time) == 4
+    assert ms(conf.activation.eikonal.latency) == 2
+    with pytest.raises(ConfigError, match="out of range"):
+        load_config(path, environ={}, sets=['activation.source.2.time="1 ms"'])
+
+
+@pytest.mark.parametrize("source", [BOX, POINT, MARKER, RANDOM, DURRER, FIELD])
+def test_every_source_survives_the_resolved_config(tmp_path, source):
+    """config.resolved.toml holds the sources, so it describes the run by itself."""
+    path = tmp_path / "config.toml"
+    settings = {"method": "eikonal", "eikonal": EIKONAL}
+    path.write_text(toml.dumps(inline(tmp_path, {**source, "time": "1.5 ms"}, **settings)))
+    conf = load_config(path, environ={})
+    dump_config(conf, tmp_path / "resolved.toml")
+    again = load_config(tmp_path / "resolved.toml", environ={})
+    assert again.model_dump(mode="json") == conf.model_dump(mode="json")
+    assert physics_hash(again) == physics_hash(conf)
 
 
 def test_physics_hash_of_a_loaded_recipe_does_not_read_the_file(tmp_path):

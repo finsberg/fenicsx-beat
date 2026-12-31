@@ -25,7 +25,7 @@
   applied. Write such a file with `io4dolfinx.write_function(..., on_input_mesh=True)`: without it the
   values are read back in the wrong order, with no error.
 - `geometry.unit` is the length unit of the mesh coordinates (e.g. `"mm"`, `"cm"`); everything else
-  (conductivities, $\chi$, the boxes and points of `activation.toml`, electrode positions) is interpreted against it. Match it to
+  (conductivities, $\chi$, the boxes and points of the activation sources, electrode positions) is interpreted against it. Match it to
   the generator's numbers: `biv_ellipsoid` dimensions are in cm (set `geometry.unit = "cm"`);
   `lv_ellipsoid`'s defaults are mm-sized, but the `lv_endocardial` template gives cm-sized radii with
   `geometry.unit = "cm"`; `ukb` is in mm. A wrong unit scales the heart by 10 and mis-scales the
@@ -118,7 +118,7 @@ command that failed, and the full error. In the meantime offer a conversion rout
   `beat.utils.expand_layer_biv` (needs endocardium/epicardium markers; in the CLI `[cell.layers]
   source = "rule"`), a categorical field (`source = "field"`), or cell tags already in the file
   (`source = "cell_tags"`).
-- **The Durrer-like sequence** (a `durrer` source in `activation.toml`; in Python
+- **The Durrer-like sequence** (a `durrer` source of `[activation]`; in Python
   `beat.activation_sequence.EndocardialActivation.from_geometry`) needs a 3-D mesh of both ventricles
   with facet markers for the two endocardial surfaces (`LV` and `RV`, or in the CLI also `LV_ENDO` and
   `RV_ENDO`), `EPI` and the base in the geometry's `markers`. In the CLI it also needs `anterior`: the

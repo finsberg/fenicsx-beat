@@ -10,7 +10,12 @@ import io4dolfinx
 import numpy as np
 import pytest
 import toml
-from cli_helpers import MITCHELL_SCHAEFFER_ODE, in_input_order, minimal_config_dict
+from cli_helpers import (
+    MITCHELL_SCHAEFFER_ODE,
+    in_input_order,
+    minimal_config_dict,
+    put_sources_in_config,
+)
 
 from beat.cli.cellmodel import build_cell_model
 from beat.cli.config import ConfigError
@@ -843,6 +848,79 @@ def test_a_restart_never_prepares_the_activation(tmp_path, change):
     MPI.COMM_WORLD.barrier()
     assert prepared.exists() == (change == "stale")
     assert (folder / "run.json").read_bytes() == record
+
+
+@pytest.mark.parametrize("where", ["file", "config"])
+def test_a_restart_with_other_activation_times_is_refused(tmp_path, where):
+    """The same config can give other times, prepared again on another number of ranks or by
+    another beat: the checkpoint holds the hash of its own."""
+    from beat.cli import main
+
+    cfg = write_eikonal_cfg(tmp_path, end_time="0.2 ms")
+    if where == "config":
+        put_sources_in_config(cfg)
+    folder = run(load_config(cfg, environ={}))
+    MPI.COMM_WORLD.barrier()
+    (prepared,) = [
+        path
+        for path in (*tmp_path.glob("*.h5"), *folder.glob("activation/*.h5"))
+        if "activation" in str(path.relative_to(tmp_path))
+    ]
+    original = prepared.read_bytes()
+    comm = MPI.COMM_WORLD
+    comm.barrier()
+
+    def replace(change):
+        """The same config, prepared again with other times."""
+        if comm.rank == 0:
+            prepared.write_bytes(original)
+            with h5py.File(prepared, "r+") as f:
+                record = json.loads(f.attrs["beat_activation"])
+                f.attrs["beat_activation"] = json.dumps({**record, **change})
+        comm.barrier()
+
+    replace({"times": "another", "ranks": 7})
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"'])
+    with pytest.raises(ConfigError, match=rf"Cannot restart.*on 7 MPI.*on {comm.size} ranks"):
+        run(ext, restart=True)
+    assert json.loads((folder / "restart.json").read_text())["ep"]["step"] == 2
+    comm.barrier()
+    # prepared again on as many ranks as before: the same times
+    if comm.rank == 0:
+        prepared.unlink()
+    comm.barrier()
+    assert main(["activation", str(cfg)]) == 0
+    run(ext, restart=True)
+    comm.barrier()
+    # a checkpoint from before the hash was recorded
+    if comm.rank == 0:
+        meta = json.loads((folder / "restart.json").read_text())
+        recorded = meta["ep"].pop("activation_times")
+        assert len(recorded["sha256"]) == 64 and recorded["ranks"] == comm.size
+        (folder / "restart.json").write_text(json.dumps(meta))
+    replace({"times": "another"})
+    run(load_config(cfg, environ={}, sets=['solver.end_time="0.6 ms"']), restart=True)
+
+
+def test_overwrite_keeps_the_prepared_times(tmp_path, caplog):
+    """As the other caches in the output folder; and preparing first does not make it non-empty."""
+    from beat.cli import main
+
+    caplog.set_level(logging.INFO)
+    cfg = write_eikonal_cfg(tmp_path, end_time="0.2 ms")
+    put_sources_in_config(cfg)
+    out = tmp_path / "elsewhere"
+    where = ["--output-folder", str(out)]
+    assert main(["activation", str(cfg), *where]) == 0
+    MPI.COMM_WORLD.barrier()
+    (prepared,) = (out / "activation").iterdir()
+    stamp = prepared.stat().st_mtime_ns
+    for argv in ([], ["--overwrite"]):
+        MPI.COMM_WORLD.barrier()
+        assert main(["run", str(cfg), "--no-prepare", *where, *argv]) == 0
+    assert list((out / "activation").iterdir()) == [prepared]
+    assert prepared.stat().st_mtime_ns == stamp
+    assert list(tmp_path.glob("*.h5")) == []
 
 
 def test_beat_run_rebuilds_a_stale_activation(tmp_path, caplog):

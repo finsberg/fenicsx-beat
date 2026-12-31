@@ -1,6 +1,0 @@
-# Where the tissue is stimulated; config.toml's [activation] says how, how strongly and when.
-
-[[source]]
-type = "box"
-min = [0.0, 0.0]
-max = [50.0, 50.0]           # the demo's stim_region: x <= 0.5 and y <= 0.5 of the unit square

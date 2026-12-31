@@ -42,6 +42,20 @@ SECTIONS: list[tuple[str, list[type[BaseModel]]]] = [
     ("[cell]", [c.CellConfig, c.SteadyStateConfig, c.RegionConfig]),
     ("[cell.layers]", [c.FieldLayers, c.RuleLayers, c.CellTagLayers]),
     ("[activation]", [c.ActivationConfig, c.FootConfig]),
+    (
+        "[[activation.source]]",
+        [
+            c.BoxSource,
+            c.PointSource,
+            c.MarkerSource,
+            c.RandomEndocardialSource,
+            c.DurrerSource,
+            c.AnteriorRegion,
+            c.AnteriorPoint,
+            c.FieldSource,
+        ],
+    ),
+    ("[activation.eikonal]", [c.EikonalConfig, c.EikonalVelocity]),
     ("[solver]", [c.SolverConfig]),
     ("[solver.pde]", [c.ThetaPDE, c.IrksomePDE, c.NoPDE]),
     ("[solver.ode]", [c.DolfinODE, c.IrksomeODE, c.ExternalOperatorODE]),
@@ -49,23 +63,8 @@ SECTIONS: list[tuple[str, list[type[BaseModel]]]] = [
     ("[fields.<name>]", [c.FieldConfig]),
     ("[postprocess]", [c.PostprocessConfig]),
     ("[postprocess.ecg]", [c.ECGConfig]),
-    # The recipe that `activation.file` names, a file of its own
-    (
-        "activation.toml",
-        [
-            s.Recipe,
-            s.BoxSource,
-            s.PointSource,
-            s.MarkerSource,
-            s.RandomEndocardialSource,
-            s.DurrerSource,
-            s.AnteriorRegion,
-            s.AnteriorPoint,
-            s.FieldSource,
-            s.EikonalConfig,
-            s.EikonalVelocity,
-        ],
-    ),
+    # A file of its own, with the tables above at its top level
+    ("activation.toml", [s.Recipe]),
 ]
 
 

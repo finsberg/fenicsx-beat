@@ -8,18 +8,21 @@ releases are not listed.
 
 ### Added
 
-- `[activation]` in the config says how the tissue is activated, and a recipe beside it,
-  `activation.toml`, where and when. `method` is `"stimulus"` (a current in the PDE from the recipe's
-  sources), `"eikonal"` (reaction-eikonal: a foot current in the cells at the times of an eikonal
-  solve from the sources, with the velocities of the recipe's `[eikonal]` table) or `"prescribed"`
-  (the cell model's own stimulus, at the times of the field `times`). `start` and `period` hold for
-  all three. The physics hash holds what the recipe says and the keys the method reads.
-- Six types of `[[source]]` in `activation.toml`, each with a `time`: `box`, `point`, `marker`,
+- `[activation]` in the config says how the tissue is activated, and its `[[activation.source]]`
+  tables where and when. `method` is `"stimulus"` (a current in the PDE from the sources),
+  `"eikonal"` (reaction-eikonal: a foot current in the cells at the times of an eikonal solve from the
+  sources, with the velocities of `[activation.eikonal]`) or `"prescribed"` (the cell model's own
+  stimulus, at the times of the field `times`). `start` and `period` hold for all three. The physics
+  hash holds the sources and the keys the method reads.
+- `activation.file` names a file with the sources (`[[source]]`, `[eikonal]`) instead, for configs
+  that share them.
+- Six types of source, each with a `time`: `box`, `point`, `marker`,
   `random_endocardial`, `durrer` (the endocardial activation of `EndocardialActivation`) and `field`
   (each point at the time a field gives).
 - `beat activation` computes the activation times that `method = "eikonal"` or a `durrer` source needs
-  into `activation.h5`, beside the recipe. `beat run` does so too when they are missing or out of
-  date; `beat run --no-prepare` and `--restart` refuse them instead.
+  into the output folder, or beside `activation.file`. `beat run` does so too when they are missing or
+  out of date; `beat run --no-prepare` and `--restart` refuse them instead. A restart also refuses
+  times that were prepared again and differ from those its run started with.
 - `[solver.pde] type = "none"` steps the cells without diffusion, for `"eikonal"`,
   `"prescribed"` or the cell model's own stimulus.
 - The `unit` of a `[fields.<name>]` table or of a geometry file's field is applied to a field of
@@ -31,8 +34,8 @@ releases are not listed.
 
 - **Breaking:** the `[[stimulus]]` tables of the config. They are refused with a message that points
   to `[activation]`; the CLI guide shows a config before and after. `amplitude`, `duration`, `start`
-  and `period` move to `[activation]` and are the same for all sources, and the rest moves to a
-  `[[source]]`. A run started with `[[stimulus]]` can be neither restarted nor post-processed with
+  and `period` move to `[activation]` and are the same for all sources, and the rest moves to an
+  `[[activation.source]]`. A run started with `[[stimulus]]` can be neither restarted nor post-processed with
   this version. A config without a PDE stimulus keeps its physics hash.
 - `num_pulses`: a finite train is one source per pulse, each with its `time`, and no `period`.
 

@@ -1,7 +1,0 @@
-# Where the tissue is stimulated; config.toml's [activation] says how, how strongly and how long.
-# The box is larger than the demo's, so that it still covers a whole element when coarsened.
-
-[[source]]
-type = "box"
-min = [0.0, 0.0]
-max = [0.3, 0.3]             # slightly larger than the demo's S1_subdomain (x <= 0.2, y <= 0.2)

@@ -107,12 +107,14 @@ Operator-split PDE/ODE solve per timestep:
 - **CLI** (`cli/`, entry point `beat`, `cli` extra): TOML-config-driven `init --template`/
   `validate-config`/`geometry`/`activation`/`run`/`post`/`version` (`config.py` pydantic models,
   `overrides.py` TOML < `BEAT_*` env < `--set` < flags, `runner.py`, `templates/`). `[activation]`
-  names a recipe, `activation.toml` (`sources.py`: `[[source]]` tables and `[eikonal]`; no dolfinx
-  there, as in `config.py`), and a `method`: `stimulus` (`stimulus.py`, PDE stimuli), `eikonal` (foot
-  current, `solvers.with_foot`) or `prescribed` (the cells' own stimulus per node, no recipe).
+  has its sources (`[[activation.source]]`, `[activation.eikonal]`) or names a recipe with them
+  (`file`; `sources.py` reads either into a `Recipe`; no dolfinx there, as in `config.py`), and a
+  `method`: `stimulus` (`stimulus.py`, PDE stimuli), `eikonal` (foot
+  current, `solvers.with_foot`) or `prescribed` (the cells' own stimulus per node, no sources).
   `activation.py` finds each source's cells and computes the times that `eikonal` and `durrer`
-  sources need into `activation.h5` beside the recipe (`beat activation`; `beat run` when stale,
-  never with `--no-prepare` or `--restart`). Raise `PREPARED_FORMAT` there when the way those times
+  sources need into `<output>/activation/<hash>.h5`, or `activation.h5` beside a recipe (`beat
+  activation`; `beat run` when stale, never with `--no-prepare` or `--restart`). `restart.json` holds
+  the hash of the times. Raise `PREPARED_FORMAT` there when the way those times
   are computed changes. Docs:
   `docs/cli.md`, `docs/cli_cluster.md`, `docs/cli_reference.md` (regenerate with
   `python scripts/gen_cli_reference.py` after changing `cli/config.py` or `cli/sources.py`). `overrides.py`, `log.py`,

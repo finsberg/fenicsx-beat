@@ -25,10 +25,14 @@ ode_file = "passive.ode"    # dv/dt = 0: the ODE step is a no-op, only the PDE d
 v_name = "v"
 
 [activation]
-file = "activation.toml"    # where: a box in the corner
 method = "stimulus"         # a current in the PDE
 amplitude = "50000 uA/cm**3"
 duration = "2.5 ms"         # the demo stimulates for the whole 2.5 ms run
+
+[[activation.source]]
+type = "box"
+min = [0.0, 0.0]
+max = [0.3, 0.3]             # the demo's S1_subdomain: x <= 0.3 and y <= 0.3
 
 [solver]
 dt = "0.1 ms"

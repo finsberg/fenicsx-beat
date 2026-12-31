@@ -53,6 +53,7 @@ import numpy as np
 from ..monodomain_solver import ODESolver, SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
 from .activation import (
+    PREPARED_FOLDER,
     activation_times,
     ensure_prepared,
     prescribed_parameters,
@@ -104,12 +105,15 @@ class Simulation:
     cell: CellModel
     stimuli: StimulusSet
     V_ode: Any
-    #: What activation.file held when the simulation was built, and the hash of the physics then.
+    #: The sources of [activation] when the simulation was built, and the hash of the physics then.
     #: Neither is read again: editing the recipe during a run changes nothing of the run.
     recipe: Recipe | None
     physics_hash: str
     #: ``g_il``, ``g_it``, ``g_el``, ``g_et`` the PDE was built with
     conductivities: dict[str, Any] | None = None
+    #: The hash of the prepared activation times and the number of ranks they were computed on
+    #: (``Prepared``), if the run uses any
+    activation_times: dict[str, Any] | None = None
     #: The mesh group of results.h5 and restart.h5 this build writes (see :func:`mesh_name`).
     mesh: str = MESH
 
@@ -136,10 +140,10 @@ _ARTIFACT_NAMES = (
     "output_all_cpus.log",
     "post",
 )
-# The content-hashed caches (``cell_model_<hash>.py``, ``init_states/``, ``calibration/``) are
-# beat's too but are *kept* by --overwrite: they are always valid for their hash, and they are
-# built (as part of validating the config) before the old results are wiped.
-_CACHE_NAMES = ("init_states", CALIBRATION_FOLDER)
+# The content-hashed caches (``cell_model_<hash>.py``, ``init_states/``, ``calibration/`` and
+# ``activation/``) are beat's too but are *kept* by --overwrite: they are always valid for their
+# hash, and they are built (as part of validating the config) before the old results are wiped.
+_CACHE_NAMES = ("init_states", CALIBRATION_FOLDER, PREPARED_FOLDER)
 _CACHE_GLOBS = ("cell_model_*.py",)
 
 
@@ -452,9 +456,9 @@ def build_simulation(
 ) -> Simulation:
     """Build every model/solver the run needs.
 
-    ``prepare=False`` refuses a ``type = "file"`` geometry or an ``activation.h5`` that is missing
-    or out of date with its recipe, instead of building it. A ``restart`` never computes
-    ``activation.h5``: it continues with the times the run started with, or is refused.
+    ``prepare=False`` refuses a ``type = "file"`` geometry or prepared activation times that are
+    missing or out of date, instead of building them. A ``restart`` never computes activation
+    times: it continues with the times the run started with, or is refused.
 
     ``check_backends_available`` must run before *any* UFL form is processed: Irksome has to be
     imported before UFL forms are built (import-order requirement), and a missing optional
@@ -465,7 +469,7 @@ def build_simulation(
     # The geometry first: the cell model's caches go into the output folder, which a run that
     # `--no-prepare` refuses must not create.
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
-    prepared = ensure_prepared(conf, recipe, geo, comm, prepare=prepare and not restart)
+    prepared = ensure_prepared(conf, recipe, geo, comm, prepare=prepare, restart=restart)
     method = None if conf.activation is None else conf.activation.method
     t_a = None
     if method == "eikonal":
@@ -542,6 +546,9 @@ def build_simulation(
         recipe=recipe,
         physics_hash=physics,
         conductivities=g,
+        activation_times=(
+            None if prepared is None else {"sha256": prepared.times, "ranks": prepared.ranks}
+        ),
     )
 
 
@@ -596,6 +603,7 @@ def _write_restart(sim: Simulation, t: float, step: int, write_data: bool = True
                 "step": step,
                 "mesh": sim.mesh,
                 "physics_hash": sim.physics_hash,
+                "activation_times": sim.activation_times,
                 "functions": [name for name, _ in functions],
                 "state_names": sim.cell.state_names,
                 "solver": sim.solver.restart_metadata(),
@@ -614,6 +622,25 @@ def _check_restart_physics(sim: Simulation) -> None:
     recorded = read_restart_meta(sim.conf.output.folder).get("physics_hash", "")
     if sim.geo.mesh.comm.allreduce(recorded != sim.physics_hash, op=MPI.LOR):
         raise ConfigError(_restart_refusal(sim.conf, recorded))
+
+
+def _check_restart_activation(sim: Simulation) -> None:
+    """Refuse to continue a checkpoint with other prepared activation times than its own.
+
+    The physics hash does not see them: prepared again after the checkpoint, on another number of
+    ranks or by another beat, they may differ although the config is the same.
+    """
+    folder, used = sim.conf.output.folder, sim.activation_times
+    recorded = read_restart_meta(folder).get("activation_times")
+    if used is None or recorded is None:  # none are used, or a checkpoint without the hash
+        return
+    if sim.geo.mesh.comm.allreduce(recorded["sha256"] != used["sha256"], op=MPI.LOR):
+        raise ConfigError(
+            f"Cannot restart: the activation times were prepared again since the run in {folder} "
+            f"started, on {used['ranks']} MPI ranks (the run's own: {recorded['ranks']}), and may "
+            "differ. Put the original file back; or delete the new one and run `beat activation` "
+            f"on {recorded['ranks']} ranks; or start the run again",
+        )
 
 
 def _recorded_conductivities(path: Path, comm) -> dict[str, float] | None:
@@ -758,9 +785,8 @@ def run(
 ) -> Path:
     """Run the simulation described by ``conf``; return the output folder.
 
-    ``prepare=False`` (``--no-prepare``) refuses a geometry file or an ``activation.h5`` that is
-    missing or stale with respect to its recipe instead of building it. A ``restart`` refuses
-    such an ``activation.h5`` too.
+    ``prepare=False`` (``--no-prepare``) refuses a geometry file or prepared activation times that
+    are missing or stale instead of building them. A ``restart`` refuses such times too.
 
     Raises :class:`ConfigError` (exit code 1) for configuration problems and
     :class:`SolverFailure` (exit code 2) for anything failing at runtime.
@@ -785,6 +811,7 @@ def run(
         sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare, restart=restart)
         if restart:
             _check_restart_physics(sim)
+            _check_restart_activation(sim)
             _check_restart_conductivities(sim)
     except (ConfigError, SolverFailure):
         raise

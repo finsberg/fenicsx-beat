@@ -32,10 +32,15 @@ ode_file = "mitchell_schaeffer.ode"
 v_name = "v"
 
 [activation]
-file = "activation.toml"    # where: a strip along the left edge
 method = "stimulus"         # a current in the PDE
 amplitude = "50000 uA/cm**3"
 duration = "2 ms"
+
+# The strip is wider than a minimal one, so that it still covers a whole element when coarsened.
+[[activation.source]]
+type = "box"
+min = [0.0, 0.0]
+max = [0.3, 1.0]             # a strip along the left edge, replacing the demo's initial condition
 
 [solver]
 dt = "0.1 ms"

@@ -3,7 +3,7 @@
 # Deviations:
 # - The demo's mesh is a dimensionless "unit square" (create_unit_square, N=10); this template
 #   rescales it to 100x100 mm (dx=10 mm gives the same 10x10 grid) so that geometry.unit and a box
-#   source are meaningful; the box in activation.toml is still the same lower-left-quadrant
+#   source are meaningful; the box of [[activation.source]] is still the same lower-left-quadrant
 #   fraction of the domain as the demo's `stim_region` (x <= 0.5, y <= 0.5 of a unit square).
 # - The demo uses a raw scalar conductivity M=0.01 with no physical basis; the CLI always builds M
 #   from [ep] (chi + conductivities), so this template uses the default ("Niederer") conductivity
@@ -30,11 +30,15 @@ ode_file = "fitzhughnagumo.ode"   # transcribed from the demo's `rhs`; see the .
 v_name = "v"
 
 [activation]
-file = "activation.toml"    # where: a box over the lower left quadrant
 method = "stimulus"         # a current in the PDE
 amplitude = "50000 uA/cm**3"
 duration = "1 ms"           # demo's stim_duration = 1
 start = "1 ms"              # demo's stim_start = 1
+
+[[activation.source]]
+type = "box"
+min = [0.0, 0.0]
+max = [50.0, 50.0]           # the demo's stim_region: x <= 0.5 and y <= 0.5 of the unit square
 
 [solver]
 dt = "0.01 ms"

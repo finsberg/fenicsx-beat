@@ -1,191 +1,32 @@
-"""The activation recipe, ``activation.toml``: where and when the excitation starts.
+"""The activation recipe: where and when the excitation starts.
 
-The recipe lists ``[[source]]`` tables and, for ``method = "eikonal"``, an ``[eikonal]`` table.
-``[activation]`` in the config (:class:`beat.cli.config.ActivationConfig`) names the file and says
-how it activates the tissue. Like ``config.py``, this module must not import dolfinx.
+It is written in the config (``[[activation.source]]``, ``[activation.eikonal]``), or in a file of
+its own that ``activation.file`` names (``[[source]]``, ``[eikonal]``), for configs that share it.
+The models of the sources are in :mod:`beat.cli.config`. Like ``config.py``, this module must not
+import dolfinx.
 """
 
 import contextlib
 from pathlib import Path
-from typing import Annotated, Iterator, Literal, Union
+from typing import Iterator
 
 import toml
-from pint import Quantity
-from pydantic import Field, FiniteFloat, ValidationError, field_validator, model_validator
+from pydantic import Field, ValidationError
 
 from .config import (
-    ENDO_MARKERS_DEFAULT,
+    ActivationConfig,
     Config,
     ConfigError,
-    Length,
-    PositiveVelocity,
-    Time,
+    EikonalConfig,
+    Source,
     _Base,
     _check_current_density,
-    _q,
-    ms,
 )
 from .overrides import _format_validation_error
 
 
-class _SourceBase(_Base):
-    time: Time = Field(
-        default_factory=lambda: _q("0 ms"),
-        description="When the source starts, after the start of each beat",
-    )
-
-
-class BoxSource(_SourceBase):
-    """The cells wholly inside a box."""
-
-    type: Literal["box"] = "box"
-    min: list[FiniteFloat] = Field(min_length=1, description="Lower corner, in the mesh unit")
-    max: list[FiniteFloat] = Field(min_length=1, description="Upper corner, in the mesh unit")
-
-    @model_validator(mode="after")
-    def _check_box(self) -> "BoxSource":
-        if len(self.min) != len(self.max):
-            raise ValueError("box min and max must have the same length")
-        if any(a >= b for a, b in zip(self.min, self.max)):
-            raise ValueError("box requires min < max in every coordinate")
-        return self
-
-
-class PointSource(_SourceBase):
-    """The cells whose midpoint is within `radius` of a point, and always the nearest cell."""
-
-    type: Literal["point"] = "point"
-    point: list[FiniteFloat] = Field(min_length=1, description="Position, in the mesh unit")
-    radius: Length = Field(
-        default_factory=lambda: _q("0 mm"),
-        description="Radius around the point; 0 is one cell",
-    )
-
-
-class MarkerSource(_SourceBase):
-    """The facets or the cells with a marker."""
-
-    type: Literal["marker"] = "marker"
-    marker: str = Field(description="Facet or cell marker name from the geometry")
-
-
-class RandomEndocardialSource(_SourceBase):
-    """Random endocardial points, each with a random delay (a crude Purkinje network)."""
-
-    type: Literal["random_endocardial"] = "random_endocardial"
-    markers: list[str] | None = Field(
-        default=None,
-        min_length=1,
-        description=ENDO_MARKERS_DEFAULT,
-    )
-    num_points: int = Field(default=200, ge=1)
-    delay_range: tuple[Time, Time] = Field(
-        default_factory=lambda: (_q("0 ms"), _q("4 ms")),
-        description="Range of the points' delays, added to `time`. Under eikonal a point that the "
-        "wave from the others reaches first still keeps its own delay",
-    )
-    seed: int = 0
-    tol: float = Field(
-        default=1.0,
-        gt=0,
-        description="Radius around each point, in the mesh unit",
-    )
-
-    @field_validator("delay_range")
-    @classmethod
-    def _is_ordered(cls, v: tuple[Quantity, Quantity]) -> tuple[Quantity, Quantity]:
-        if ms(v[0]) > ms(v[1]):
-            raise ValueError(f"the smallest delay comes first, got [{v[0]}, {v[1]}]")
-        return v
-
-
-class AnteriorRegion(_Base):
-    region: str = Field(description="Cell marker whose volume centroid is the anterior point")
-
-
-class AnteriorPoint(_Base):
-    point: list[FiniteFloat] = Field(
-        min_length=3,
-        max_length=3,
-        description="The anterior point, in the mesh unit",
-    )
-
-
-class DurrerSource(_SourceBase):
-    """The endocardial activation of both ventricles from Durrer's early sites
-    (beat.activation_sequence.EndocardialActivation)."""
-
-    type: Literal["durrer"] = "durrer"
-    anterior: AnteriorRegion | AnteriorPoint = Field(
-        description="What lies in front of the heart, such as the pulmonary valve: "
-        "`{ region = ... }` or `{ point = [...] }`",
-    )
-    velocity: PositiveVelocity = Field(
-        default_factory=lambda: _q("2 mm/ms"),
-        description="Conduction velocity along the endocardium (a bare number is mm/ms)",
-    )
-    max_height: float = Field(
-        default=0.85,
-        gt=0,
-        description="Endocardium above this height (0 at the apex, 1 at the base) is not a source",
-    )
-    cells: Literal["myocardium", "all"] = Field(
-        default="myocardium",
-        description="'myocardium' leaves out the endocardial facets that belong to no cell of the "
-        "myocardium, only to a valve region or a bath",
-    )
-
-
-class FieldSource(_SourceBase):
-    """Each point starts at the time a field gives."""
-
-    type: Literal["field"] = "field"
-    field: str = Field(
-        description="Name of a scalar P1 field of times (a `[fields.<name>]` table or the "
-        "geometry's), in ms unless its `unit` says otherwise",
-    )
-
-
-Source = Annotated[
-    Union[
-        BoxSource,
-        PointSource,
-        MarkerSource,
-        RandomEndocardialSource,
-        DurrerSource,
-        FieldSource,
-    ],
-    Field(discriminator="type"),
-]
-
-
-class EikonalVelocity(_Base):
-    fibre: PositiveVelocity = Field(
-        description="Conduction velocity along the fibres (a bare number is mm/ms). Alone it "
-        "needs isotropic fibres",
-    )
-    sheet: PositiveVelocity | None = Field(
-        default=None,
-        description="Conduction velocity along the sheets",
-    )
-    normal: PositiveVelocity | None = Field(
-        default=None,
-        description="Conduction velocity along the sheet normal. Default: `sheet`",
-    )
-
-
-class EikonalConfig(_Base):
-    """Read only by `method = "eikonal"`."""
-
-    velocity: EikonalVelocity
-    latency: Time = Field(
-        default_factory=lambda: _q("0 ms"),
-        description="Added to every time the eikonal solve gives (not to a `field` source's)",
-    )
-
-
 class Recipe(_Base):
-    """The whole file.
+    """The whole file that `activation.file` names: the tables of `[activation]` above.
 
     The mesh unit of the coordinates is the one a `type = "file"` geometry records, else
     `geometry.unit` of the config.
@@ -216,6 +57,14 @@ def load_recipe(path: Path) -> Recipe:
         raise ConfigError(f"{path}: {_format_validation_error(e)}") from e
 
 
+def read_recipe(activation: ActivationConfig) -> Recipe:
+    """The sources and velocities of ``activation``: its own, or those of ``activation.file``.
+    Not for ``method = "prescribed"``, which has none."""
+    if activation.file is not None:
+        return load_recipe(activation.file)
+    return Recipe(source=activation.source, eikonal=activation.eikonal)
+
+
 def check_recipe(conf: Config, recipe: Recipe) -> None:
     """Refuse a ``recipe`` that does not go with ``conf``'s ``[activation]``.
 
@@ -232,13 +81,12 @@ def check_recipe(conf: Config, recipe: Recipe) -> None:
 
 
 def config_recipe(conf: Config) -> Recipe | None:
-    """The recipe ``conf``'s ``[activation]`` names, checked against it; None if its method
-    reads none (or there is no ``[activation]``)."""
+    """The recipe of ``conf``'s ``[activation]``, checked against it; None if its method reads
+    none (or there is no ``[activation]``)."""
     activation = conf.activation
     if activation is None or activation.method == "prescribed":
         return None
-    assert activation.file is not None  # ActivationConfig requires it
-    recipe = load_recipe(activation.file)
+    recipe = read_recipe(activation)
     check_recipe(conf, recipe)
     return recipe
 
@@ -274,8 +122,8 @@ def _check_eikonal(recipe: Recipe) -> None:
         )
     if not fields and recipe.eikonal is None:
         raise ConfigError(
-            'activation.method = "eikonal" needs an [eikonal] table with the velocities in '
-            "the activation recipe",
+            'activation.method = "eikonal" needs the velocities: an [activation.eikonal] table '
+            "(or [eikonal] in the file that activation.file names)",
         )
 
 

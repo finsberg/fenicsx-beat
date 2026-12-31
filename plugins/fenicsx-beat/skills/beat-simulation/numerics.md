@@ -114,9 +114,8 @@ PETSc's default, 1e-5, is too loose.
 - `mpirun -n N beat run config.toml` or `mpirun -n N python script.py`; results do not depend on N
   beyond round-off and the solvers' tolerances (eikonal times: about 1e-6 ms; chaotic problems such as spiral breakup can still diverge).
 - Generate a gmsh-based geometry once (`beat geometry config.toml`, serially) before a parallel run.
-- A `random_endocardial` source picks other points on another number of ranks. Two configs that name
-  the same `activation.toml` share its `activation.h5`: give a sweep over the mesh or the method one
-  recipe file per variant.
+- A `random_endocardial` source picks other points on another number of ranks. Under
+  `"eikonal"` a run keeps the points of the run that prepared its activation times.
 - `beat post` can run on any number of ranks, independent of the run.
 - `output.performance = true` writes a timing summary (`performance.json`).
 - The PDE's default solver, CG + algebraic multigrid (`solver.pde.linear_solver = "iterative"`),
