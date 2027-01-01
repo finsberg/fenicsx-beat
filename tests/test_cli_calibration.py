@@ -584,6 +584,7 @@ def test_an_unknown_stimulus_is_warned_about(shared, stub, caplog, folder, over,
     assert warned == (expected and MPI.COMM_WORLD.rank == 0)
 
 
+@pytest.mark.usefixtures("shared_cell_models")
 def test_calibration_with_the_cells_stimulus_on_is_that_with_it_off(shared):
     """ToR-ORd's is on by default, at t = 0. A real calibration, on a coarse slab."""
     found = []
