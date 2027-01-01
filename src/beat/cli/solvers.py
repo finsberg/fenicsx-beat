@@ -13,9 +13,21 @@ import numpy as np
 from ..base_model import BaseModel
 from ..monodomain_model import MonodomainModel
 from ..odesolver import BaseDolfinODESolver, DolfinMultiODESolver, DolfinODESolver
+from ..reaction_eikonal import ExponentialFoot, FootCurrentODESolver
 from ..telemetry import NullMonitor
+from .activation import refuse_early
 from .cellmodel import CellModel, c_step
-from .config import ConfigError, DolfinODE, IrksomeODE, SolverConfig
+from .config import (
+    ActivationConfig,
+    ConfigError,
+    DolfinODE,
+    FootConfig,
+    IrksomeODE,
+    NoPDE,
+    SolverConfig,
+    ms,
+)
+from .sources import naming
 from .stimulus import StimulusSet
 
 logger = logging.getLogger(__name__)
@@ -180,6 +192,7 @@ def build_pde(
     C_m: float,
     monitor,
 ) -> BaseModel:
+    assert not isinstance(solver.pde, NoPDE)  # the caller builds no PDE then
     petsc = layer_petsc_options(
         BaseModel.default_parameters(solver.pde.linear_solver)["petsc_options"],
         solver.petsc_options,
@@ -201,29 +214,61 @@ def build_pde(
     )
 
 
+def _per_node(
+    parameters: np.ndarray,
+    node_parameters: Mapping[str, np.ndarray | float],
+    module: Mapping[str, Any],
+    nodes: np.ndarray,
+) -> np.ndarray:
+    """``parameters`` (one value each) at every one of ``nodes`` (one bool per dof), with those of
+    ``node_parameters`` in place: shape ``(num_parameters, number of nodes)``. C-contiguous, as
+    the C step requires."""
+    values = np.repeat(np.asarray(parameters, dtype=np.float64)[:, None], np.sum(nodes), axis=1)
+    for name, value in node_parameters.items():
+        values[module["parameter"][name]] = value[nodes] if isinstance(value, np.ndarray) else value
+    return np.ascontiguousarray(values)
+
+
 def build_ode(
     solver: SolverConfig,
     cell: CellModel,
     markers: dolfinx.fem.Function | None,
-    pde: BaseModel,
+    mesh: dolfinx.mesh.Mesh,
+    v_pde: dolfinx.fem.Function | None,
     time: dolfinx.fem.Constant,
     monitor,
+    node_parameters: Mapping[str, np.ndarray | float] | None = None,
 ) -> BaseDolfinODESolver:
-    V = ode_space(pde.mesh)
-    v_ode = dolfinx.fem.Function(V)
+    """The cell solver on ``mesh``, sharing ``v_pde`` with the PDE model; without a PDE
+    (``v_pde=None``) its own ``v_ode`` is both.
+
+    ``node_parameters`` are cell parameters, by name, that take the place of every region's: one
+    value, or one per dof of the ODE space (``[solver.ode] type = "dolfin"`` only).
+    """
+    v_ode = dolfinx.fem.Function(ode_space(mesh))
+    if v_pde is None:
+        v_pde = v_ode
     n = len(cell.state_names)
     multi = markers is not None
     monitor = monitor or NullMonitor()
     kind = solver.ode.type
     fun = cell.fun
     if isinstance(solver.ode, DolfinODE) and solver.ode.backend == "c":
-        fun = c_step(cell, solver.ode.threads, cast(MPI.Intracomm, pde.mesh.comm))
+        fun = c_step(cell, solver.ode.threads, cast(MPI.Intracomm, mesh.comm))
+    parameters = cell.parameters
+    if node_parameters is not None:
+        assert kind == "dolfin"  # Config refuses the others
+        region = np.zeros(v_ode.x.array.size) if markers is None else markers.x.array
+        parameters = {
+            i: _per_node(p, node_parameters, cell.module, region == i)
+            for i, p in parameters.items()
+        }
 
     if not multi:
-        states, params = cell.init_states[0], cell.parameters[0]
+        states, params = cell.init_states[0], parameters[0]
         common = dict(
             v_ode=v_ode,
-            v_pde=pde.state,
+            v_pde=v_pde,
             num_states=n,
             v_index=cell.v_index,
             parameters=params,
@@ -255,12 +300,12 @@ def build_ode(
     ids = list(cell.init_states)
     common = dict(
         v_ode=v_ode,
-        v_pde=pde.state,
+        v_pde=v_pde,
         markers=markers,
         init_states=cell.init_states,
         num_states={i: n for i in ids},
         v_index={i: cell.v_index for i in ids},
-        parameters=cell.parameters,
+        parameters=parameters,
         monitor=monitor,
     )
     if kind == "dolfin":
@@ -279,3 +324,49 @@ def build_ode(
     from ..external_operator_odesolver import ExternalOperatorMultiODESolver
 
     return ExternalOperatorMultiODESolver(fun={i: cell.fun for i in ids}, **common)
+
+
+def _check_foot_threshold(ode: BaseDolfinODESolver, foot: FootConfig) -> None:
+    """Refuse a foot that would never act on some node, whose v in ``ode`` is not below ``V_th``."""
+    ode.to_dolfin()
+    V = ode.v_ode.function_space
+    v = ode.v_ode.x.array[: V.dofmap.index_map.size_local].real
+    above = v[v >= foot.V_th]
+    count = V.mesh.comm.allreduce(len(above), op=MPI.SUM)
+    if not count:
+        return
+    highest = V.mesh.comm.allreduce(float(above.max(initial=-np.inf)), op=MPI.MAX)
+    raise ConfigError(
+        f"activation.foot.V_th = {foot.V_th:g}: the foot current acts only below it, and the cell "
+        f"model starts at or above it, at up to v = {highest:g} at {count} nodes, which would "
+        "never be activated. Set activation.foot.V_th above the resting v, and activation.foot.A "
+        "to suit the range of v: the defaults are for a v in mV",
+    )
+
+
+def with_foot(
+    ode: BaseDolfinODESolver,
+    t_a: dolfinx.fem.Function,
+    conf: ActivationConfig,
+) -> FootCurrentODESolver:
+    """``ode`` with the foot current of ``[activation.foot]`` at ``t_a`` (ms) after ``start``, and
+    again every ``period``.
+
+    Refused, on every rank, if a node would not fire: one whose time is before t = 0, or whose v
+    in ``ode`` is not below ``foot.V_th``. So ``ode`` must hold its initial states: load a
+    checkpoint afterwards.
+    """
+    V = t_a.function_space
+    times = dolfinx.fem.Function(V, name=t_a.name)
+    times.x.array[:] = t_a.x.array + ms(conf.start)
+    with naming('activation.method = "eikonal"'):
+        refuse_early(times.x.array[: V.dofmap.index_map.size_local], "nodes", V.mesh.comm)
+    _check_foot_threshold(ode, conf.foot)
+    foot = ExponentialFoot(
+        A=conf.foot.A,
+        tau_F=ms(conf.foot.tau_F),
+        V_th=conf.foot.V_th,
+        duration=ms(conf.foot.duration),
+    )
+    period = None if conf.period is None else ms(conf.period)
+    return FootCurrentODESolver(ode, times, foot, period=period)

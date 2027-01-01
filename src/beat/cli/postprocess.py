@@ -31,12 +31,19 @@ from .runner import (
     IO_BACKEND,
     RESTART_META,
     RESULTS,
+    RUN_META,
+    _compare_with,
     _on_rank0,
     read_restart_meta,
     result_steps,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _recorded_in_run_json(folder: Path) -> str | None:
+    path = folder / RUN_META
+    return json.loads(path.read_text()).get("physics_hash") if path.is_file() else None
 
 
 def _check_matches_run(conf: Config, comm) -> None:
@@ -46,8 +53,9 @@ def _check_matches_run(conf: Config, comm) -> None:
     config, so e.g. an edited ``geometry.dx`` would otherwise crash reading ``results.h5``
     or, on a same-topology mesh, silently produce wrong results. Only what ``physics_hash``
     excludes (``[output]``, ``[postprocess]``, the run length) may differ. The recorded hash is
-    taken from ``restart.json`` or, if the run was killed before its first checkpoint, recomputed
-    from ``config.resolved.toml``; if neither exists the results are refused as unverifiable.
+    taken from ``restart.json`` or, if the run was killed before its first checkpoint, from
+    ``run.json``. beat <= 0.17 recorded none there, and it is recomputed from
+    ``config.resolved.toml``; without that file too the results are refused as unverifiable.
     Checked on rank 0 and broadcast, so every rank raises together.
     """
     folder = conf.output.folder
@@ -57,6 +65,8 @@ def _check_matches_run(conf: Config, comm) -> None:
         meta = folder / RESTART_META
         if meta.is_file():
             recorded = read_restart_meta(folder)["physics_hash"]
+        elif (in_run_json := _recorded_in_run_json(folder)) is not None:
+            recorded = in_run_json
         elif resolved.is_file():
             recorded = physics_hash(load_config(resolved, environ={}, exclude=("postprocess",)))
         else:
@@ -68,7 +78,8 @@ def _check_matches_run(conf: Config, comm) -> None:
             raise ConfigError(
                 f"The config's physics settings differ from the run that wrote "
                 f"{folder / RESULTS} (only [output], [postprocess] and the run length may "
-                f"change for beat post). Compare with {resolved}."
+                f"change for beat post). "
+                + _compare_with(conf)
                 + legacy_defaults_hint(conf, recorded),
             )
 

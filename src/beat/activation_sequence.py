@@ -356,6 +356,36 @@ def _amplitude(
     return float(amplitude.to(f"uA/{mesh_unit}**2").magnitude)
 
 
+def _membrane_stimulus(
+    times: dolfinx.fem.Function,
+    time: dolfinx.fem.Constant,
+    dt: float | dolfinx.fem.Constant,
+    *,
+    amplitude: float | pint.Quantity,
+    duration: float,
+    starts: Sequence[float],
+    chi: float | pint.Quantity | None,
+    mesh_unit: str,
+) -> Stimulus:
+    """A current through the membrane of each cell at its time in ``times`` (DG0, ms; inf is
+    never) after each of ``starts``, each pulse averaged over a window of length ``dt`` centred on
+    ``time``. The rest is as in :meth:`EndocardialActivation.stimulus`."""
+    mesh = times.function_space.mesh
+    amp = _amplitude(amplitude, mesh_unit, chi)
+    dt_c = dt if isinstance(dt, dolfinx.fem.Constant) else dolfinx.fem.Constant(mesh, float(dt))
+
+    def overlap(start: float) -> ufl.core.expr.Expr:
+        t_on = times + start
+        length = ufl.min_value(time + dt_c / 2, t_on + duration) - ufl.max_value(
+            time - dt_c / 2,
+            t_on,
+        )
+        return ufl.max_value(length, 0.0)
+
+    on = [overlap(start) for start in starts]
+    return Stimulus(expr=amp * sum(on[1:], on[0]) / dt_c, dZ=ufl.Measure("dx", domain=mesh))
+
+
 @dataclass(eq=False)
 class EndocardialActivation:
     """An endocardial activation sequence from root sites (by default those of Durrer et al.)
@@ -672,19 +702,16 @@ class EndocardialActivation:
         """
         if duration <= 0:
             raise ValueError(f"duration must be positive, got {duration}")
-        amp = _amplitude(amplitude, self.mesh_unit, chi)
-        dt_c = (
-            dt
-            if isinstance(dt, dolfinx.fem.Constant)
-            else dolfinx.fem.Constant(self.mesh, float(dt))
+        return _membrane_stimulus(
+            self.cell_activation_times,
+            time,
+            dt,
+            amplitude=amplitude,
+            duration=duration,
+            starts=[start],
+            chi=chi,
+            mesh_unit=self.mesh_unit,
         )
-        t_on = self.cell_activation_times + start
-        overlap = ufl.min_value(time + dt_c / 2, t_on + duration) - ufl.max_value(
-            time - dt_c / 2,
-            t_on,
-        )
-        expr = amp * ufl.max_value(overlap, 0.0) / dt_c
-        return Stimulus(expr=expr, dZ=ufl.Measure("dx", domain=self.mesh))
 
     def summary(self) -> dict[str, Any]:
         """Root sites, frame and the range of the stimulus times (collective), e.g. for logging"""

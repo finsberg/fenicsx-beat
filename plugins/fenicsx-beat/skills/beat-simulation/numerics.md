@@ -77,7 +77,8 @@ PETSc's default, 1e-5, is too loose.
 - Coarser meshes (0.5–1 mm and above): calibrate the conductivities so the wave has the wanted speed
   on that mesh (`beat.conduction_velocity.calibrate_conductivities`; in the CLI
   `ep.conductivity.calibrate = { longitudinal = "0.6 mm/ms", transverse = "0.3 mm/ms" }`, cached
-  per mesh size), or use reaction-eikonal, which is built for coarse meshes.
+  per mesh size), or use reaction-eikonal (`activation.method = "eikonal"`), which is built for coarse
+  meshes.
 - Always check propagation in a smoke run, and say which mesh size the result is valid for.
 
 ## Conductivities and units
@@ -94,7 +95,8 @@ PETSc's default, 1e-5, is too loose.
   `beat.conductivities.default_conductivities`; copy their values into `sigma_*` to use them in the
   CLI.
 - $\chi$ (`ep.chi`, e.g. `"1400 cm**-1"`) and $C_m$ (`ep.C_m`, e.g. `"1 uF/cm**2"`) scale the PDE;
-  stimulus amplitudes are current densities (`"uA/cm**2"`). Keep the mesh unit (`geometry.unit`)
+  `activation.amplitude` is a current density: `"uA/cm**3"` for a source that is a volume, `"uA/cm**2"`
+  for a marker on facets. Keep the mesh unit (`geometry.unit`)
   consistent.
 
 ## Backends for the cell-model step
@@ -110,8 +112,10 @@ PETSc's default, 1e-5, is too loose.
 ## MPI and performance
 
 - `mpirun -n N beat run config.toml` or `mpirun -n N python script.py`; results do not depend on N
-  beyond round-off (chaotic problems such as spiral breakup can still diverge).
+  beyond round-off and the solvers' tolerances (eikonal times: about 1e-6 ms; chaotic problems such as spiral breakup can still diverge).
 - Generate a gmsh-based geometry once (`beat geometry config.toml`, serially) before a parallel run.
+- A `random_endocardial` source picks other points on another number of ranks. Under
+  `"eikonal"` a run keeps the points of the run that prepared its activation times.
 - `beat post` can run on any number of ranks, independent of the run.
 - `output.performance = true` writes a timing summary (`performance.json`).
 - The PDE's default solver, CG + algebraic multigrid (`solver.pde.linear_solver = "iterative"`),

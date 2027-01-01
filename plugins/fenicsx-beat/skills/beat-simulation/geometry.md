@@ -20,15 +20,18 @@
 - Fields (a cell type, a scaling): `[fields.<name>]` (`file`, `name`, `element`, optional `values` legend)
   or a field of that name in the geometry file; the table wins. A categorical P1 field (with a legend)
   can give the cell regions: `[cell.layers] source = "field"`, `field = "<name>"`, the regions named by
-  its legend, each with `[cell.regions.<name>] parameters` and its own steady state.
+  its legend, each with `[cell.regions.<name>] parameters` and its own steady state. A scalar P1 field
+  of activation times goes in `activation.times` or a `field` source; its `unit` (`"s"` or `"ms"`) is
+  applied. Write such a file with `io4dolfinx.write_function(..., on_input_mesh=True)`: without it the
+  values are read back in the wrong order, with no error.
 - `geometry.unit` is the length unit of the mesh coordinates (e.g. `"mm"`, `"cm"`); everything else
-  (conductivities, $\chi$, stimulus boxes, electrode positions) is interpreted against it. Match it to
+  (conductivities, $\chi$, the boxes and points of the activation sources, electrode positions) is interpreted against it. Match it to
   the generator's numbers: `biv_ellipsoid` dimensions are in cm (set `geometry.unit = "cm"`);
   `lv_ellipsoid`'s defaults are mm-sized, but the `lv_endocardial` template gives cm-sized radii with
   `geometry.unit = "cm"`; `ukb` is in mm. A wrong unit scales the heart by 10 and mis-scales the
   conductivities.
 - Markers: `lv_ellipsoid` has `ENDO`, `EPI`, `BASE`; `biv_ellipsoid` and `ukb` have `LV`, `RV`, `EPI`
-  and base markers (no `ENDO`) — stimulate `LV` and `RV` separately.
+  and base markers (no `ENDO`) — stimulate them with two `marker` sources, `LV` and `RV`.
 - `geometry.fibers` chooses the fibre field: from the geometry (rule-based / LDRB for the
   cardiac shapes), along an axis, or isotropic.
 - gmsh-based types are generated once and cached in `geometry.folder/<hash>/`; run `beat geometry
@@ -107,17 +110,20 @@ command that failed, and the full error. In the meantime offer a conversion rout
 
 ### 3. What the problem needs from the mesh
 
-- **Stimulus**: markers for the stimulated region (e.g. LV/RV endocardium facets), or a box/point in
-  mesh coordinates.
+- **Activation**: markers for the region it starts from (e.g. LV/RV endocardium facets), or a
+  box/point in mesh coordinates.
 - **Fibres**: from the file (a vector field), or computed with LDRB (`ldrb`, fenicsx-ldrb), which
   needs endocardium/epicardium/base markers. Without fibres, conduction is isotropic — say so.
 - **Cell layers / regions**: endo/mid/epi via `beat.utils.expand_layer` /
   `beat.utils.expand_layer_biv` (needs endocardium/epicardium markers; in the CLI `[cell.layers]
   source = "rule"`), a categorical field (`source = "field"`), or cell tags already in the file
   (`source = "cell_tags"`).
-- **The Durrer-like sequence** (`beat.activation_sequence.EndocardialActivation.from_geometry`)
-  needs facet markers `LV`, `RV` and `EPI` (and base markers) in the geometry's `markers`.
-  For reaction-eikonal, `volume_activation_times(velocities, (f0, s0, n0))` on it returns a P1
+- **The Durrer-like sequence** (a `durrer` source of `[activation]`; in Python
+  `beat.activation_sequence.EndocardialActivation.from_geometry`) needs a 3-D mesh of both ventricles
+  with facet markers for the two endocardial surfaces (`LV` and `RV`, or in the CLI also `LV_ENDO` and
+  `RV_ENDO`), `EPI` and the base in the geometry's `markers`. In the CLI it also needs `anterior`: the
+  cell marker of a region in front of the heart, such as the pulmonary valve, or a point.
+  For reaction-eikonal in Python, `volume_activation_times(velocities, (f0, s0, n0))` on it returns a P1
   activation time through the wall, to pass as `t_a` to `FootCurrentODESolver`.
 - **Resolution**: compare the edge length with [numerics.md](numerics.md) (mesh size); a coarse
   clinical mesh may need refinement, calibrated conductivities or reaction-eikonal.
@@ -132,7 +138,7 @@ epicardium, base) and offer, in this order:
 2. classify the boundary facets geometrically (e.g. the base as the flat cut at the top, the
    endocardial surfaces as the inner surfaces of the cavities via connected components of the
    boundary), then show the user a picture of each candidate surface (pyvista) and get confirmation before using it;
-3. choose a setup that needs no markers: a `box` stimulus or an eikonal `beat.eikonal.Source` with a
+3. choose a setup that needs no markers: a `box` or `point` source, or in Python an eikonal `beat.eikonal.Source` with a
    point/region function in mesh coordinates, isotropic conduction, a single cell type — and say
    what that loses (fibres, layers, the Durrer sequence).
 

@@ -273,7 +273,11 @@ def define_stimulus(
     return Stimulus(dZ=dZ, marker=marker, expr=I_s)
 
 
-def near(a: ufl.Coefficient, b: ufl.Coefficient, tol: float = 1e-12) -> ufl.core.expr.Expr:
+def near(
+    a: ufl.core.expr.Expr | float,
+    b: ufl.core.expr.Expr | float,
+    tol: float = 1e-12,
+) -> ufl.core.expr.Expr:
     return ufl.And(ufl.ge(a, b - tol), ufl.le(a, b + tol))
 
 

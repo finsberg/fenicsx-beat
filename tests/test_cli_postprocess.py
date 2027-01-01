@@ -42,10 +42,10 @@ def _run_with_timeout(fn, *args, seconds=60, **kwargs):
         signal.signal(signal.SIGALRM, previous)
 
 
-def _run_config(tmp_path, postprocess):
+def _run_config(tmp_path, postprocess, **over):
     """``beat run`` of the minimal config with this ``[postprocess]``; its loaded config."""
     tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
-    data = minimal_config_dict(tmp_path, postprocess=postprocess)
+    data = minimal_config_dict(tmp_path, postprocess=postprocess, **over)
     path = tmp_path / "config.toml"
     if MPI.COMM_WORLD.rank == 0:
         path.write_text(toml.dumps(data))
@@ -167,6 +167,29 @@ def test_post_ecg_csv(finished, monkeypatch):
     assert not (post / "ecg_leads.csv").exists()
     # Written once, on one rank.
     assert sum(MPI.COMM_WORLD.allgather(writes), []) == ["ecg.csv"]
+
+
+@pytest.mark.postprocess
+def test_post_ecg_of_a_run_without_a_pde(tmp_path):
+    """No PDE used the conductivities of the run: the ECG takes them from the config."""
+    recipe = MPI.COMM_WORLD.bcast(tmp_path, root=0) / "eikonal.toml"
+    if MPI.COMM_WORLD.rank == 0:
+        edge = {"type": "box", "min": [0.0, 0.0], "max": [0.25, 1.0]}
+        table = {"velocity": {"fibre": "0.6 mm/ms"}}
+        recipe.write_text(toml.dumps({"source": [edge], "eikonal": table}))
+    MPI.COMM_WORLD.barrier()
+    foot = {"A": 0.01, "tau_F": "0.1 ms", "V_th": 0.5, "duration": "1 ms"}
+    conf = _run_config(
+        tmp_path,
+        postprocess={},
+        activation={"file": str(recipe), "method": "eikonal", "foot": foot},
+        solver={"dt": "0.1 ms", "end_time": "1 ms", "pde": {"type": "none"}},
+    )
+    header, rows = _post_ecg(conf, electrodes=_ELECTRODES)
+    assert header == ["time", "E1", "E2", "RL"]
+    assert len(rows) == 11
+    np.testing.assert_allclose(rows, _expected_potentials(conf, _ELECTRODES), rtol=1e-12)
+    assert np.abs(rows[-1][1:]).max() > 0  # the wave is on its way
 
 
 @pytest.mark.postprocess
@@ -404,8 +427,8 @@ def test_post_rejects_config_changed_since_run(finished, fn):
     )
     with pytest.raises(ConfigError, match="config.resolved.toml"):
         fn(changed, MPI.COMM_WORLD)
-    # Without restart.json (run killed before its first checkpoint) the check falls back to
-    # config.resolved.toml.
+    # Without restart.json (run killed before its first checkpoint) the check takes the hash of
+    # run.json.
     if MPI.COMM_WORLD.rank == 0:
         (finished.output.folder / "restart.json").unlink()
     MPI.COMM_WORLD.barrier()
@@ -416,7 +439,8 @@ def test_post_rejects_config_changed_since_run(finished, fn):
 
 @pytest.mark.postprocess
 def test_post_without_restart_json_ignores_the_resolved_postprocess(finished):
-    """beat 0.7.x wrote its default ``[postprocess] sigma_b = 1.0`` into config.resolved.toml.
+    """beat 0.7.x wrote its default ``[postprocess] sigma_b = 1.0`` into config.resolved.toml,
+    and no hash into run.json.
     Without restart.json, beat post checks the physics against that file, whose [postprocess]
     is outside the physics hash and is not read; the physics are still checked."""
     folder = finished.output.folder
@@ -426,6 +450,9 @@ def test_post_without_restart_json_ignores_the_resolved_postprocess(finished):
         data["postprocess"]["sigma_b"] = 1.0
         resolved.write_text(toml.dumps(data))
         (folder / "restart.json").unlink()
+        record = json.loads((folder / "run.json").read_text())
+        del record["physics_hash"]
+        (folder / "run.json").write_text(json.dumps(record))
     MPI.COMM_WORLD.barrier()
     run_post(finished, MPI.COMM_WORLD)
     assert (folder / "post" / "activation_time.bp").exists()
@@ -433,6 +460,19 @@ def test_post_without_restart_json_ignores_the_resolved_postprocess(finished):
     changed = load_config(folder.parent / "config.toml", environ={}, sets=["geometry.dx=0.5"])
     with pytest.raises(ConfigError, match="config.resolved.toml"):
         run_post(changed, MPI.COMM_WORLD)
+
+
+@pytest.mark.postprocess
+def test_post_without_a_checkpoint_sees_an_edited_recipe(finished):
+    """config.resolved.toml names the recipe, whose edit it cannot show; run.json's hash does."""
+    folder = finished.output.folder
+    if MPI.COMM_WORLD.rank == 0:
+        (folder / "restart.json").unlink()
+        moved = {"type": "box", "min": [0.0, 0.0], "max": [0.6, 0.6]}
+        finished.activation.file.write_text(toml.dumps({"source": [moved]}))
+    MPI.COMM_WORLD.barrier()
+    with pytest.raises(ConfigError, match="physics settings differ"):
+        run_post(finished, MPI.COMM_WORLD)
 
 
 @pytest.mark.postprocess
@@ -498,6 +538,7 @@ def test_post_of_a_beat_0_13_run_names_the_keys_to_add(tmp_path):
     MPI.COMM_WORLD.barrier()
     with pytest.raises(ConfigError, match="config.resolved.toml") as e:
         run_post(load_config(path, environ={}), MPI.COMM_WORLD)
+    assert f"activation.file ({tmp_path / 'activation.toml'})" in str(e.value)
     assert 'scheme = "generalized_rush_larsen" under [cell]' in str(e.value)
     assert 'splitting = "godunov" under [solver]' in str(e.value)
     assert 'linear_solver = "direct" under [solver.pde]' in str(e.value)

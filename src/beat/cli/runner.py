@@ -3,7 +3,8 @@
 Output folder layout (``conf.output.folder``)::
 
     config.resolved.toml   the fully resolved configuration of the (latest) run
-    run.json               run metadata (versions, ranks, status: running/finished/failed)
+    run.json               run metadata (versions, ranks, physics hash, status:
+                           running/finished/failed)
     results.h5             io4dolfinx: ``v`` (+ ``output.fields``) every ``output.save_every``
     restart.h5             io4dolfinx: ``v`` and every ODE state (``state_<name>``)
     restart.json           the latest checkpoint, under the key ``"ep"``: t, step, mesh (the
@@ -49,8 +50,15 @@ import h5py
 import io4dolfinx
 import numpy as np
 
-from ..monodomain_solver import SplittingSolver
+from ..monodomain_solver import ODESolver, SplittingSolver
 from ..telemetry import NullMonitor, PerformanceMonitor
+from .activation import (
+    PREPARED_FOLDER,
+    activation_times,
+    ensure_prepared,
+    prescribed_parameters,
+    warn_of_cell_stimulus,
+)
 from .calibration import FOLDER as CALIBRATION_FOLDER
 from .calibration import conductivities as resolve_conductivities
 from .cellmodel import CellModel, build_cell_model, build_regions, state_index
@@ -59,7 +67,8 @@ from .fields import lookup_field
 from .geometry import CLIGeometry, build_conductivity, build_geometry, mesh_unit
 from .log import add_logfile_handler, remove_logfile_handlers
 from .overrides import dump_config, legacy_defaults_hint, physics_hash
-from .solvers import build_ode, build_pde, check_backends_available, ode_space
+from .solvers import build_ode, build_pde, check_backends_available, ode_space, with_foot
+from .sources import Recipe, config_recipe
 from .stimulus import StimulusSet, build_stimuli
 
 logger = logging.getLogger(__name__)
@@ -89,16 +98,29 @@ class Simulation:
     conf: Config
     geo: CLIGeometry
     time: dolfinx.fem.Constant
+    #: ``None`` with ``[solver.pde] type = "none"``
     pde: Any
     ode: Any
     solver: SplittingSolver
     cell: CellModel
     stimuli: StimulusSet
     V_ode: Any
+    #: The sources of [activation] when the simulation was built, and the hash of the physics then.
+    #: Neither is read again: editing the recipe during a run changes nothing of the run.
+    recipe: Recipe | None
+    physics_hash: str
     #: ``g_il``, ``g_it``, ``g_el``, ``g_et`` the PDE was built with
     conductivities: dict[str, Any] | None = None
+    #: The hash of the prepared activation times and the number of ranks they were computed on
+    #: (``Prepared``), if the run uses any
+    activation_times: dict[str, Any] | None = None
     #: The mesh group of results.h5 and restart.h5 this build writes (see :func:`mesh_name`).
     mesh: str = MESH
+
+    @property
+    def v(self) -> dolfinx.fem.Function:
+        """The transmembrane potential (:attr:`beat.monodomain_solver.SplittingSolver.v`)."""
+        return self.solver.v
 
 
 # Everything beat itself writes into an output folder (``beat run``: results, restarts,
@@ -118,10 +140,10 @@ _ARTIFACT_NAMES = (
     "output_all_cpus.log",
     "post",
 )
-# The content-hashed caches (``cell_model_<hash>.py``, ``init_states/``, ``calibration/``) are
-# beat's too but are *kept* by --overwrite: they are always valid for their hash, and they are
-# built (as part of validating the config) before the old results are wiped.
-_CACHE_NAMES = ("init_states", CALIBRATION_FOLDER)
+# The content-hashed caches (``cell_model_<hash>.py``, ``init_states/``, ``calibration/`` and
+# ``activation/``) are beat's too but are *kept* by --overwrite: they are always valid for their
+# hash, and they are built (as part of validating the config) before the old results are wiped.
+_CACHE_NAMES = ("init_states", CALIBRATION_FOLDER, PREPARED_FOLDER)
 _CACHE_GLOBS = ("cell_model_*.py",)
 
 
@@ -327,6 +349,25 @@ def merge_meshes(
     return True
 
 
+def _compare_with(conf: Config) -> str:
+    """Where to look when the physics differ from those of the run in ``output.folder``."""
+    text = f"Compare with {conf.output.folder / 'config.resolved.toml'}"
+    if conf.activation is not None and conf.activation.file is not None:
+        text += (
+            f", and check activation.file ({conf.activation.file}), of which it holds only the path"
+        )
+    return text + "."
+
+
+def _restart_refusal(conf: Config, recorded_hash: str) -> str:
+    return (
+        "Cannot restart: the physics settings differ from the original run "
+        "(only solver.end_time/num_beats/BCL, [output] and [postprocess] may change). "
+        + _compare_with(conf)
+        + legacy_defaults_hint(conf, recorded_hash)
+    )
+
+
 def _output_decision(conf: Config, restart: bool, overwrite: bool) -> tuple[str, str]:
     """Decide (on one rank, from the filesystem) what :func:`prepare_output` must do.
 
@@ -346,12 +387,7 @@ def _output_decision(conf: Config, restart: bool, overwrite: bool) -> tuple[str,
         except ConfigError as e:
             return "error", str(e)
         if meta.get("physics_hash") != current:
-            return "error", (
-                "Cannot restart: the physics settings differ from the original run "
-                "(only solver.end_time/num_beats/BCL, [output] and [postprocess] may change). "
-                f"Compare with {folder / 'config.resolved.toml'}."
-                + legacy_defaults_hint(conf, meta.get("physics_hash", ""))
-            )
+            return "error", _restart_refusal(conf, meta.get("physics_hash", ""))
         return "restart", ""
     if (folder / RESULTS).exists() or (folder / RESTART_META).exists():
         if not overwrite:
@@ -416,20 +452,31 @@ def build_simulation(
     monitor=None,
     *,
     prepare: bool = True,
+    restart: bool = False,
 ) -> Simulation:
     """Build every model/solver the run needs.
 
-    ``prepare=False`` refuses a ``type = "file"`` geometry whose file is missing or older than
-    its recipe, instead of building it.
+    ``prepare=False`` refuses a ``type = "file"`` geometry or prepared activation times that are
+    missing or out of date, instead of building them. A ``restart`` never computes activation
+    times: it continues with the times the run started with, or is refused.
 
     ``check_backends_available`` must run before *any* UFL form is processed: Irksome has to be
     imported before UFL forms are built (import-order requirement), and a missing optional
     backend should surface as a ConfigError before any expensive set-up.
     """
     check_backends_available(conf.solver, comm)
+    recipe = config_recipe(conf)
     # The geometry first: the cell model's caches go into the output folder, which a run that
     # `--no-prepare` refuses must not create.
     geo = build_geometry(conf.geometry, comm, prepare=prepare)
+    prepared = ensure_prepared(conf, recipe, geo, comm, prepare=prepare, restart=restart)
+    method = None if conf.activation is None else conf.activation.method
+    t_a = None
+    if method == "eikonal":
+        assert recipe is not None  # config_recipe
+        t_a = activation_times(conf, recipe, geo, comm, prepared)
+    # Not before: the hash of a geometry file depends on the unit it records.
+    physics = physics_hash(conf, recipe)
     V_ode = ode_space(geo.mesh)
     layers = conf.cell.layers
     field = None
@@ -439,14 +486,44 @@ def build_simulation(
     cell = build_cell_model(conf.cell, conf.output.folder, comm, region_ids=regions.ids)
     for name in conf.output.fields:
         state_index(cell, name)
+    node_parameters = None
+    if method == "prescribed":
+        node_parameters = prescribed_parameters(conf, geo, cell, comm, regions.markers)
+    elif method is not None:
+        warn_of_cell_stimulus(cell, conf.cell)
     unit = mesh_unit(conf, geo)
     time = dolfinx.fem.Constant(geo.mesh, dolfinx.default_scalar_type(0.0))
-    stimuli = build_stimuli(conf.stimulus, geo, conf.ep, time, unit, conf.solver.t_end_ms())
+    stimuli = build_stimuli(
+        conf,
+        recipe,
+        geo,
+        time,
+        unit,
+        conf.solver.t_end_ms(),
+        comm=comm,
+        prepared=prepared,
+    )
     g = resolve_conductivities(conf, geo, comm, cell)
     M = build_conductivity(conf.ep, geo, conf.geometry.fibers, g)
     C_m = conf.ep.C_m.to(f"uF/{unit}**2").magnitude
-    pde: Any = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
-    ode = build_ode(conf.solver, cell, regions.markers, pde, time, monitor=monitor)
+    pde: Any = None
+    if conf.solver.pde.type != "none":
+        pde = build_pde(conf.solver, geo.mesh, time, M, stimuli, C_m=C_m, monitor=monitor)
+    v_pde = None if pde is None else pde.v
+    cells = build_ode(
+        conf.solver,
+        cell,
+        regions.markers,
+        geo.mesh,
+        v_pde,
+        time,
+        monitor=monitor,
+        node_parameters=node_parameters,
+    )
+    ode: ODESolver = cells
+    if t_a is not None:
+        assert conf.activation is not None
+        ode = with_foot(cells, t_a, conf.activation)
     # SolverConfig's validator always resolves merge_half_steps to a bool
     assert conf.solver.merge_half_steps is not None
     solver = SplittingSolver(
@@ -456,7 +533,23 @@ def build_simulation(
         merge_half_steps=conf.solver.merge_half_steps,
         monitor=monitor or NullMonitor(),
     )
-    return Simulation(conf, geo, time, pde, ode, solver, cell, stimuli, V_ode, g)
+    return Simulation(
+        conf=conf,
+        geo=geo,
+        time=time,
+        pde=pde,
+        ode=ode,
+        solver=solver,
+        cell=cell,
+        stimuli=stimuli,
+        V_ode=V_ode,
+        recipe=recipe,
+        physics_hash=physics,
+        conductivities=g,
+        activation_times=(
+            None if prepared is None else {"sha256": prepared.times, "ranks": prepared.ranks}
+        ),
+    )
 
 
 def _write(sim: Simulation, path: Path, f: dolfinx.fem.Function, t: float, name: str) -> None:
@@ -474,7 +567,7 @@ def _write(sim: Simulation, path: Path, f: dolfinx.fem.Function, t: float, name:
 
 def _save_results(sim: Simulation, t: float) -> None:
     path = sim.conf.output.folder / RESULTS
-    _write(sim, path, sim.pde.state, t, "v")
+    _write(sim, path, sim.v, t, "v")
     if sim.conf.output.fields:
         funcs = sim.ode.states_to_dolfin(sim.cell.state_names)
         for name in sim.conf.output.fields:
@@ -509,7 +602,8 @@ def _write_restart(sim: Simulation, t: float, step: int, write_data: bool = True
                 "t": t,
                 "step": step,
                 "mesh": sim.mesh,
-                "physics_hash": physics_hash(sim.conf),
+                "physics_hash": sim.physics_hash,
+                "activation_times": sim.activation_times,
                 "functions": [name for name, _ in functions],
                 "state_names": sim.cell.state_names,
                 "solver": sim.solver.restart_metadata(),
@@ -517,6 +611,86 @@ def _write_restart(sim: Simulation, t: float, step: int, write_data: bool = True
         },
         sim.geo.mesh.comm,
     )
+
+
+def _check_restart_physics(sim: Simulation) -> None:
+    """Refuse to continue a checkpoint with other physics than its own.
+
+    decide_output has compared them already, but it and build_simulation each read
+    activation.file: an edit in between must not go unseen.
+    """
+    recorded = read_restart_meta(sim.conf.output.folder).get("physics_hash", "")
+    if sim.geo.mesh.comm.allreduce(recorded != sim.physics_hash, op=MPI.LOR):
+        raise ConfigError(_restart_refusal(sim.conf, recorded))
+
+
+def _check_restart_activation(sim: Simulation) -> None:
+    """Refuse to continue a checkpoint with other prepared activation times than its own.
+
+    The physics hash does not see them: prepared again after the checkpoint, on another number of
+    ranks or by another beat, they may differ although the config is the same.
+    """
+    folder, used = sim.conf.output.folder, sim.activation_times
+    recorded = read_restart_meta(folder).get("activation_times")
+    if used is None or recorded is None:  # none are used, or a checkpoint without the hash
+        return
+    if sim.geo.mesh.comm.allreduce(recorded["sha256"] != used["sha256"], op=MPI.LOR):
+        raise ConfigError(
+            f"Cannot restart: the activation times were prepared again since the run in {folder} "
+            f"started, on {used['ranks']} MPI ranks (the run's own: {recorded['ranks']}), and may "
+            "differ. Put the original file back; or delete the new one and run `beat activation` "
+            f"on {recorded['ranks']} ranks; or start the run again",
+        )
+
+
+def _recorded_conductivities(path: Path, comm) -> dict[str, float] | None:
+    """The calibrated conductivities (S/m) a run recorded in its results file ``path``; None if
+    there are none, or no file."""
+    found: dict[str, float] = {}
+
+    def read() -> None:
+        if not path.exists():
+            return
+        try:
+            recorded = io4dolfinx.read_attributes(
+                path,
+                MPI.COMM_SELF,
+                CONDUCTIVITY_ATTRIBUTES,
+                backend=IO_BACKEND,
+            )
+        except KeyError:  # killed before it wrote them, or between a merge and writing them again
+            return
+        found.update({k: float(np.ravel(v)[0]) for k, v in recorded.items()})
+
+    _on_rank0(comm, OSError, read)
+    return comm.bcast(found, root=0) or None
+
+
+def _check_restart_conductivities(sim: Simulation) -> None:
+    """Refuse to continue a run with other calibrated conductivities than it recorded.
+
+    The physics hash holds the targets of the calibration, not its result, which another version
+    of beat may find differently.
+    """
+    if sim.conf.ep.conductivity.calibrate is None:
+        return
+    assert sim.conductivities is not None
+    path = sim.conf.output.folder / RESULTS
+    recorded = _recorded_conductivities(path, sim.geo.mesh.comm)
+    if recorded is None:
+        return
+    now = {k: float(v.to("S/m").magnitude) for k, v in sim.conductivities.items()}
+    differ = [
+        f"{k} {recorded.get(k, np.nan):.6g} (now {g:.6g})"
+        for k, g in now.items()
+        if not abs(recorded.get(k, np.nan) - g) <= 1e-6 * abs(g)
+    ]
+    if differ:
+        raise ConfigError(
+            f"Cannot restart: the conductivities (S/m) recorded in {path} were calibrated "
+            f"differently, probably by another version of beat: {', '.join(differ)}. The run "
+            "cannot go on with other conductivities: start the run again, with --overwrite",
+        )
 
 
 def _load_restart(sim: Simulation) -> tuple[int, float, np.ndarray]:
@@ -582,7 +756,7 @@ def _merge_outputs(sim: Simulation) -> None:
 
     def result(name: str) -> dolfinx.fem.Function:
         # Everything but v in results.h5 is an ODE state (output.fields), on the ODE space.
-        space = sim.pde.state.function_space if name == "v" else sim.V_ode
+        space = sim.v.function_space if name == "v" else sim.V_ode
         return dolfinx.fem.Function(space)
 
     spaces = {
@@ -611,8 +785,8 @@ def run(
 ) -> Path:
     """Run the simulation described by ``conf``; return the output folder.
 
-    ``prepare=False`` (``--no-prepare``) refuses a geometry file that is missing or stale with
-    respect to its recipe instead of building it.
+    ``prepare=False`` (``--no-prepare``) refuses a geometry file or prepared activation times that
+    are missing or stale instead of building them. A ``restart`` refuses such times too.
 
     Raises :class:`ConfigError` (exit code 1) for configuration problems and
     :class:`SolverFailure` (exit code 2) for anything failing at runtime.
@@ -623,17 +797,22 @@ def run(
     """
     action = decide_output(conf, restart=restart, overwrite=overwrite, comm=comm)
     folder = conf.output.folder
-    if conf.solver.num_beats is not None and not any(s.period for s in conf.stimulus):
+    paced = conf.activation is not None and conf.activation.period is not None
+    if conf.solver.num_beats is not None and not paced:
         logger.warning(
             f"solver.num_beats/BCL only set the run length ({conf.solver.t_end_ms()} ms); BCL "
-            "does not pace the tissue and no [[stimulus]] has a period. Set a stimulus "
-            "`period` (e.g. equal to BCL) to pace every beat.",
+            "does not pace the tissue and [activation] has no period. Set activation.period "
+            "(e.g. equal to BCL) to pace every beat.",
         )
     for warning in config_warnings(conf):
         logger.warning(warning)
     monitor = PerformanceMonitor(comm=comm) if conf.output.performance else None
     try:
-        sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare)
+        sim = build_simulation(conf, comm, monitor=monitor, prepare=prepare, restart=restart)
+        if restart:
+            _check_restart_physics(sim)
+            _check_restart_activation(sim)
+            _check_restart_conductivities(sim)
     except (ConfigError, SolverFailure):
         raise
     except Exception as e:
@@ -692,6 +871,7 @@ def _run(sim: Simulation, comm, restart: bool, monitor) -> Path:
         "n_ranks": comm.size,
         "start": datetime.datetime.now().isoformat(),
         "restart": restart,
+        "physics_hash": sim.physics_hash,
         "status": "running",
     }
     calibrated = sim.conductivities if conf.ep.conductivity.calibrate is not None else None
@@ -773,7 +953,7 @@ def _time_loop(sim: Simulation, restart: bool) -> None:
             update()
         sim.solver.step((t, t + dt))
         # Collective check: every rank must agree, so no rank raises alone.
-        finite = bool(np.all(np.isfinite(sim.pde.state.x.array)))
+        finite = bool(np.all(np.isfinite(sim.v.x.array)))
         if not comm.allreduce(finite, op=MPI.LAND):
             raise SolverFailure(f"Non-finite transmembrane potential at t={t + dt} ms")
         if ckpt_stride and (step + 1) % ckpt_stride == 0 and step + 1 < n_steps:

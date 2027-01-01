@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
 from . import config as c
+from . import sources as s
 
 SECTIONS: list[tuple[str, list[type[BaseModel]]]] = [
     (
@@ -40,14 +41,30 @@ SECTIONS: list[tuple[str, list[type[BaseModel]]]] = [
     ("[ep]", [c.EPConfig, c.ConductivityConfig, c.CalibrateConfig]),
     ("[cell]", [c.CellConfig, c.SteadyStateConfig, c.RegionConfig]),
     ("[cell.layers]", [c.FieldLayers, c.RuleLayers, c.CellTagLayers]),
-    ("[[stimulus]]", [c.MarkerStimulus, c.BoxStimulus, c.RandomEndocardialStimulus]),
+    ("[activation]", [c.ActivationConfig, c.FootConfig]),
+    (
+        "[[activation.source]]",
+        [
+            c.BoxSource,
+            c.PointSource,
+            c.MarkerSource,
+            c.RandomEndocardialSource,
+            c.DurrerSource,
+            c.AnteriorRegion,
+            c.AnteriorPoint,
+            c.FieldSource,
+        ],
+    ),
+    ("[activation.eikonal]", [c.EikonalConfig, c.EikonalVelocity]),
     ("[solver]", [c.SolverConfig]),
-    ("[solver.pde]", [c.ThetaPDE, c.IrksomePDE]),
+    ("[solver.pde]", [c.ThetaPDE, c.IrksomePDE, c.NoPDE]),
     ("[solver.ode]", [c.DolfinODE, c.IrksomeODE, c.ExternalOperatorODE]),
     ("[output]", [c.OutputConfig]),
     ("[fields.<name>]", [c.FieldConfig]),
     ("[postprocess]", [c.PostprocessConfig]),
     ("[postprocess.ecg]", [c.ECGConfig]),
+    # A file of its own, with the tables above at its top level
+    ("activation.toml", [s.Recipe]),
 ]
 
 
@@ -144,7 +161,8 @@ def render_reference() -> str:
     lines = [
         "# CLI configuration reference",
         "",
-        "Generated from `beat.cli.config` by `scripts/gen_cli_reference.py` -- do not edit.",
+        "Generated from `beat.cli.config` and `beat.cli.sources` by "
+        "`scripts/gen_cli_reference.py` -- do not edit.",
         'Quantities are strings with units, e.g. `"0.05 ms"`.',
         "",
     ]
@@ -153,7 +171,9 @@ def render_reference() -> str:
         for model in models:
             fields = model.model_fields
             type_field = fields.get("type") or fields.get("method") or fields.get("source")
-            tag = f" (`{type_field.default}`)" if type_field is not None else ""
+            tag = ""
+            if type_field is not None and not type_field.is_required():
+                tag = f" (`{type_field.default}`)"
             lines += [f"### {model.__name__}{tag}", ""]
             if model.__doc__:
                 lines += [inspect.cleandoc(typing.cast(str, model.__doc__)), ""]

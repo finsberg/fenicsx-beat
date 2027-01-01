@@ -492,7 +492,8 @@ class BaseModel:
         if not self.parameters["lump_mass"]:
             return u * w * self.dx
 
-        element = w.ufl_function_space().ufl_element()
+        # A basix element: newer ufl types ufl_element() as its abstract base
+        element = cast("basix.ufl._ElementBase", w.ufl_function_space().ufl_element())
         if (
             element.element_family != basix.ElementFamily.P
             or element.discontinuous

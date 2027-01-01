@@ -121,10 +121,10 @@ def is_orthotropic(conductivities: dict) -> bool:
 
 
 def conductivity_tensor(
-    s_l: float,
-    s_t: float,
+    s_l: float | ufl.core.expr.Expr,
+    s_t: float | ufl.core.expr.Expr,
     f0: dolfinx.fem.Constant | dolfinx.fem.Function,
-    s_n: float | None = None,
+    s_n: float | ufl.core.expr.Expr | None = None,
     s0: dolfinx.fem.Constant | dolfinx.fem.Function | None = None,
     n0: dolfinx.fem.Constant | dolfinx.fem.Function | None = None,
 ):

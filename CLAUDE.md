@@ -105,10 +105,19 @@ Operator-split PDE/ODE solve per timestep:
 - **Telemetry** (`telemetry.py`): `BaseMonitor`/`NullMonitor`/`PerformanceMonitor`, threaded through
   `step()` via `monitor.track_time(...)`.
 - **CLI** (`cli/`, entry point `beat`, `cli` extra): TOML-config-driven `init --template`/
-  `validate-config`/`geometry`/`run`/`post`/`version` (`config.py` pydantic models,
-  `overrides.py` TOML < `BEAT_*` env < `--set` < flags, `runner.py`, `templates/`). Docs:
+  `validate-config`/`geometry`/`activation`/`run`/`post`/`version` (`config.py` pydantic models,
+  `overrides.py` TOML < `BEAT_*` env < `--set` < flags, `runner.py`, `templates/`). `[activation]`
+  has its sources (`[[activation.source]]`, `[activation.eikonal]`) or names a recipe with them
+  (`file`; `sources.py` reads either into a `Recipe`; no dolfinx there, as in `config.py`), and a
+  `method`: `stimulus` (`stimulus.py`, PDE stimuli), `eikonal` (foot
+  current, `solvers.with_foot`) or `prescribed` (the cells' own stimulus per node, no sources).
+  `activation.py` finds each source's cells and computes the times that `eikonal` and `durrer`
+  sources need into `<output>/activation/<hash>.h5`, or `<recipe stem>-<hash>.h5` beside a recipe (`beat
+  activation`; `beat run` when stale, never with `--no-prepare` or `--restart`). `restart.json` holds
+  the hash of the times. Raise `PREPARED_FORMAT` there when the way those times
+  are computed changes. Docs:
   `docs/cli.md`, `docs/cli_cluster.md`, `docs/cli_reference.md` (regenerate with
-  `python scripts/gen_cli_reference.py` after changing `cli/config.py`). `overrides.py`, `log.py`,
+  `python scripts/gen_cli_reference.py` after changing `cli/config.py` or `cli/sources.py`). `overrides.py`, `log.py`,
   `_on_rank0`, the output-folder handling, the geometry cache and the io4dolfinx mesh-group helpers
   (`mesh_name`/`mesh_names`/`result_steps`/`merge_meshes`: each build of the mesh writes its own
   group, merged when a run finishes) are **copied into fenicsx-pulse's `pulse.cli`** with identical names — keep them in sync until they are extracted into a shared

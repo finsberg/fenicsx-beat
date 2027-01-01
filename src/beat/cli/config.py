@@ -7,15 +7,17 @@ tests. Everything with a physical unit is a pint quantity (``"<value> <unit>"`` 
 import logging
 import math
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 import pint
 from pint import Quantity
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Discriminator,
     Field,
+    FiniteFloat,
     Tag,
     field_validator,
     model_validator,
@@ -35,6 +37,24 @@ InvLength = Annotated[Quantity, PydanticPintQuantity("cm**-1")]
 Capacitance = Annotated[Quantity, PydanticPintQuantity("uF/cm**2")]
 #: A conduction velocity; a bare number is mm/ms
 Velocity = Annotated[Quantity, PydanticPintQuantity("mm/ms", strict=False)]
+
+
+def _positive(q: Quantity) -> Quantity:
+    if not q.magnitude > 0:
+        raise ValueError(f"must be positive, got {q}")
+    return q
+
+
+def _not_negative(q: Quantity) -> Quantity:
+    if not q.magnitude >= 0:
+        raise ValueError(f"must not be negative, got {q}")
+    return q
+
+
+PositiveTime = Annotated[Time, AfterValidator(_positive)]
+PositiveVelocity = Annotated[Velocity, AfterValidator(_positive)]
+#: A length that is not negative (a radius)
+Length = Annotated[Quantity, PydanticPintQuantity("mm"), AfterValidator(_not_negative)]
 
 
 class ConfigError(ValueError):
@@ -535,15 +555,14 @@ class CellConfig(_Base):
         return self
 
 
-# --- stimulus ---------------------------------------------------------------------------
+# --- activation -------------------------------------------------------------------------
 
 
 def _check_current_density(v: str, dims: tuple[int, ...] = (2, 3)) -> str:
     """Check ``v`` is a current per length**k for some k in ``dims``.
 
     The effective stimulus dimension (see ``beat.stimulation.compute_effective_dim``) is only
-    ever 2 (a facet marker) or 3 (a cell marker, box or random_endocardial), so a current per
-    length (k = 1) is never valid.
+    ever 2 (facets, the membrane) or 3 (cells), so a current per length (k = 1) is never valid.
     """
     try:
         q = ureg.Quantity(v)
@@ -557,60 +576,38 @@ def _check_current_density(v: str, dims: tuple[int, ...] = (2, 3)) -> str:
     raise ValueError(f"amplitude must be a current density (e.g. {expected}), got {v!r}")
 
 
-class _StimulusBase(_Base):
-    # Allowed length exponents of the amplitude's current density (see _check_current_density).
-    _amplitude_dims: ClassVar[tuple[int, ...]] = (2, 3)
+class FootConfig(_Base):
+    """The exponential foot current (beat.reaction_eikonal.ExponentialFoot) that starts the
+    action potential at each node's activation time. Read by `method = "eikonal"`."""
 
-    amplitude: str = Field(
-        description="Current density: uA/cm**2 for a marker stimulus on a facet marker, "
-        "uA/cm**3 for a marker stimulus on a cell marker and for box/random_endocardial "
-        "stimuli (any mesh dimension); see beat.stimulation.define_stimulus",
+    A: float = Field(default=0.91, description="Amplitude (mV)")
+    tau_F: PositiveTime = Field(
+        default_factory=lambda: _q("0.25 ms"),
+        description="Time constant",
     )
-    duration: Time = Field(default_factory=lambda: _q("2 ms"))
-    start: Time = Field(default_factory=lambda: _q("0 ms"))
-    period: Time | None = Field(default=None, description="If set, repeat the pulse every period")
-    num_pulses: int | None = Field(
-        default=None,
-        ge=1,
-        description="Number of pulses (requires period). Default: until the end time",
+    V_th: float = Field(default=-30.0, description="The foot stops at this potential (mV)")
+    duration: PositiveTime = Field(
+        default_factory=lambda: _q("5 ms"),
+        description="Longest time the foot is on",
     )
 
-    @field_validator("amplitude")
-    @classmethod
-    def _amp(cls, v: str) -> str:
-        return _check_current_density(v, cls._amplitude_dims)
 
-    @model_validator(mode="after")
-    def _check_train(self) -> "_StimulusBase":
-        if self.num_pulses is not None and self.period is None:
-            raise ValueError("num_pulses requires period")
-        if self.period is not None and self.period <= self.duration:
-            raise ValueError("period must be larger than duration")
-        return self
-
-    def pulse_starts_ms(self, t_end_ms: float) -> list[float]:
-        start = ms(self.start)
-        if self.period is None:
-            return [start]
-        period = ms(self.period)
-        n = self.num_pulses or max(1, math.ceil((t_end_ms - start) / period))
-        return [start + k * period for k in range(n)]
+class _SourceBase(_Base):
+    time: Time = Field(
+        default_factory=lambda: _q("0 ms"),
+        description="When the source starts, after the start of each beat",
+    )
 
 
-class MarkerStimulus(_StimulusBase):
-    type: Literal["marker"] = "marker"
-    marker: str = Field(description="Facet or cell marker name from the geometry")
-
-
-class BoxStimulus(_StimulusBase):
-    _amplitude_dims: ClassVar[tuple[int, ...]] = (3,)  # always volumetric
+class BoxSource(_SourceBase):
+    """The cells wholly inside a box."""
 
     type: Literal["box"] = "box"
-    min: list[float]
-    max: list[float]
+    min: list[FiniteFloat] = Field(min_length=1, description="Lower corner, in the mesh unit")
+    max: list[FiniteFloat] = Field(min_length=1, description="Upper corner, in the mesh unit")
 
     @model_validator(mode="after")
-    def _check_box(self) -> "BoxStimulus":
+    def _check_box(self) -> "BoxSource":
         if len(self.min) != len(self.max):
             raise ValueError("box min and max must have the same length")
         if any(a >= b for a, b in zip(self.min, self.max)):
@@ -618,8 +615,26 @@ class BoxStimulus(_StimulusBase):
         return self
 
 
-class RandomEndocardialStimulus(_StimulusBase):
-    _amplitude_dims: ClassVar[tuple[int, ...]] = (3,)  # always volumetric
+class PointSource(_SourceBase):
+    """The cells whose midpoint is within `radius` of a point, and always the nearest cell."""
+
+    type: Literal["point"] = "point"
+    point: list[FiniteFloat] = Field(min_length=1, description="Position, in the mesh unit")
+    radius: Length = Field(
+        default_factory=lambda: _q("0 mm"),
+        description="Radius around the point; 0 is one cell",
+    )
+
+
+class MarkerSource(_SourceBase):
+    """The facets or the cells with a marker."""
+
+    type: Literal["marker"] = "marker"
+    marker: str = Field(description="Facet or cell marker name from the geometry")
+
+
+class RandomEndocardialSource(_SourceBase):
+    """Random endocardial points, each with a random delay (a crude Purkinje network)."""
 
     type: Literal["random_endocardial"] = "random_endocardial"
     markers: list[str] | None = Field(
@@ -630,20 +645,219 @@ class RandomEndocardialStimulus(_StimulusBase):
     num_points: int = Field(default=200, ge=1)
     delay_range: tuple[Time, Time] = Field(
         default_factory=lambda: (_q("0 ms"), _q("4 ms")),
+        description="Range of the points' delays, added to `time`. Under eikonal a point that the "
+        "wave from the others reaches first still keeps its own delay",
     )
     seed: int = 0
     tol: float = Field(
         default=1.0,
         gt=0,
-        description='Radius around each point (the mesh unit: the file\'s for type = "file", '
-        "else geometry.unit)",
+        description="The cells whose midpoint is within this distance of a point along every axis "
+        "start with it, in the mesh unit",
+    )
+
+    @field_validator("delay_range")
+    @classmethod
+    def _is_ordered(cls, v: tuple[Quantity, Quantity]) -> tuple[Quantity, Quantity]:
+        if ms(v[0]) > ms(v[1]):
+            raise ValueError(f"the smallest delay comes first, got [{v[0]}, {v[1]}]")
+        return v
+
+
+class AnteriorRegion(_Base):
+    region: str = Field(description="Cell marker whose volume centroid is the anterior point")
+
+
+class AnteriorPoint(_Base):
+    point: list[FiniteFloat] = Field(
+        min_length=3,
+        max_length=3,
+        description="The anterior point, in the mesh unit",
     )
 
 
-StimulusConfig = Annotated[
-    Union[MarkerStimulus, BoxStimulus, RandomEndocardialStimulus],
+class DurrerSource(_SourceBase):
+    """The endocardial activation of both ventricles from Durrer's early sites
+    (beat.activation_sequence.EndocardialActivation)."""
+
+    type: Literal["durrer"] = "durrer"
+    anterior: AnteriorRegion | AnteriorPoint = Field(
+        description="What lies in front of the heart, such as the pulmonary valve: "
+        "`{ region = ... }` or `{ point = [...] }`",
+    )
+    velocity: PositiveVelocity = Field(
+        default_factory=lambda: _q("2 mm/ms"),
+        description="Conduction velocity along the endocardium (a bare number is mm/ms)",
+    )
+    max_height: float = Field(
+        default=0.85,
+        gt=0,
+        description="Endocardium above this height (0 at the apex, 1 at the base) is not a source",
+    )
+    cells: Literal["myocardium", "all"] = Field(
+        default="myocardium",
+        description="'myocardium' leaves out the endocardial facets that belong to no cell of the "
+        "myocardium, only to a valve region or a bath",
+    )
+
+
+class FieldSource(_SourceBase):
+    """Each point starts at the time a field gives."""
+
+    type: Literal["field"] = "field"
+    field: str = Field(
+        description="Name of a scalar P1 field of times (a `[fields.<name>]` table or the "
+        "geometry's), in ms unless its `unit` says otherwise",
+    )
+
+
+Source = Annotated[
+    Union[
+        BoxSource,
+        PointSource,
+        MarkerSource,
+        RandomEndocardialSource,
+        DurrerSource,
+        FieldSource,
+    ],
     Field(discriminator="type"),
 ]
+
+
+class EikonalVelocity(_Base):
+    fibre: PositiveVelocity = Field(
+        description="Conduction velocity along the fibres (a bare number is mm/ms). Alone it "
+        "needs isotropic fibres",
+    )
+    sheet: PositiveVelocity | None = Field(
+        default=None,
+        description="Conduction velocity along the sheets",
+    )
+    normal: PositiveVelocity | None = Field(
+        default=None,
+        description="Conduction velocity along the sheet normal. Default: `sheet`",
+    )
+
+
+class EikonalConfig(_Base):
+    """Read only by `method = "eikonal"`."""
+
+    velocity: EikonalVelocity
+    latency: Time = Field(
+        default_factory=lambda: _q("0 ms"),
+        description="Added to every time the eikonal solve gives (not to a `field` source's)",
+    )
+
+
+class ActivationConfig(_Base):
+    """How the tissue is activated. Without this table only the cell model's own stimulus, if it
+    has one, activates it.
+
+    The keys of the methods not in use are allowed and ignored, so that `method` alone switches
+    between them.
+    """
+
+    file: Path | None = Field(
+        default=None,
+        description="A recipe with the sources (`[[source]]`, `[eikonal]`) in a file of its own, "
+        "relative to the config's folder, for configs that share them. Not with `source` or "
+        "`eikonal`",
+    )
+    source: list[Source] = Field(
+        default_factory=list,
+        description="The `[[activation.source]]` tables: where and when the tissue is activated. "
+        "stimulus and eikonal need at least one, or `file`",
+    )
+    eikonal: EikonalConfig | None = Field(
+        default=None,
+        description="eikonal: the velocities. Required unless the only source is a `field`",
+    )
+    method: Literal["stimulus", "eikonal", "prescribed"] = Field(
+        description="stimulus = a current in the PDE from the sources; eikonal = a foot "
+        "current in the cells at the times of an eikonal solve from them; prescribed = the cell "
+        "model's own stimulus, at the times of the field `times`",
+    )
+    start: Time = Field(
+        default_factory=lambda: _q("0 ms"),
+        description="When the first beat starts; added to every source's and field's time",
+    )
+    period: PositiveTime | None = Field(
+        default=None,
+        description="If set, activate again every period",
+    )
+    amplitude: str | None = Field(
+        default=None,
+        description="stimulus: current density of every source. uA/cm**3 for box, point, "
+        "random_endocardial and a marker on cells, uA/cm**2 for a marker on facets (required, "
+        "for any mesh dimension); durrer and field sources take uA/cm**2 of membrane, 40 by "
+        "default, or uA/cm**3",
+    )
+    duration: PositiveTime = Field(
+        default_factory=lambda: _q("2 ms"),
+        description="stimulus: how long each source is on",
+    )
+    foot: FootConfig = Field(
+        default_factory=FootConfig,
+        description="eikonal: the foot current",
+    )
+    times: str | None = Field(
+        default=None,
+        description="prescribed: name of a scalar P1 field of activation times (a "
+        "`[fields.<name>]` table or the geometry's). Required by prescribed",
+    )
+    start_parameter: str | None = Field(
+        default=None,
+        description="prescribed: the cell model's parameter for the start of its stimulus. "
+        "Default: found by name",
+    )
+    period_parameter: str | None = Field(
+        default=None,
+        description="prescribed: the cell model's parameter for the period of its stimulus. "
+        "Default: found by name",
+    )
+
+    @field_validator("amplitude")
+    @classmethod
+    def _is_current_density(cls, v: str | None) -> str | None:
+        return None if v is None else _check_current_density(v)
+
+    @model_validator(mode="after")
+    def _check_method(self) -> "ActivationConfig":
+        if self.file is not None and (self.source or self.eikonal is not None):
+            raise ValueError(
+                "activation.file names a recipe with its own sources: remove it, or the "
+                "[[activation.source]] and [activation.eikonal] tables",
+            )
+        if self.method == "prescribed":
+            if self.times is None:
+                raise ValueError('activation.times is required by method = "prescribed"')
+            return self
+        if self.file is None and not self.source:
+            raise ValueError(
+                f'method = "{self.method}" needs sources: [[activation.source]] tables, or '
+                "activation.file",
+            )
+        key, duration = (
+            ("duration", self.duration)
+            if self.method == "stimulus"
+            else ("foot.duration", self.foot.duration)
+        )
+        if self.period is not None and self.period <= duration:
+            raise ValueError(
+                f"activation.period ({self.period}) must be larger than activation.{key} "
+                f"({duration})",
+            )
+        return self
+
+    def starts_ms(self, t_end_ms: float) -> list[float]:
+        """The start of every beat begun before ``t_end_ms`` (at least the first)."""
+        start = ms(self.start)
+        if self.period is None:
+            return [start]
+        period = ms(self.period)
+        n = max(1, math.ceil((t_end_ms - start) / period))
+        return [start + k * period for k in range(n)]
+
 
 # --- solver -----------------------------------------------------------------------------
 
@@ -687,6 +901,13 @@ class IrksomePDE(_Base):
         return value
 
 
+class NoPDE(_Base):
+    """No diffusion: the cells are stepped on their own. For `[activation] method = "eikonal"`
+    (reaction-eikonal without the PDE), `"prescribed"` or the cell model's own stimulus."""
+
+    type: Literal["none"] = "none"
+
+
 def _pde_type(value: Any) -> str:
     """The PDE's ``type``, "theta" when a [solver.pde] table leaves it out.
 
@@ -698,7 +919,11 @@ def _pde_type(value: Any) -> str:
 
 
 PDEConfig = Annotated[
-    Union[Annotated[ThetaPDE, Tag("theta")], Annotated[IrksomePDE, Tag("irksome")]],
+    Union[
+        Annotated[ThetaPDE, Tag("theta")],
+        Annotated[IrksomePDE, Tag("irksome")],
+        Annotated[NoPDE, Tag("none")],
+    ],
     Discriminator(_pde_type),
 ]
 
@@ -767,7 +992,7 @@ class SolverConfig(_Base):
     BCL: Time | None = Field(
         default=None,
         description="Basic cycle length, only used for the run length (num_beats x BCL). It "
-        "does not pace anything: set a [[stimulus]] period for that",
+        "does not pace anything: set `[activation] period` for that",
     )
     pde: PDEConfig = Field(default_factory=ThetaPDE)
     ode: ODEBackendConfig = Field(default_factory=DolfinODE)
@@ -951,8 +1176,8 @@ class FieldConfig(_Base):
     element: str = Field(description='The finite element of the field, e.g. "P_1" or "DG_0"')
     unit: str | None = Field(
         default=None,
-        description="The unit of the values; informational, not applied (a cell parameter takes "
-        "the values in its own unit)",
+        description="The unit of the values. Applied to a field of times (ms without a unit); "
+        "otherwise informational (a cell parameter takes the values in its own unit)",
     )
     values: dict[str, float] | None = Field(
         default=None,
@@ -974,7 +1199,11 @@ class Config(_Base):
     geometry: GeometryConfig
     ep: EPConfig = Field(default_factory=EPConfig)
     cell: CellConfig
-    stimulus: list[StimulusConfig] = Field(default_factory=list)
+    activation: ActivationConfig | None = Field(
+        default=None,
+        description="How the tissue is activated; without it, only by the cell model's own "
+        "stimulus",
+    )
     solver: SolverConfig
     output: OutputConfig = Field(default_factory=OutputConfig)
     postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
@@ -982,6 +1211,43 @@ class Config(_Base):
         default_factory=dict,
         description="Fields by name, read from a file; they win over the geometry file's own",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_stimulus(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "stimulus" not in data:
+            return data
+        if data["stimulus"]:
+            raise ValueError(
+                '[[stimulus]] was removed: use [activation] (method = "stimulus", amplitude, '
+                "duration) with one [[activation.source]] per stimulus; see docs/cli.md",
+            )
+        # beat <= 0.17 wrote the empty default into config.resolved.toml
+        return {k: v for k, v in data.items() if k != "stimulus"}
+
+    @model_validator(mode="after")
+    def _check_stimulus_has_a_pde(self) -> "Config":
+        if (
+            self.solver.pde.type == "none"
+            and self.activation is not None
+            and self.activation.method == "stimulus"
+        ):
+            raise ValueError(
+                '[solver.pde] type = "none" has no PDE for the current of [activation] '
+                'method = "stimulus"; use method = "eikonal" or "prescribed"',
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_ode_takes_node_parameters(self) -> "Config":
+        ode = self.solver.ode.type
+        if ode != "dolfin" and self.activation is not None:
+            if self.activation.method == "prescribed":
+                raise ValueError(
+                    f'[solver.ode] type = "{ode}" takes no parameters per node, which [activation] '
+                    'method = "prescribed" sets; use type = "dolfin"',
+                )
+        return self
 
     @model_validator(mode="after")
     def _check_ecg_electrodes(self) -> "Config":
@@ -1071,7 +1337,7 @@ def splitting_order_warnings(conf: Config) -> list[str]:
     depends on the tableau and its number of stages).
     """
     solver = conf.solver
-    if solver.splitting != "strang":
+    if solver.splitting != "strang" or solver.pde.type == "none":  # nothing to split then
         return []
     messages: list[str] = []
     scheme = conf.cell.scheme

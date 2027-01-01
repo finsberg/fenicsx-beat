@@ -5,28 +5,37 @@ from pathlib import Path
 from mpi4py import MPI
 
 import dolfinx
+import h5py
 import io4dolfinx
 import numpy as np
 import pytest
 import toml
-from cli_helpers import in_input_order, minimal_config_dict
+from cli_helpers import (
+    MITCHELL_SCHAEFFER_ODE,
+    in_input_order,
+    minimal_config_dict,
+    put_sources_in_config,
+)
 
+from beat.cli.cellmodel import build_cell_model
 from beat.cli.config import ConfigError
 from beat.cli.geometry import build_geometry
 from beat.cli.log import MPIFileHandler
-from beat.cli.overrides import load_config
+from beat.cli.overrides import load_config, physics_hash
 from beat.cli.runner import (
     IO_BACKEND,
     MESH,
     RESTART,
     RESTART_META,
     RESULTS,
+    SolverFailure,
     mesh_names,
     read_result_times,
     result_steps,
     run,
     stored_times,
 )
+from beat.odesolver import DolfinODESolver
 
 
 @pytest.fixture
@@ -45,6 +54,13 @@ def write_cfg(tmp_path, **over):
         path.write_text(toml.dumps(minimal_config_dict(tmp_path, **over)))
     MPI.COMM_WORLD.barrier()
     return path
+
+
+def write_recipe(path, *sources, **tables):
+    """An activation recipe at ``path``, written on rank 0."""
+    if MPI.COMM_WORLD.rank == 0:
+        path.write_text(toml.dumps({"source": list(sources), **tables}))
+    MPI.COMM_WORLD.barrier()
 
 
 def test_run_writes_results_and_metadata(tmp_path):
@@ -144,8 +160,39 @@ def test_restart_rejects_changed_physics(tmp_path):
     cfg = write_cfg(tmp_path)
     run(load_config(cfg, environ={}))
     changed = load_config(cfg, environ={}, sets=['solver.dt="0.05 ms"'])
-    with pytest.raises(ConfigError, match="physics"):
+    with pytest.raises(ConfigError, match="physics") as e:
         run(changed, restart=True)
+    assert "config.resolved.toml" in str(e.value)
+    # config.resolved.toml holds only the recipe's path, so the recipe is named too
+    assert f"activation.file ({changed.activation.file})" in str(e.value)
+
+
+def test_restart_rejects_a_recipe_edited_between_its_two_reads(tmp_path, monkeypatch):
+    """The recipe is read to decide that the run may continue, and again to build it."""
+    import beat.cli.runner as runner
+
+    cfg = write_cfg(tmp_path)
+    conf = load_config(cfg, environ={})
+    folder = run(conf)
+    checkpoint = (folder / RESTART_META).read_text()
+    written = [(folder / name).read_bytes() for name in ("run.json", "config.resolved.toml")]
+    times = read_result_times(folder, MPI.COMM_WORLD)
+    decide_output = runner.decide_output
+
+    def decide_then_edit(*args, **kwargs):
+        action = decide_output(*args, **kwargs)
+        write_recipe(conf.activation.file, MOVED)
+        return action
+
+    monkeypatch.setattr(runner, "decide_output", decide_then_edit)
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.6 ms"'])
+    with pytest.raises(ConfigError, match="physics settings differ.*activation.file"):
+        run(ext, restart=True)
+    MPI.COMM_WORLD.barrier()
+    assert (folder / RESTART_META).read_text() == checkpoint
+    for name, contents in zip(("run.json", "config.resolved.toml"), written):
+        assert (folder / name).read_bytes() == contents, name
+    assert np.array_equal(read_result_times(folder, MPI.COMM_WORLD), times)
 
 
 def test_checkpoint_every_writes_intermediate_restart(tmp_path):
@@ -358,11 +405,8 @@ def test_overwrite_with_invalid_config_keeps_previous_results(tmp_path):
     bad = load_config(cfg, environ={}, sets=["cell.parameters.nonexistent=1"])
     with pytest.raises(ConfigError, match="nonexistent"):
         run(bad, overwrite=True)
-    bad_marker = load_config(
-        cfg,
-        environ={},
-        sets=['stimulus.0={type="marker", marker="NOPE", amplitude="1 uA/cm**2"}'],
-    )
+    write_recipe(tmp_path / "bad.toml", {"type": "marker", "marker": "NOPE"})
+    bad_marker = load_config(cfg, environ={}, sets=['activation.file="bad.toml"'])
     with pytest.raises(ConfigError, match="NOPE"):
         run(bad_marker, overwrite=True)
     folder = conf.output.folder
@@ -415,7 +459,7 @@ def test_restart_may_switch_end_time_to_num_beats_and_bcl(tmp_path, caplog):
     run(ext, restart=True)
     times = read_result_times(ext.output.folder, MPI.COMM_WORLD)
     assert np.allclose(times, np.arange(7) * 0.1)
-    # BCL paces nothing: without a stimulus period, warn that only the run length is set.
+    # BCL paces nothing: without activation.period, warn that only the run length is set.
     if MPI.COMM_WORLD.rank == 0:
         assert "does not pace" in caplog.text
 
@@ -537,13 +581,13 @@ def _v_at(conf, t, mesh):
     return in_input_order(v)
 
 
-def _restart_on_rank0(conf):
-    """Restart ``conf`` on rank 0 alone: that build numbers the mesh differently from a run on
-    several ranks (on one rank this is an ordinary restart). Raises on every rank if it fails."""
+def _run_on_rank0(conf, restart=False):
+    """Run ``conf`` on rank 0 alone: that build numbers the mesh differently from a run on
+    several ranks (on one rank this is an ordinary run). Raises on every rank if it fails."""
     error = None
     if MPI.COMM_WORLD.rank == 0:
         try:
-            run(conf, restart=True, comm=MPI.COMM_SELF)
+            run(conf, restart=restart, comm=MPI.COMM_SELF)
         except Exception as e:  # noqa: BLE001 - raised on every rank below
             error = repr(e)
     assert MPI.COMM_WORLD.bcast(error, root=0) is None
@@ -562,7 +606,7 @@ def test_restart_on_another_partition_matches_continuous_run(tmp_path):
     cfg = write_cfg(tmp_path / "b", solver={**solver, "end_time": "0.3 ms"})
     run(load_config(cfg, environ={}))
     ext = load_config(cfg, environ={}, sets=['solver.end_time="0.6 ms"'])
-    _restart_on_rank0(ext)
+    _run_on_rank0(ext, restart=True)
     steps = [result_steps(c.output.folder, MPI.COMM_WORLD) for c in (full, ext)]
     assert [t for t, _ in steps[1]] == pytest.approx(np.arange(7) * 0.1)
     assert {mesh for _, mesh in steps[1]} == {MESH}  # merged at the end of the run
@@ -648,3 +692,420 @@ def test_overwrite_after_an_unmerged_restart_starts_from_one_mesh_group(tmp_path
     run(conf, overwrite=True)
     assert mesh_names(conf.output.folder / RESULTS, MPI.COMM_WORLD) == [MESH]
     assert json.loads((conf.output.folder / RESTART_META).read_text())["ep"]["mesh"] == MESH
+
+
+# --- the activation recipe --------------------------------------------------------------
+
+
+def _after_the_build(monkeypatch, action):
+    """Run ``action`` on rank 0 once the simulation is built and before its first step."""
+    import beat.cli.runner as runner
+
+    apply_output = runner.apply_output
+
+    def then_act(conf, decision, comm):
+        apply_output(conf, decision, comm)
+        if comm.rank == 0:
+            action()
+        comm.barrier()
+
+    monkeypatch.setattr(runner, "apply_output", then_act)
+
+
+MOVED = {"type": "box", "min": [0.0, 0.0], "max": [0.6, 0.6]}
+
+
+@pytest.mark.parametrize("edit", ["rewritten", "deleted"])
+def test_editing_the_recipe_during_a_run_does_not_change_its_checkpoints(
+    tmp_path,
+    monkeypatch,
+    edit,
+):
+    cfg = write_cfg(tmp_path, output={"checkpoint_every": "0.1 ms"})
+    conf = load_config(cfg, environ={})
+    recipe = conf.activation.file
+    original, at_start = recipe.read_text(), physics_hash(conf)
+
+    def change():
+        if edit == "deleted":
+            recipe.unlink()
+        else:
+            recipe.write_text(toml.dumps({"source": [MOVED]}))
+
+    _after_the_build(monkeypatch, change)
+    out = run(conf)
+    assert json.loads((out / "run.json").read_text())["status"] == "finished"
+    assert json.loads((out / "run.json").read_text())["physics_hash"] == at_start
+    assert json.loads((out / "restart.json").read_text())["ep"]["physics_hash"] == at_start
+    monkeypatch.undo()
+
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"'])
+    with pytest.raises(ConfigError, match="physics|does not exist"):
+        run(ext, restart=True)
+    if MPI.COMM_WORLD.rank == 0:
+        recipe.write_text(original)
+    MPI.COMM_WORLD.barrier()
+    run(ext, restart=True)
+
+
+def test_the_recipe_is_checked_before_the_geometry_is_built(tmp_path, monkeypatch):
+    import beat.cli.runner as runner
+
+    def never(*args, **kwargs):
+        raise AssertionError("the geometry was built")
+
+    monkeypatch.setattr(runner, "build_geometry", never)
+    conf = load_config(
+        write_cfg(tmp_path, activation={"amplitude": "1 uA/cm**2"}),
+        environ={},
+    )
+    with pytest.raises(ConfigError, match=r"source\.0 \(box\).*uA/cm\*\*3"):
+        runner.build_simulation(conf)
+
+
+def test_no_pacing_warning_with_an_activation_period(tmp_path, caplog):
+    cfg = write_cfg(tmp_path, activation={"period": "2 ms"})
+    conf = load_config(cfg, environ={})
+    conf.solver.end_time, conf.solver.num_beats, conf.solver.BCL = None, 1, conf.solver.end_time
+    caplog.set_level(logging.WARNING)
+    run(conf)
+    assert "does not pace" not in caplog.text
+
+
+# --- the eikonal method -------------------------------------------------------------------
+
+EDGE = {"type": "box", "min": [0.0, 0.0], "max": [0.25, 1.0]}
+#: A foot for Mitchell-Schaeffer, whose v goes from 0 to 1: it stops at v = 0.5
+FOOT = {"A": 0.01, "tau_F": "0.1 ms", "V_th": 0.5, "duration": "1 ms"}
+TRANSMURAL = {
+    "source": "rule",
+    "rule": "transmural",
+    "endo_markers": ["X0"],
+    "epi_marker": "X1",
+}
+
+
+def write_eikonal_cfg(tmp_path, end_time="1.6 ms", pde="theta", speed=0.6, **over):
+    """The minimal config activated from its left edge at ``speed`` mm/ms: 1.25 ms to cross."""
+    cfg = write_cfg(
+        tmp_path,
+        activation={"method": "eikonal", "foot": FOOT},
+        solver={"dt": "0.1 ms", "end_time": end_time, "pde": {"type": pde}},
+        **over,
+    )
+    write_recipe(tmp_path / "activation.toml", EDGE, eikonal={"velocity": {"fibre": speed}})
+    return cfg
+
+
+@pytest.mark.parametrize("pde", ["theta", "none"])
+def test_eikonal_restarts_bit_for_bit(tmp_path, pde):
+    """The checkpoint is taken while the wave crosses the tissue."""
+    full = load_config(write_eikonal_cfg(tmp_path / "a", pde=pde), environ={})
+    run(full)
+    cfg = write_eikonal_cfg(tmp_path / "b", end_time="0.8 ms", pde=pde)
+    run(load_config(cfg, environ={}))
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="1.6 ms"'])
+    run(ext, restart=True)
+    final = _final_v(full)
+    assert np.array_equal(final, _final_v(ext))
+    assert final.min() > 0.5  # every node fired
+
+
+def test_eikonal_restarts_bit_for_bit_in_its_second_beat(tmp_path):
+    """Transmural regions, and a checkpoint while the foot of the second beat is on."""
+
+    def config(folder, end_time):
+        cfg = write_eikonal_cfg(folder, end_time=end_time, cell={"layers": TRANSMURAL})
+        beats = ['activation.start="0.3 ms"', 'activation.period="2 ms"']
+        return load_config(cfg, environ={}, sets=beats)
+
+    full = config(tmp_path / "a", "4 ms")
+    run(full)
+    run(config(tmp_path / "b", "2.8 ms"))
+    ext = config(tmp_path / "b", "4 ms")
+    run(ext, restart=True)
+    final = _final_v(full)
+    assert np.array_equal(final, _final_v(ext))
+    assert final.min() > 0.5  # every node fired
+
+
+@pytest.mark.parametrize("change", ["deleted", "stale"])
+def test_a_restart_never_prepares_the_activation(tmp_path, change):
+    cfg = write_eikonal_cfg(tmp_path, end_time="0.2 ms")
+    folder = run(load_config(cfg, environ={}))
+    (prepared,) = tmp_path.glob("activation-*.h5")
+    record = (folder / "run.json").read_bytes()
+    if MPI.COMM_WORLD.rank == 0:
+        if change == "deleted":
+            prepared.unlink()
+        else:
+            with h5py.File(prepared, "r+") as f:
+                f.attrs["beat_activation"] = json.dumps({"fingerprint": "another"})
+    MPI.COMM_WORLD.barrier()
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"'])
+    with pytest.raises(ConfigError, match=r"activation-\w+\.h5.*beat activation"):
+        run(ext, restart=True)
+    MPI.COMM_WORLD.barrier()
+    assert prepared.exists() == (change == "stale")
+    assert (folder / "run.json").read_bytes() == record
+
+
+@pytest.mark.parametrize("where", ["file", "config"])
+def test_a_restart_with_other_activation_times_is_refused(tmp_path, where):
+    """The same config can give other times, prepared again on another number of ranks or by
+    another beat: the checkpoint holds the hash of its own."""
+    from beat.cli import main
+
+    cfg = write_eikonal_cfg(tmp_path, end_time="0.2 ms")
+    if where == "config":
+        put_sources_in_config(cfg)
+    folder = run(load_config(cfg, environ={}))
+    MPI.COMM_WORLD.barrier()
+    (prepared,) = [
+        path
+        for path in (*tmp_path.glob("*.h5"), *folder.glob("activation/*.h5"))
+        if "activation" in str(path.relative_to(tmp_path))
+    ]
+    original = prepared.read_bytes()
+    comm = MPI.COMM_WORLD
+    comm.barrier()
+
+    def replace(change):
+        """The same config, prepared again with other times."""
+        if comm.rank == 0:
+            prepared.write_bytes(original)
+            with h5py.File(prepared, "r+") as f:
+                record = json.loads(f.attrs["beat_activation"])
+                f.attrs["beat_activation"] = json.dumps({**record, **change})
+        comm.barrier()
+
+    replace({"times": "another", "ranks": 7})
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"'])
+    with pytest.raises(ConfigError, match=rf"Cannot restart.*on 7 MPI.*on {comm.size} ranks"):
+        run(ext, restart=True)
+    assert json.loads((folder / "restart.json").read_text())["ep"]["step"] == 2
+    comm.barrier()
+    # prepared again on as many ranks as before: the same times
+    if comm.rank == 0:
+        prepared.unlink()
+    comm.barrier()
+    assert main(["activation", str(cfg)]) == 0
+    run(ext, restart=True)
+    comm.barrier()
+    # a checkpoint from before the hash was recorded
+    if comm.rank == 0:
+        meta = json.loads((folder / "restart.json").read_text())
+        recorded = meta["ep"].pop("activation_times")
+        assert len(recorded["sha256"]) == 64 and recorded["ranks"] == comm.size
+        (folder / "restart.json").write_text(json.dumps(meta))
+    replace({"times": "another"})
+    run(load_config(cfg, environ={}, sets=['solver.end_time="0.6 ms"']), restart=True)
+
+
+def test_overwrite_keeps_the_prepared_times(tmp_path, caplog):
+    """As the other caches in the output folder; and preparing first does not make it non-empty."""
+    from beat.cli import main
+
+    caplog.set_level(logging.INFO)
+    cfg = write_eikonal_cfg(tmp_path, end_time="0.2 ms")
+    put_sources_in_config(cfg)
+    out = tmp_path / "elsewhere"
+    where = ["--output-folder", str(out)]
+    assert main(["activation", str(cfg), *where]) == 0
+    MPI.COMM_WORLD.barrier()
+    (prepared,) = (out / "activation").iterdir()
+    stamp = prepared.stat().st_mtime_ns
+    for argv in ([], ["--overwrite"]):
+        MPI.COMM_WORLD.barrier()
+        assert main(["run", str(cfg), "--no-prepare", *where, *argv]) == 0
+    assert list((out / "activation").iterdir()) == [prepared]
+    assert prepared.stat().st_mtime_ns == stamp
+    assert list(tmp_path.glob("*.h5")) == []
+
+
+def test_beat_run_rebuilds_a_stale_activation(tmp_path, caplog):
+    from beat.cli import main
+
+    caplog.set_level(logging.INFO)
+    cfg = write_eikonal_cfg(tmp_path)
+    conf = load_config(cfg, environ={})
+    assert main(["run", str(cfg)]) == 0
+    assert _final_v(conf).min() > 0.5  # the wave crossed the tissue
+    caplog.clear()
+    write_eikonal_cfg(tmp_path, speed=0.3, pde="none")
+    assert main(["run", str(cfg), "--overwrite"]) == 0
+    if MPI.COMM_WORLD.rank == 0:
+        assert f"Wrote the activation times to {tmp_path / 'activation-'}" in caplog.text
+    for _, f in list(_saved(conf, "v"))[-1:]:  # at 1.6 ms, half a ms after the foot starts
+        x = f.function_space.tabulate_dof_coordinates()[:, 0]
+        fired = np.array_equal(f.x.array > 0.1, (x - 0.25) / 0.3 < 1.2)
+        assert MPI.COMM_WORLD.allreduce(fired, op=MPI.LAND)
+
+
+# --- the prescribed method ----------------------------------------------------------------
+
+#: Mitchell-Schaeffer with a stimulus of its own, by ten Tusscher's names
+STIMULATED_ODE = (
+    MITCHELL_SCHAEFFER_ODE.replace(
+        "v_gate = 0.13",
+        "v_gate = 0.13, stim_start = 0.0, stim_period = 100.0, stim_duration = 0.5, "
+        "stim_amplitude = 1.0",
+    ).replace(
+        "- v / tau_out",
+        "- v / tau_out + Conditional(And(Ge(phase, stim_start), "
+        "Le(phase, stim_start + stim_duration)), stim_amplitude, 0)",
+    )
+    + "phase = time - floor(time / stim_period) * stim_period\n"
+)
+
+
+@pytest.mark.parametrize("pde", ["theta", "none"])
+def test_prescribed_restarts_bit_for_bit(tmp_path, pde):
+    """In the second beat, with regions, while the nodes fire one after the other."""
+
+    def config(folder, end_time):
+        folder.mkdir(exist_ok=True)
+        ode, times = folder / "stimulated.ode", folder / "times.h5"
+        if MPI.COMM_WORLD.rank == 0:
+            ode.write_text(STIMULATED_ODE)
+        table = {"file": str(times), "name": "t_a", "element": "P_1", "unit": "ms"}
+        cfg = write_cfg(
+            folder,
+            activation={"method": "prescribed", "times": "t_a", "start": "0.1 ms"}
+            | {"period": "2 ms"},
+            cell={"ode_file": str(ode), "layers": TRANSMURAL},
+            solver={"dt": "0.1 ms", "end_time": end_time, "pde": {"type": pde}},
+            fields={"t_a": table},
+        )
+        conf = load_config(cfg, environ={})
+        if not MPI.COMM_WORLD.bcast(times.exists(), root=0):
+            geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+            f = dolfinx.fem.Function(dolfinx.fem.functionspace(geo.mesh, ("P", 1)), name="t_a")
+            f.interpolate(lambda x: 1.2 * x[0])
+            io4dolfinx.write_function(times, f, name="t_a", backend=IO_BACKEND, on_input_mesh=True)
+            MPI.COMM_WORLD.barrier()
+        return conf
+
+    full = config(tmp_path / "a", "4 ms")
+    run(full)
+    first = config(tmp_path / "b", "2.7 ms")
+    run(first)
+    halfway = _final_v(first)
+    ext = config(tmp_path / "b", "4 ms")
+    run(ext, restart=True)
+    final = _final_v(full)
+    assert np.array_equal(final, _final_v(ext))
+    assert final.min() > 0.5 and not np.array_equal(halfway, final)
+
+
+# --- no PDE ------------------------------------------------------------------------------
+
+
+def write_no_pde_cfg(tmp_path, end_time="1 ms", **over):
+    """The minimal config without a PDE or a stimulus, its cells started off rest (v = 0 is an
+    equilibrium of the model), so that they fire on their own."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    ode = tmp_path / "excited.ode"
+    if MPI.COMM_WORLD.rank == 0:
+        ode.write_text(MITCHELL_SCHAEFFER_ODE.replace("v = 0.0,", "v = 0.5,"))
+    MPI.COMM_WORLD.barrier()
+    return write_cfg(
+        tmp_path,
+        activation=None,
+        cell={"ode_file": str(ode)},
+        solver={"dt": "0.1 ms", "end_time": end_time, "pde": {"type": "none"}},
+        **over,
+    )
+
+
+def _saved(conf, name):
+    """``name`` at every saved time of results.h5, as Functions on a build of the mesh."""
+    geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
+    V = dolfinx.fem.functionspace(geo.mesh, ("P", 1))
+    for t, mesh in result_steps(conf.output.folder, MPI.COMM_WORLD):
+        f = dolfinx.fem.Function(V)
+        io4dolfinx.read_function(
+            conf.output.folder / RESULTS,
+            f,
+            time=t,
+            name=name,
+            backend=IO_BACKEND,
+            mesh_name=mesh,
+        )
+        f.x.scatter_forward()
+        yield t, f
+
+
+def test_no_pde_runs_the_cells_alone(tmp_path):
+    cfg = write_no_pde_cfg(tmp_path, output={"fields": ["h"], "performance": True})
+    conf = load_config(cfg, environ={})
+    run(conf)
+
+    cell = build_cell_model(conf.cell, tmp_path / "reference", MPI.COMM_WORLD)
+    point = dolfinx.mesh.create_unit_interval(MPI.COMM_SELF, 1)
+    v = dolfinx.fem.Function(dolfinx.fem.functionspace(point, ("P", 1)))
+    one_cell = DolfinODESolver(
+        v_ode=v,
+        v_pde=v,
+        fun=cell.fun,
+        init_states=cell.init_states[0],
+        parameters=cell.parameters[0],
+        num_states=len(cell.state_names),
+        v_index=cell.v_index,
+    )
+    expected = [one_cell.values[:, 0].copy()]
+    for step in range(10):
+        one_cell.step(step * 0.1, 0.1)
+        expected.append(one_cell.values[:, 0].copy())
+    assert expected[-1][cell.v_index] - expected[0][cell.v_index] > 0.01  # the cell moved
+
+    for name in ("v", "h"):
+        saved = list(_saved(conf, name))
+        assert [t for t, _ in saved] == pytest.approx(np.arange(11) * 0.1)
+        for (_, f), states in zip(saved, expected):
+            value = states[cell.state_names.index(name)]
+            np.testing.assert_allclose(f.x.array, value, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("first_leg", ["same-ranks", "serial"])
+def test_no_pde_restarts_bit_for_bit(tmp_path, first_leg):
+    """``serial`` writes the checkpoint on one rank and continues it on all of them."""
+    full = load_config(write_no_pde_cfg(tmp_path / "a", end_time="0.6 ms"), environ={})
+    run(full)
+    cfg = write_no_pde_cfg(tmp_path / "b", end_time="0.3 ms")
+    part = load_config(cfg, environ={})
+    if first_leg == "serial":
+        _run_on_rank0(part)
+    else:
+        run(part)
+    ext = load_config(cfg, environ={}, sets=['solver.end_time="0.6 ms"'])
+    run(ext, restart=True)
+    assert np.allclose(read_result_times(ext.output.folder, MPI.COMM_WORLD), np.arange(7) * 0.1)
+    assert np.array_equal(_final_v(full), _final_v(ext))
+
+
+def test_no_pde_detects_non_finite(tmp_path, monkeypatch):
+    import beat.cli.runner as runner
+
+    build_ode = runner.build_ode
+
+    def with_a_nan_state(*args, **kwargs):
+        ode = build_ode(*args, **kwargs)
+        if MPI.COMM_WORLD.rank == 0:  # one gate at one node
+            ode.values[1 - ode.v_index, 0] = np.nan
+        return ode
+
+    monkeypatch.setattr(runner, "build_ode", with_a_nan_state)
+    conf = load_config(write_no_pde_cfg(tmp_path), environ={})
+    with pytest.raises(SolverFailure, match="Non-finite"):
+        run(conf)
+    assert json.loads((conf.output.folder / "run.json").read_text())["status"] == "failed"
+
+
+def test_refused_restart_without_activation_does_not_name_a_recipe(tmp_path):
+    cfg = write_no_pde_cfg(tmp_path)
+    run(load_config(cfg, environ={}))
+    changed = load_config(cfg, environ={}, sets=['solver.dt="0.05 ms"'])
+    with pytest.raises(ConfigError, match="physics") as e:
+        run(changed, restart=True)
+    assert "activation.file" not in str(e.value)

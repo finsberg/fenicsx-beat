@@ -120,6 +120,18 @@ def setup_parser() -> argparse.ArgumentParser:
     geometry = add_parser("geometry", help="Only generate/load the geometry")
     _add_config_args(geometry)
 
+    activation = add_parser(
+        "activation",
+        help="Compute the activation times the config needs into the output folder",
+    )
+    _add_config_args(activation)
+    activation.add_argument(
+        "--output-folder",
+        type=Path,
+        default=None,
+        help="As for `beat run`: the times of sources written in the config are kept there",
+    )
+
     run = add_parser("run", help="Run a simulation")
     _add_config_args(run)
     run.add_argument("--restart", action="store_true", help="Continue from the last checkpoint")
@@ -127,8 +139,8 @@ def setup_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--no-prepare",
         action="store_true",
-        help="Do not build a geometry file from its recipe: refuse a missing or stale one "
-        "(`beat geometry` builds it)",
+        help="Do not build a geometry file from its recipe, nor the activation times: refuse a "
+        "missing or stale one (`beat geometry` and `beat activation` build them)",
     )
     run.add_argument(
         "--output-folder",
@@ -214,6 +226,9 @@ def _dispatch(args: dict, comm) -> None:
         # Cheap existence checks (no dolfinx/codegen); `run` and `post` check them again.
         _check_paths_exist(conf)
         from .config import config_warnings
+        from .sources import config_recipe
+
+        config_recipe(conf)
 
         for warning in config_warnings(conf):
             logger.warning(warning)
@@ -239,6 +254,8 @@ def _dispatch(args: dict, comm) -> None:
         elif conf.geometry.type in GENERATED_GEOMETRY_TYPES:
             where = f" (cached in {cache_folder(conf.geometry)})"
         logger.info(f"Geometry ready: {n_cells} cells, markers {sorted(geo.markers)}{where}")
+    elif command == "activation":
+        _prepare_activation(conf, comm)
     elif command == "run":
         from .runner import run
 
@@ -257,10 +274,23 @@ def _dispatch(args: dict, comm) -> None:
         raise ConfigError(f"Unknown command {command}")
 
 
+def _prepare_activation(conf: "Config", comm) -> None:
+    """``beat activation``: build the geometry if it is stale, then its activation times."""
+    from .activation import ensure_prepared, needs_preparing
+    from .geometry import build_geometry
+    from .sources import config_recipe
+
+    recipe = config_recipe(conf)
+    if not needs_preparing(conf, recipe):
+        logger.info("Nothing to prepare: no activation times are computed for this [activation]")
+        return
+    ensure_prepared(conf, recipe, build_geometry(conf.geometry, comm), comm, prepare=True)
+
+
 def _check_paths_exist(conf: "Config") -> None:
     """Refuse (``ConfigError``) a config whose input files are missing: the cell model, a
-    `type = "file"` geometry's file or recipe (one of them), each `[fields.*]` file and
-    `postprocess.ecg.file`."""
+    `type = "file"` geometry's file or recipe (one of them), the activation recipe if the method
+    reads it, each `[fields.*]` file and `postprocess.ecg.file`."""
     from .config import ConfigError
 
     if not conf.cell.ode_file.is_file():
@@ -277,6 +307,10 @@ def _check_paths_exist(conf: "Config") -> None:
                 f"Neither geometry.path {geometry.path} nor geometry.recipe {geometry.recipe} "
                 "exists",
             )
+    activation = conf.activation
+    if activation is not None and activation.method != "prescribed":
+        if activation.file is not None and not activation.file.is_file():
+            raise ConfigError(f"activation.file {activation.file} does not exist")
     for name, field in conf.fields.items():
         if not field.file.is_file():
             raise ConfigError(f"fields.{name}.file {field.file} does not exist")

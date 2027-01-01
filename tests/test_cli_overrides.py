@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 import toml
-from cli_helpers import MITCHELL_SCHAEFFER_ODE, minimal_config_dict
+from cli_helpers import MITCHELL_SCHAEFFER_ODE, minimal_config_dict, without_activation
 
 from beat.cli.config import Config, ConfigError, ms
 from beat.cli.overrides import (
@@ -35,15 +35,20 @@ def test_parse_value_toml_literals():
 
 
 def test_apply_override_nested_and_list_index():
-    data = {"stimulus": [{"start": "0 ms"}]}
-    apply_override(data, "stimulus.0.start", "10 ms")
+    data = {"output": {"fields": ["h", "m"]}, "rows": [{"start": "0 ms"}]}
+    apply_override(data, "output.fields.1", "j")
+    apply_override(data, "rows.0.start", "10 ms")
     apply_override(data, "solver.dt", "0.1 ms")
-    assert data == {"stimulus": [{"start": "10 ms"}], "solver": {"dt": "0.1 ms"}}
+    assert data == {
+        "output": {"fields": ["h", "j"]},
+        "rows": [{"start": "10 ms"}],
+        "solver": {"dt": "0.1 ms"},
+    }
 
 
 def test_apply_override_bad_index():
     with pytest.raises(ConfigError, match="index"):
-        apply_override({"stimulus": []}, "stimulus.3.start", "1 ms")
+        apply_override({"output": {"fields": []}}, "output.fields.3", "j")
 
 
 def test_set_overrides_toml(cfg_file):
@@ -66,6 +71,21 @@ def test_env_keys_are_case_insensitive(cfg_file):
     assert dict(env_overrides(env)) == {"ep.C_m": "2 uF/cm**2", "solver.dt": "0.05 ms"}
     conf = load_config(cfg_file, environ=env)
     assert conf.ep.C_m.to("uF/cm**2").magnitude == pytest.approx(2.0)
+
+
+def test_names_the_user_chose_keep_their_case():
+    """`a` is a cell parameter (FitzHugh-Nagumo's), not `[activation.foot]`'s `A`."""
+    data: dict = {}
+    apply_override(data, "cell.parameters.a", 0.1)
+    apply_override(data, "CELL.REGIONS.bcl.PARAMETERS.a", 0.2)
+    apply_override(data, "activation.foot.a", 0.9)
+    apply_override(data, "solver.bcl", "1 s")
+    assert data == {
+        "cell": {"parameters": {"a": 0.1}, "regions": {"bcl": {"parameters": {"a": 0.2}}}},
+        "activation": {"foot": {"A": 0.9}},
+        "solver": {"BCL": "1 s"},
+    }
+    assert env_overrides({"BEAT_CELL__PARAMETERS__a": "0.1"}) == [("cell.parameters.a", 0.1)]
 
 
 def test_precedence_toml_env_set_flag(cfg_file, tmp_path):
@@ -279,15 +299,17 @@ def test_env_var_with_a_single_underscore_after_a_section_warns(cfg_file):
         assert env_overrides({"BEAT_SOLVER_DT": "0.05 ms"}) == []
 
 
-# physics_hash of cli_helpers.minimal_config_dict, computed with beat 0.12.0 (before
+# physics_hash of cli_helpers.minimal_config_dict without a stimulus, computed with beat 0.17.2
+# (e8513aa, `stimulus = []`), which hashed these configs as beat 0.12.0 did (before
 # solver.splitting and cell.stiff_states existed). A checkpoint written by 0.12 must still
-# restart after upgrading, so an equivalent config must hash to exactly these values. If a new
+# restart after upgrading, so an equivalent config must hash to exactly these values (one with
+# [[stimulus]] cannot: beat 0.18 refuses it). If a new
 # config field makes this fail, drop the field from the hash while it has its default value.
 OLD_SCHEME = {"scheme": "generalized_rush_larsen"}  # the beat <= 0.13 default
 OLD_PDE = {"pde": {"linear_solver": "direct"}}  # the beat <= 0.16 default
 LEGACY_PHYSICS_HASH = {
-    1.0: "99052ff4f7c6dc60b3348026a218300b95352137add6e02119755abd7cf98aca",
-    0.5: "f4562a7fbfa95a2dd9221b57184be240d7e2867f14506a548e3a78d3e27ea410",
+    1.0: "3c9fb71fd01f31372f93d6ffff9fa4643fded72fda246479106af634738c9a9c",
+    0.5: "a88f21df6df5ca97e84806f71ba04ff17af94aec0dacf0fda7ac946097fbaad7",
 }
 
 
@@ -301,18 +323,29 @@ LEGACY_PHYSICS_HASH = {
     ],
 )
 def test_physics_hash_matches_beat_0_12(tmp_path, solver, theta):
-    data = minimal_config_dict(tmp_path, solver={**solver, **OLD_PDE}, cell=OLD_SCHEME)
+    data = minimal_config_dict(
+        tmp_path,
+        activation=None,
+        solver={**solver, **OLD_PDE},
+        cell=OLD_SCHEME,
+    )
     assert physics_hash(Config.model_validate(data)) == LEGACY_PHYSICS_HASH[theta]
 
 
 def test_physics_hash_of_merged_strang_differs_from_legacy(tmp_path):
-    data = minimal_config_dict(tmp_path, solver={"splitting": "strang"}, cell=OLD_SCHEME)
+    data = minimal_config_dict(
+        tmp_path,
+        activation=None,
+        solver={"splitting": "strang"},
+        cell=OLD_SCHEME,
+    )
     assert physics_hash(Config.model_validate(data)) != LEGACY_PHYSICS_HASH[0.5]
 
 
 def test_physics_hash_with_default_stiff_states_matches_beat_0_12(tmp_path):
     data = minimal_config_dict(
         tmp_path,
+        activation=None,
         solver={"splitting": "godunov", **OLD_PDE},
         cell={**OLD_SCHEME, "stiff_states": []},
     )
@@ -320,7 +353,12 @@ def test_physics_hash_with_default_stiff_states_matches_beat_0_12(tmp_path):
 
 
 def test_physics_hash_of_the_default_solver_differs_from_legacy(tmp_path):
-    data = minimal_config_dict(tmp_path, solver={"splitting": "godunov"}, cell=OLD_SCHEME)
+    data = minimal_config_dict(
+        tmp_path,
+        activation=None,
+        solver={"splitting": "godunov"},
+        cell=OLD_SCHEME,
+    )
     assert physics_hash(Config.model_validate(data)) != LEGACY_PHYSICS_HASH[1.0]
 
 
@@ -338,9 +376,9 @@ def test_env_solver_theta_override_maps_to_splitting(tmp_path):
     assert conf.solver.splitting == "strang"
 
 
-def _conf(tmp_path, cell=None, solver=None):
+def _conf(tmp_path, cell=None, solver=None, **over):
     """A minimal config; ``cell.scheme`` is left to the default unless ``cell`` sets it."""
-    data = minimal_config_dict(tmp_path, cell=cell or {}, solver=solver or {})
+    data = minimal_config_dict(tmp_path, cell=cell or {}, solver=solver or {}, **over)
     if "scheme" not in (cell or {}):
         data["cell"].pop("scheme")
     return Config.model_validate(data)
@@ -395,6 +433,14 @@ def test_legacy_hint_names_the_linear_solver_for_a_0_13_run(tmp_path):
     hint = legacy_defaults_hint(_conf(tmp_path), physics_hash(old))
     assert "beat <= 0.13" in hint
     assert 'linear_solver = "direct" under [solver.pde]' in hint
+
+
+def test_legacy_hint_does_not_name_a_linear_solver_without_a_pde(tmp_path):
+    no_pde = {"pde": {"type": "none"}}
+    old = _conf(tmp_path, activation=None, cell=_OLD[0], solver={**_OLD[1], **no_pde})
+    hint = legacy_defaults_hint(_conf(tmp_path, activation=None, solver=no_pde), physics_hash(old))
+    assert 'splitting = "godunov" under [solver]' in hint
+    assert "linear_solver" not in hint
 
 
 def test_legacy_hint_names_only_merge_half_steps_for_explicit_strang(tmp_path):
@@ -605,21 +651,20 @@ def test_the_hash_of_a_file_with_a_recipe_never_waits_for_other_ranks(shared):
     _check_matches_run(conf, comm)
 
 
+# Without an activation, computed with beat 0.17.2 (e8513aa, `stimulus = []`)
 BASELINE_HASHES = {
-    "slab": "5996920b7ebf6b8bc33825f334d2f9e3bac32fe28f52d044bc560e25c6fc46da",
-    "niederer_benchmark": "7acb6579caa5102fb8df0fb68a3a9031e1b89735357eb5ba62857e9259b92017",
-    # moved when `[cell.layers] method = "transmural"` became `source = "rule"`
-    "lv_endocardial": "2221fd6dfc5e236da907b45b9f1586ed89e80e226200346bc53e99c460b6fb5d",
-    "ukb_atlas": "dd8070e7b51f1b3204f39854d6e0fbffcb542a588ab192a69d53e783bc239dc5",
-    "pace_train": "647757b87e4f0c6537a66325b17882a7f36dfabb58ca88a20cd471ece1492a46",
-    "diffusion": "ab7811aa7124c73c1d51d0801c8c4ad78f590c4674decdb95ef75a688e8812a6",
+    "slab": "ecf32c5c2c1163d2d2dbf0286a1b254de669582ec85b37a4e8293c751ec7ddb9",
+    "niederer_benchmark": "ce387fe6da0eb6586a6a4df2cc0292eb5143333fd195d0e393ba4f858466ef33",
+    "lv_endocardial": "be5960c9ae7e1b7741585daad036b3ae31f725edd9552d972e49c2ce0ba2a9bc",
+    "ukb_atlas": "9c28ee217f4f955f50541281f2ce73f6c1e7131e1b06f349ad672c64041fc3ac",
+    "pace_train": "b27863ba20a06eacb9ca4688a694d799b60c5306d804a3897c3b3faf06989205",
+    "diffusion": "7ae7a09e233f2972b38643371b85eb7ce4add61ca064e975bc521001af3979fa",
 }
 
 
 @pytest.mark.parametrize("template", sorted(BASELINE_HASHES))
-def test_physics_hashes_of_the_templates_are_those_of_beat_0_17_1(template, tmp_path):
-    """Adding the file geometry must not move any existing run's hash (restarts); only the two
-    templates with transmural layers moved, with the layers' new spelling."""
+def test_physics_hashes_of_the_templates_are_those_of_beat_0_17_2(template, tmp_path):
+    """A new config key must not move any existing run's hash (restarts)."""
     from mpi4py import MPI
 
     from beat.cli import main
@@ -628,5 +673,7 @@ def test_physics_hashes_of_the_templates_are_those_of_beat_0_17_1(template, tmp_
     tmp_path = comm.bcast(tmp_path, root=0)
     cfg = tmp_path / "config.toml"
     assert main(["init", str(cfg), "--template", template]) == 0
+    if comm.rank == 0:
+        without_activation(cfg)
     comm.barrier()
     assert physics_hash(load_config(cfg, environ={})) == BASELINE_HASHES[template]

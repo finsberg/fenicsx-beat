@@ -28,10 +28,27 @@ may each generate it, but every job generates into a private temporary folder th
 renamed into place; whichever finishes first wins, and the others reuse its mesh and discard their
 own copy. Warming the cache with `beat geometry` first (once per distinct geometry) avoids that
 duplicated work. It's also the cheapest way to surface a marker-name typo
-(`[[stimulus]]`, `cell.layers`) or a missing fiber field (`fibers = "from_geometry"`) ahead of the
+(a source of `[activation]`, `cell.layers`) or a missing fiber field (`fibers = "from_geometry"`) ahead of the
 timed sweep: those checks need the actual mesh, so they only run once `beat run` has built or
 loaded the geometry (see {ref}`Exit codes <exit-codes>`) -- with the mesh already cached, that
 happens within seconds rather than after a from-scratch mesh generation inside the job.
+
+If the config uses `activation.method = "eikonal"` or a `durrer` source, its activation times are
+computed once and kept in the output folder (see
+{ref}`What beat activation prepares <beat-activation>`). Tasks with an output folder each compute them
+each, and never get in each other's way, whatever the sweep changes.
+
+If that takes long and the sweep changes neither the geometry nor the activation, share one file:
+put the sources in {ref}`a file of their own <activation-file>`, and prepare the times once:
+
+```bash
+beat activation config.toml        # writes activation-<hash>.h5 beside the activation.toml it names
+```
+
+Every task then reads that file, and `beat run --no-prepare` makes a task fail at once, rather than
+compute, if it is stale. In a sweep over the geometry or `activation.method` the recipe can still
+be shared: each mesh or method gets a file of its own, with the hash in its name, so prepare each
+once before the array job.
 
 ## A SLURM array job for a parameter sweep
 
@@ -98,7 +115,7 @@ except the run length (`solver.end_time`/`solver.num_beats`/`solver.BCL`) and ev
 
 - Extend `solver.end_time` or `solver.num_beats`, or switch between `end_time` and
   `num_beats`/`BCL`, to run longer than originally configured. (`BCL` only sets the run length,
-  `num_beats x BCL`; it doesn't pace anything -- pacing comes from a stimulus `period`.)
+  `num_beats x BCL`; it doesn't pace anything -- pacing comes from `activation.period`.)
 - Change anything under `[output]` (`save_every`, `checkpoint_every`, `performance`, `log_every`,
   `fields`) or `[postprocess]`.
 - Run on a **different number of MPI ranks** than the original job used (the checkpoint is read
@@ -108,7 +125,7 @@ But not, without `beat` refusing with an error naming the mismatch:
 
 - `solver.dt`, `solver.splitting`, `solver.pde`/`solver.ode` settings, `[ep]`, `[cell]` (including
   `cell.ode_file`'s *contents*, not just its path -- editing the `.ode` file itself also counts as
-  a physics change), `[[stimulus]]`, or `[geometry]` (except `geometry.folder` for a *generated*
+  a physics change), `[activation]` (including what the file of `activation.file` says), or `[geometry]` (except `geometry.folder` for a *generated*
   geometry type, which is just a cache location there, not the physics itself -- it does count for
   `geometry.type = "folder"`, where it's the actual mesh being simulated).
 
@@ -117,9 +134,9 @@ But not, without `beat` refusing with an error naming the mismatch:
 `0` success, `1` a configuration error (`ConfigError`, a command-line usage error, or a missing
 `cli` extra), `2` a runtime failure (a blown-up, non-finite transmembrane potential, or any other
 unexpected error, e.g. from mesh generation or I/O). A parse-time mistake (bad TOML, wrong units, an
-unknown key, an unknown `cell.parameters` name) is always caught before any mesh is built or
-loaded; a marker-name or fiber-availability mistake (which needs the actual mesh to check) is
-caught right after that -- still well before the collective solve loop, but only cheap in wall-time
+unknown key) is always caught before any mesh is built or loaded; a marker-name or
+fiber-availability mistake (which needs the actual mesh to check) or an unknown `cell.parameters`
+name is caught right after that -- still well before the collective solve loop, but only cheap in wall-time
 if the geometry was already built/cached ahead of time (see [Mesh once, run
 many](#mesh-once-run-many)). Either way, a job script can branch on the exit code directly:
 

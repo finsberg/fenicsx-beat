@@ -1,4 +1,4 @@
-from typing import Callable
+from typing import Callable, cast
 
 import basix
 import dolfinx
@@ -41,7 +41,7 @@ class IrksomeODESolver(BaseDolfinODESolver):
 
         # Create a Mixed Function Space to hold all ODE state variables
         mesh = v_ode.function_space.mesh
-        el = v_ode.function_space.ufl_element()
+        el = cast("basix.ufl._ElementBase", v_ode.function_space.ufl_element())
         mixed_el = basix.ufl.mixed_element([el] * num_states)
         self.W = dolfinx.fem.functionspace(mesh, mixed_el)
         self.states = dolfinx.fem.Function(self.W, name="ode_states")
@@ -151,7 +151,7 @@ class IrksomeMultiODESolver(BaseDolfinMultiODESolver):
 
         self._setup_regions(init_states.keys())
         mesh = v_ode.function_space.mesh
-        el = v_ode.function_space.ufl_element()
+        el = cast("basix.ufl._ElementBase", v_ode.function_space.ufl_element())
 
         self._maps: dict[int, list[np.ndarray]] = {}
         self._states: dict[int, dolfinx.fem.Function] = {}

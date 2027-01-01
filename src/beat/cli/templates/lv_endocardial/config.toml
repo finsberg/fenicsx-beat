@@ -45,11 +45,14 @@ parameters = { celltype = 0 }
 [cell.regions.epi]
 parameters = { celltype = 1 }
 
-[[stimulus]]
+[activation]
+method = "stimulus"        # a current in the PDE
+amplitude = "2000 uA/cm**2"   # per area: the source is a surface
+duration = "1 ms"
+
+[[activation.source]]
 type = "marker"
 marker = "ENDO"
-amplitude = "2000 uA/cm**2"
-duration = "1 ms"
 
 [solver]
 dt = "0.05 ms"

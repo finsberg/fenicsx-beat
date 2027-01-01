@@ -7,9 +7,10 @@ from mpi4py import MPI
 
 import pytest
 
-from beat.cli import TEMPLATES_DIR, _available_templates
+from beat.cli import TEMPLATES_DIR, _available_templates, main
 from beat.cli.overrides import load_config
 from beat.cli.runner import run
+from beat.cli.sources import config_recipe
 
 # Irksome must be imported before any UFL form is built in this process (see
 # beat.cli.solvers.check_backends_available's docstring); a module-level import (as
@@ -32,7 +33,6 @@ SHRINK = {
         "geometry.lx=2.0",
         "geometry.ly=1.0",
         "geometry.lz=1.0",
-        "stimulus.0.max=[0.5, 0.5, 0.5]",
     ],
     "fitzhughnagumo": ["geometry.dx=10.0"],
     "diffusion": ["geometry.dx=0.25"],
@@ -45,7 +45,7 @@ SHRINK = {
         # while still being much coarser than the template's default (2.0).
         "geometry.char_length_max=8.0",
         "geometry.char_length_min=8.0",
-        "stimulus.0.num_points=10",
+        "activation.source.0.num_points=10",
     ],
     "irksome_model_gotranx": ["geometry.dx=0.25"],
     "external_operator_gotranx": ["geometry.dx=0.25"],
@@ -64,6 +64,24 @@ SERIAL_ONLY = {"lv_endocardial", "ukb_atlas"}  # gmsh meshing
 
 def test_all_demo_templates_exist():
     assert set(_available_templates()) == set(SHRINK)
+
+
+@pytest.mark.parametrize("name", sorted(SHRINK))
+def test_templates_use_activation(name, tmp_path):
+    """Each template's sources are in its config and go with it. In `pvc` the cells' own stimulus
+    paces the tissue."""
+    tmp_path = MPI.COMM_WORLD.bcast(tmp_path, root=0)
+    config = tmp_path / "config.toml"
+    assert main(["init", str(config), "--template", name]) == 0  # collective, as `main` is
+    MPI.COMM_WORLD.barrier()
+    conf = load_config(config, environ={})
+    assert not (tmp_path / "activation.toml").exists()
+    if name == "pvc":
+        assert conf.activation is None
+        return
+    assert conf.activation is not None and conf.activation.file is None
+    recipe = config_recipe(conf)
+    assert recipe is not None and len(recipe.source) == 1
 
 
 @pytest.mark.parametrize("name", sorted(SHRINK))

@@ -3,17 +3,15 @@
 #
 # Deviation: the demo eventually switches its stimulus off (`ode.parameters[stim_amplitude] = 0`
 # and `I_s.assign(0.0)` at t=1000 ms) -- a runtime ODE-parameter/stimulus schedule, which is future
-# work (`parameter_schedule`, see the design doc's non-goals). This template instead uses a PDE
-# stimulus box with a fixed `period`/`num_pulses`-less pulse train that simply runs for the whole
-# simulation. As in demos/pvc.py, the demo's heterogeneous g_Kr/g_Ks region (right half of the
-# cable) is not reproducible via [cell.layers] on the generated `interval` geometry, so this
-# template is homogeneous. The demo also sets a raw scalar diffusion coefficient D=0.0005 cm**2/ms directly
-# (not through chi/conductivities); harmonic_mean(a, a) = a / 2, so setting every sigma_* below to
-# the same value `a` reproduces D exactly (as in the pvc template; see its header comment). The
-# stimulus amplitude is a physical current density (chi-scaled), unlike the demo's raw, unscaled
-# value of 1, and (being a box/volumetric stimulus, regardless of the mesh's own dimension) is in
-# uA/cm**3. The box below is wider than the demo's 2*dx so that it still covers at least one whole
-# element when the mesh is coarsened (e.g. in the CI shrink test).
+# work (`parameter_schedule`, see the design doc's non-goals). This template instead repeats its PDE
+# stimulus every `period` of [activation], for the whole simulation. As in demos/pvc.py, the demo's
+# heterogeneous g_Kr/g_Ks region (right half of the cable) is not reproducible via [cell.layers] on
+# the generated `interval` geometry, so this template is homogeneous. The demo also sets a raw
+# scalar diffusion coefficient D=0.0005 cm**2/ms directly (not through chi/conductivities);
+# harmonic_mean(a, a) = a / 2, so setting every sigma_* below to the same value `a` reproduces D
+# exactly (as in the pvc template; see its header comment). The stimulus amplitude is a physical
+# current density (chi-scaled), unlike the demo's raw, unscaled value of 1, and (for a box, which is
+# a volume regardless of the mesh's own dimension) is in uA/cm**3.
 
 [geometry]
 type = "interval"           # 200 cells x 0.015 cm, as in the demo
@@ -36,14 +34,19 @@ ode_file = "tentusscher_panfilov_2006_epi_cell.ode"
 v_name = "V"
 parameters = { stim_amplitude = 0.0 }   # PDE stimulus only, as in the demo
 
-[[stimulus]]
+[activation]
+method = "stimulus"         # a current in the PDE
+amplitude = "50000 uA/cm**3"
+duration = "2 ms"           # demo's stim_duration = 2.0
+start = "10 ms"             # demo's start = 10.0
+period = "100 ms"           # demo's (rapid) stim_period = 100.0
+
+# The box is wider than the demo's 2*dx, so that it still covers at least one whole element when
+# the mesh is coarsened (e.g. in the CI shrink test).
+[[activation.source]]
 type = "box"
 min = [0.0]
 max = [0.9]                 # a left-end region, wider than the demo's 2*dx subdomain
-amplitude = "50000 uA/cm**3"
-duration = "2 ms"            # demo's stim_duration = 2.0
-start = "10 ms"              # demo's start = 10.0
-period = "100 ms"            # demo's (rapid) stim_period = 100.0
 
 [solver]
 dt = "0.01 ms"
