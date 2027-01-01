@@ -275,7 +275,7 @@ def _dispatch(args: dict, comm) -> None:
 
 
 def _prepare_activation(conf: "Config", comm) -> None:
-    """``beat activation``: build the geometry if it is stale, then ``activation.h5``."""
+    """``beat activation``: build the geometry if it is stale, then its activation times."""
     from .activation import ensure_prepared, needs_preparing
     from .geometry import build_geometry
     from .sources import config_recipe

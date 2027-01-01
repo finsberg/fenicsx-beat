@@ -390,10 +390,10 @@ def eikonal_cfg(cfg, tmp_path):
 
 def test_activation_command_writes_the_file(eikonal_cfg, tmp_path, caplog):
     caplog.set_level(logging.INFO)
-    path = tmp_path / "activation.h5"
     assert main(["activation", str(eikonal_cfg)]) == 0
+    (path,) = tmp_path.glob("activation-*.h5")
     # from 1 ms, the latency, to the corner 1.06 mm from the box [0, 0.25]^2: about 2.1 ms later
-    times = re.search(r"activation\.h5.*from 1 ms to (\S+) ms", caplog.text)
+    times = re.search(r"activation-\w+\.h5.*from 1 ms to (\S+) ms", caplog.text)
     assert times is not None and 3.0 < float(times[1]) < 3.5
     stamp = path.stat().st_mtime_ns
     caplog.clear()
@@ -403,7 +403,9 @@ def test_activation_command_writes_the_file(eikonal_cfg, tmp_path, caplog):
     assert path.stat().st_mtime_ns == stamp
     MPI.COMM_WORLD.barrier()
     assert main(["activation", str(eikonal_cfg), "--set", "geometry.dx=0.2"]) == 0
-    assert path.stat().st_mtime_ns != stamp
+    # another mesh: a file of its own, beside the first, which stays as it was
+    assert path.stat().st_mtime_ns == stamp
+    assert len(list(tmp_path.glob("activation-*.h5"))) == 2
 
 
 def test_activation_command_builds_a_stale_geometry(tmp_path):
@@ -418,7 +420,7 @@ def test_activation_command_builds_a_stale_geometry(tmp_path):
         (tmp_path / "activation.toml").write_text(toml.dumps(recipe))
     MPI.COMM_WORLD.barrier()
     assert main(["activation", str(cfg)]) == 0
-    assert (tmp_path / "slab.h5").exists() and (tmp_path / "activation.h5").exists()
+    assert (tmp_path / "slab.h5").exists() and len(list(tmp_path.glob("activation-*.h5"))) == 1
 
 
 def test_stimulus_from_a_box_needs_no_file(cfg, tmp_path, caplog):
@@ -430,8 +432,8 @@ def test_stimulus_from_a_box_needs_no_file(cfg, tmp_path, caplog):
 
 def test_run_no_prepare_refuses_missing_activation_times(eikonal_cfg, tmp_path, caplog):
     assert main(["run", str(eikonal_cfg), "--no-prepare"]) == 1
-    assert "activation.h5" in caplog.text and "beat activation" in caplog.text
-    assert not (tmp_path / "activation.h5").exists()
+    assert "activation-" in caplog.text and "beat activation" in caplog.text
+    assert not list(tmp_path.glob("activation-*.h5"))
     assert not (tmp_path / "output").exists()
 
 
@@ -440,7 +442,8 @@ def test_run_no_prepare_refuses_a_stale_file(eikonal_cfg, tmp_path, caplog, chan
     from test_cli_stimulus import DURRER
 
     assert main(["activation", str(eikonal_cfg)]) == 0
-    stamp = (tmp_path / "activation.h5").stat().st_mtime_ns
+    (prepared,) = tmp_path.glob("activation-*.h5")
+    stamp = prepared.stat().st_mtime_ns
     argv = ["run", str(eikonal_cfg), "--no-prepare"]
     MPI.COMM_WORLD.barrier()
     if change == "geometry":
@@ -462,8 +465,9 @@ def test_run_no_prepare_refuses_a_stale_file(eikonal_cfg, tmp_path, caplog, chan
         ]
     MPI.COMM_WORLD.barrier()
     assert main(argv) == 1
-    assert "activation.h5" in caplog.text and "beat activation" in caplog.text
-    assert (tmp_path / "activation.h5").stat().st_mtime_ns == stamp
+    assert "activation-" in caplog.text and "beat activation" in caplog.text
+    assert prepared.stat().st_mtime_ns == stamp
+    assert list(tmp_path.glob("activation-*.h5")) == [prepared]  # nor computed into a new one
 
 
 # --- a restart with the file geometry, regions from a field and calibrated conductivities ------

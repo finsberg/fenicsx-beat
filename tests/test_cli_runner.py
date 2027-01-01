@@ -833,7 +833,7 @@ def test_eikonal_restarts_bit_for_bit_in_its_second_beat(tmp_path):
 def test_a_restart_never_prepares_the_activation(tmp_path, change):
     cfg = write_eikonal_cfg(tmp_path, end_time="0.2 ms")
     folder = run(load_config(cfg, environ={}))
-    prepared = tmp_path / "activation.h5"
+    (prepared,) = tmp_path.glob("activation-*.h5")
     record = (folder / "run.json").read_bytes()
     if MPI.COMM_WORLD.rank == 0:
         if change == "deleted":
@@ -843,7 +843,7 @@ def test_a_restart_never_prepares_the_activation(tmp_path, change):
                 f.attrs["beat_activation"] = json.dumps({"fingerprint": "another"})
     MPI.COMM_WORLD.barrier()
     ext = load_config(cfg, environ={}, sets=['solver.end_time="0.4 ms"'])
-    with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
+    with pytest.raises(ConfigError, match=r"activation-\w+\.h5.*beat activation"):
         run(ext, restart=True)
     MPI.COMM_WORLD.barrier()
     assert prepared.exists() == (change == "stale")
@@ -935,7 +935,7 @@ def test_beat_run_rebuilds_a_stale_activation(tmp_path, caplog):
     write_eikonal_cfg(tmp_path, speed=0.3, pde="none")
     assert main(["run", str(cfg), "--overwrite"]) == 0
     if MPI.COMM_WORLD.rank == 0:
-        assert f"Wrote the activation times to {tmp_path / 'activation.h5'}" in caplog.text
+        assert f"Wrote the activation times to {tmp_path / 'activation-'}" in caplog.text
     for _, f in list(_saved(conf, "v"))[-1:]:  # at 1.6 ms, half a ms after the foot starts
         x = f.function_space.tabulate_dof_coordinates()[:, 0]
         fired = np.array_equal(f.x.array > 0.1, (x - 0.25) / 0.3 < 1.2)

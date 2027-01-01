@@ -366,7 +366,8 @@ file, with a finite time at every node.
   parameter.
 - `beat` knows the stimulus parameters of ToR-ORd (`i_Stim_Start` and those beside it) and ten
   Tusscher (`stim_start`). For another model, name them in `start_parameter` and
-  `period_parameter`.
+  `period_parameter`. A `start_parameter` other than the one `beat` knows needs its
+  `period_parameter` too, with a `period`: `beat` does not guess it.
 - Times that would not fire are refused. `start` plus the time must not be negative. Ten Tusscher's
   stimulus is cut off at the end of each period, so with a `period`, `start` plus the time plus the
   stimulus duration must not exceed it. With either model, a `period` no longer than the stimulus
@@ -458,11 +459,12 @@ velocity = { fibre = "0.5728 mm/ms", sheet = "0.2104 mm/ms", normal = "0.2104 mm
 - `--set` and `BEAT_*` do not reach the recipe. Name another one instead:
   `--set 'activation.file="activation-fast.toml"'`.
 - `config.resolved.toml` holds only the path of the recipe, so keep the recipe with the results.
-- The prepared times are stored beside the recipe, under its name: `activation.h5` for
-  `activation.toml`. All configs that name the recipe share that file, and it is computed again when
-  it is out of date. If the methods or the meshes of the configs differ, each replaces the other's
-  times, so give each a recipe of its own. A file of that name that `beat` did not write is never
-  overwritten.
+- The prepared times are stored beside the recipe, under its name and a hash of what they depend
+  on (the sources, the geometry, `activation.method`): `activation-<hash>.h5` for `activation.toml`.
+  Configs that name the recipe and need the same times share that file; those with another mesh or
+  method get a file of their own. Each change to the sources or the mesh writes a new file and
+  leaves the old ones, which may be deleted unless a run still to be restarted used them. A file of
+  that name that `beat` did not write is never overwritten.
 
 (from-stimulus)=
 ### From `[[stimulus]]` to `[activation]`

@@ -42,12 +42,13 @@ If that takes long and the sweep changes neither the geometry nor the activation
 put the sources in {ref}`a file of their own <activation-file>`, and prepare the times once:
 
 ```bash
-beat activation config.toml        # writes activation.h5 beside the activation.toml it names
+beat activation config.toml        # writes activation-<hash>.h5 beside the activation.toml it names
 ```
 
 Every task then reads that file, and `beat run --no-prepare` makes a task fail at once, rather than
-compute, if it is stale. Do not share the recipe in a sweep over the geometry or
-`activation.method`: the tasks would replace each other's `activation.h5` while they run.
+compute, if it is stale. In a sweep over the geometry or `activation.method` the recipe can still
+be shared: each mesh or method gets a file of its own, with the hash in its name, so prepare each
+once before the array job.
 
 ## A SLURM array job for a parameter sweep
 

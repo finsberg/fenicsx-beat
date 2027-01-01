@@ -84,7 +84,7 @@ PREPARED_FOLDER = "activation"
 _TIME_TOL = 1e-9
 
 
-def refuse_early(times: npt.ArrayLike, what: str | None, comm: MPI.Intracomm) -> None:
+def refuse_early(times: npt.ArrayLike, what: str | None, comm: MPI.Comm) -> None:
     """Refuse activation ``times`` (ms, with ``activation.start``) of which one is before t = 0:
     the run starts after it, so what it activates would miss that beat, without a word.
 
@@ -620,12 +620,15 @@ def needs_preparing(conf: Config, recipe: Recipe | None) -> bool:
 
 def prepared_path(conf: Config, fingerprint: str) -> Path:
     """The file the times with this :func:`fingerprint` are kept in: beside ``activation.file``,
-    with its name (``activation.h5``), or in the output folder for sources written in the config,
-    ``activation/<hash16>.h5``. The hash in the name keeps the runs of a sweep over the sources
-    apart, as for the calibrated conductivities. ``--overwrite`` leaves that folder alone."""
+    under its name and the hash (``activation-<hash16>.h5``), or in the output folder for sources
+    written in the config, ``activation/<hash16>.h5``. The hash in the name keeps apart the configs
+    that share a recipe but not the geometry or ``activation.method``, and the runs of a sweep, as
+    for the calibrated conductivities; configs that need the same times share the file.
+    ``--overwrite`` leaves that folder alone."""
     assert conf.activation is not None
     if conf.activation.file is not None:
-        return conf.activation.file.with_suffix(".h5")
+        recipe = conf.activation.file
+        return recipe.with_name(f"{recipe.stem}-{fingerprint[:16]}.h5")
     return conf.output.folder / PREPARED_FOLDER / f"{fingerprint[:16]}.h5"
 
 
@@ -702,7 +705,7 @@ def _recorded(path: Path) -> dict[str, Any] | None:
         ) from e
 
 
-def _broadcast(comm: MPI.Intracomm, fn: Callable[[], Any]) -> Any:
+def _broadcast(comm: MPI.Comm, fn: Callable[[], Any]) -> Any:
     """``fn()``, called on rank 0 alone, on every rank; its failure raises on every rank."""
     from .runner import _on_rank0  # it imports this module
 
@@ -870,7 +873,7 @@ def ensure_prepared(
     return Prepared(path, record["fingerprint"], times, comm.size)
 
 
-def _refuse_replaced(prepared: Prepared, comm: MPI.Intracomm) -> None:
+def _refuse_replaced(prepared: Prepared, comm: MPI.Comm) -> None:
     """Refuse a file that no longer has the fingerprint :func:`ensure_prepared` left it with."""
 
     def check() -> None:
@@ -878,9 +881,9 @@ def _refuse_replaced(prepared: Prepared, comm: MPI.Intracomm) -> None:
         # `times` too: the same config prepared on another number of ranks may give others
         if found is None or found.get("times") != prepared.times:
             raise ConfigError(
-                f"{prepared.path} was replaced while this run was being set up. Probably another "
-                "config names the same recipe (activation.file) and prepared its own times: give "
-                "each config a recipe of its own, and start this run again",
+                f"{prepared.path} was replaced while this run was being set up, probably by "
+                "another run that needs the same times and prepared them again (on another number "
+                "of ranks, a random_endocardial source picks other points): start this run again",
             )
 
     _broadcast(comm, check)
@@ -1078,12 +1081,22 @@ def prescribed_parameters(
         known.start if known else None,
         cell,
     )
+    # The period found by name belongs to the stimulus found by name: not to another one that
+    # activation.start_parameter names, whose period would then be left as it is.
+    found_period = known.period if known is not None and start == known.start else None
+    unnamed = activation.period_parameter is None and found_period is None
+    if activation.period is not None and unnamed and known is not None:
+        raise ConfigError(
+            f"activation.period_parameter is required: activation.start_parameter names {start!r}, "
+            f"and not the stimulus beat knows ({known.start}), so beat does not know which "
+            "parameter is its period",
+        )
     out: dict[str, np.ndarray | float] = {}
-    if activation.period is not None or activation.period_parameter is not None or known:
+    if activation.period is not None or activation.period_parameter is not None or found_period:
         period = _stimulus_parameter(
             "period_parameter",
             activation.period_parameter,
-            known.period if known else None,
+            found_period,
             cell,
         )
         out[period] = NEVER_AGAIN if activation.period is None else ms(activation.period)

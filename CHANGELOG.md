@@ -20,7 +20,8 @@ releases are not listed.
   `random_endocardial`, `durrer` (the endocardial activation of `EndocardialActivation`) and `field`
   (each point at the time a field gives).
 - `beat activation` computes the activation times that `method = "eikonal"` or a `durrer` source needs
-  into the output folder, or beside `activation.file`. `beat run` does so too when they are missing or
+  into the output folder, or beside `activation.file` (`activation-<hash>.h5`, so that configs that
+  share the recipe but not the mesh or the method keep their own). `beat run` does so too when they are missing or
   out of date; `beat run --no-prepare` and `--restart` refuse them instead. A restart also refuses
   times that were prepared again and differ from those its run started with.
 - `[solver.pde] type = "none"` steps the cells without diffusion, for `"eikonal"`,

@@ -112,7 +112,7 @@ Operator-split PDE/ODE solve per timestep:
   `method`: `stimulus` (`stimulus.py`, PDE stimuli), `eikonal` (foot
   current, `solvers.with_foot`) or `prescribed` (the cells' own stimulus per node, no sources).
   `activation.py` finds each source's cells and computes the times that `eikonal` and `durrer`
-  sources need into `<output>/activation/<hash>.h5`, or `activation.h5` beside a recipe (`beat
+  sources need into `<output>/activation/<hash>.h5`, or `<recipe stem>-<hash>.h5` beside a recipe (`beat
   activation`; `beat run` when stale, never with `--no-prepare` or `--restart`). `restart.json` holds
   the hash of the times. Raise `PREPARED_FORMAT` there when the way those times
   are computed changes. Docs:

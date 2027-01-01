@@ -1,6 +1,7 @@
 """Where and when the sources of ``[activation]`` start: cells, points and time fields."""
 
 import dataclasses
+import json
 import logging
 from pathlib import Path
 
@@ -50,6 +51,9 @@ from beat.cli.sources import Recipe, config_recipe, load_recipe
 from beat.cli.stimulus import build_stimuli
 from beat.stimulation import generate_random_activation
 from beat.units import ureg
+
+# Many of these build ToR-ORd again and again
+pytestmark = pytest.mark.usefixtures("shared_cell_models")
 
 
 def square(comm=MPI.COMM_WORLD, dx=0.25):
@@ -803,9 +807,31 @@ def prepare(conf, comm=MPI.COMM_WORLD, geo=None, prepare=True):
 
 
 def test_prepared_path_is_beside_the_recipe():
+    fingerprint = "0123456789abcdef" * 4
     for name in ("activation", "a-re", "a.b"):
         conf = square_conf(file=f"case/{name}.toml")
-        assert prepared_path(conf, "0123") == Path(f"case/{name}.h5")
+        assert prepared_path(conf, fingerprint) == Path(f"case/{name}-0123456789abcdef.h5")
+
+
+def prepared_files(folder):
+    """The names of the files prepared beside ``folder/activation.toml``."""
+    return sorted(p.name for p in folder.glob("activation-*.h5"))
+
+
+def test_configs_that_share_a_recipe_keep_their_own_times(shared):
+    """Review: another mesh or method must not replace the times of the first config."""
+    coarse = prepared_case(shared)
+    data = coarse.model_dump(mode="json")
+    data["geometry"]["dx"] = 0.125
+    fine = Config.model_validate(data)
+    first = prepare(coarse)
+    second = prepare(fine)
+    assert first.path != second.path
+    assert first.path.parent == second.path.parent == shared
+    assert prepared_files(shared) == sorted([first.path.name, second.path.name])
+    # both still up to date: neither is computed again, or refused by --no-prepare
+    assert prepare(coarse, prepare=False) == first
+    assert prepare(fine, prepare=False) == second
 
 
 def inline_case(folder, *sources, speed=0.6, method="eikonal"):
@@ -856,14 +882,14 @@ def test_prepared_times_are_read_back(shared):
     conf = prepared_case(shared)
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     prepared = prepare(conf, geo=geo)
-    assert prepared.path == shared / "activation.h5"
+    assert prepared.path == shared / f"activation-{prepared.fingerprint[:16]}.h5"
     read = read_prepared(prepared, geo, [ACTIVATION_TIME])[ACTIVATION_TIME]
     recipe = load_recipe(conf.activation.file)
     assert_same(
         read.x.array,
         eikonal_times(recipe, conf, geo, "mm").x.array,
     )
-    assert [p.name for p in shared.iterdir() if p.suffix == ".h5"] == ["activation.h5"]
+    assert [p.name for p in shared.iterdir() if p.suffix == ".h5"] == [prepared.path.name]
 
 
 def test_a_durrer_stimulus_prepares_its_cell_times(biv, shared):
@@ -878,7 +904,7 @@ def test_a_durrer_stimulus_prepares_its_cell_times(biv, shared):
     library = EndocardialActivation.from_geometry(geo, mesh_unit="cm", anterior_point=ANTERIOR)
     assert_same(read.x.array, library.cell_activation_times.x.array + 3)
     assert MPI.COMM_WORLD.allreduce(int(np.isinf(read.x.array).sum())) > 0
-    with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
+    with pytest.raises(ConfigError, match=r"activation-\w+\.h5.*beat activation"):
         read_prepared(prepared, geo, [ACTIVATION_TIME])
 
 
@@ -916,12 +942,13 @@ def test_run_rebuilds_a_stale_file(biv, shared, change):
     else:
         conf = prepared_case(shared, *sources, geometry=geometry, method="stimulus")
     geo = build_geometry(conf.geometry, comm)
-    with pytest.raises(ConfigError, match=r"activation\.h5.*beat activation"):
+    with pytest.raises(ConfigError, match=r"activation-\w+\.h5.*beat activation"):
         prepare(conf, geo=geo, prepare=False)
     assert path.stat().st_mtime_ns == stamp
     comm.barrier()
     prepared = prepare(conf, geo=geo)
-    assert path.stat().st_mtime_ns != stamp
+    # into a file of its own: the old one stays, for the configs that still need it
+    assert prepared.path != path and path.stat().st_mtime_ns == stamp
     name = endocardial_name(0) if change == "method" else ACTIVATION_TIME
     times = read_prepared(prepared, geo, [name])[name]
     if change == "velocity":
@@ -931,10 +958,16 @@ def test_run_rebuilds_a_stale_file(biv, shared, change):
     prepare(conf, geo=geo, prepare=False)
 
 
+def _recorded_times(path):
+    with h5py.File(path, "r") as f:
+        return json.loads(f.attrs[activation.PREPARED_ATTRIBUTE])["times"]
+
+
 @pytest.mark.parametrize("method", ["eikonal", "stimulus"])
 def test_a_file_replaced_after_the_check_is_refused(biv, shared, method):
-    """Two runs that share a recipe, started together: the second prepares its own times between
-    the first's check and its read."""
+    """Two runs that need the same times, started together: the second prepares them again, with
+    other values (as a random_endocardial source does on another number of ranks), between the
+    first's check and its read. A config with other fibres keeps its times in a file of its own."""
     comm = MPI.COMM_WORLD
     later = {"time": "3 ms"} if method == "stimulus" else {}  # its times do not read the fibres
     if method == "eikonal":
@@ -964,14 +997,20 @@ def test_a_file_replaced_after_the_check_is_refused(biv, shared, method):
 
     read()
     write(path, {"source": [{**source, **later}], "eikonal": {"velocity": velocity}})
-    prepare(second)
-    message = r"activation\.h5 .*another config.*activation\.file.*recipe of its own"
-    with pytest.raises(ConfigError, match=message):
+    assert prepare(second).path != prepared.path
+    write(path, {"source": [source], "eikonal": {"velocity": velocity}})
+    read()  # its file was left alone
+    comm.barrier()
+    if comm.rank == 0:
+        with h5py.File(prepared.path, "r+") as f:
+            record = json.loads(f.attrs[activation.PREPARED_ATTRIBUTE])
+            f.attrs[activation.PREPARED_ATTRIBUTE] = json.dumps({**record, "times": "others"})
+    comm.barrier()
+    with pytest.raises(ConfigError, match=r"activation-\w+\.h5 was replaced.*start this run again"):
         read()
     comm.barrier()
-    write(path, {"source": [source], "eikonal": {"velocity": velocity}})
-    prepare(first, geo=geo)
-    read()
+    prepare(first, geo=geo)  # the same fingerprint: up to date, and not computed again
+    assert _recorded_times(prepared.path) == "others"
 
 
 @pytest.mark.parametrize("kind", ["memory", "file"])
@@ -984,7 +1023,6 @@ def test_file_does_not_depend_on_ranks(biv, shared, kind):
         method, names = "stimulus", [endocardial_name(0)]
     conf = prepared_case(shared, *sources, geometry=geometry, method=method)
     recipe = load_recipe(conf.activation.file)
-    path = prepared_path(conf, "")
     everywhere = build_geometry(conf.geometry, comm)
     alone = build_geometry(conf.geometry, MPI.COMM_SELF)
 
@@ -1003,7 +1041,7 @@ def test_file_does_not_depend_on_ranks(biv, shared, kind):
     # and back
     comm.barrier()
     if comm.rank == 0:
-        path.unlink()
+        prepared.path.unlink()
     comm.barrier()
     prepared = ensure_prepared(conf, recipe, everywhere, comm, prepare=True)
     ensure_prepared(conf, recipe, alone, MPI.COMM_SELF, prepare=False)
@@ -1078,8 +1116,10 @@ def test_the_fingerprint_follows_what_the_times_depend_on(shared):
 @pytest.mark.parametrize("may_prepare", [True, False])
 def test_foreign_h5_is_not_overwritten(shared, contents, may_prepare):
     """Review Focus 4: a file of the user's own, such as measured times."""
-    path = shared / "activation.h5"
+    path = prepare(prepared_case(shared)).path
+    MPI.COMM_WORLD.barrier()
     if MPI.COMM_WORLD.rank == 0:
+        path.unlink()
         if contents == "text":
             path.write_text("measured")
         else:
@@ -1088,11 +1128,11 @@ def test_foreign_h5_is_not_overwritten(shared, contents, may_prepare):
     MPI.COMM_WORLD.barrier()
     before = path.read_bytes()
     MPI.COMM_WORLD.barrier()
-    with pytest.raises(ConfigError, match=r"activation\.h5.*not.*beat.*rename"):
+    with pytest.raises(ConfigError, match=r"activation-\w+\.h5.*not.*beat.*rename"):
         prepare(prepared_case(shared), prepare=may_prepare)
     MPI.COMM_WORLD.barrier()
     assert path.read_bytes() == before
-    assert [p.name for p in shared.glob("*.h5")] == ["activation.h5"]
+    assert [p.name for p in shared.glob("*.h5")] == [path.name]
 
 
 def test_failed_write_leaves_the_old_file(shared, monkeypatch):
@@ -1109,7 +1149,7 @@ def test_failed_write_leaves_the_old_file(shared, monkeypatch):
         prepare(changed)
     MPI.COMM_WORLD.barrier()
     assert path.read_bytes() == before
-    assert sorted(p.name for p in shared.iterdir()) == ["activation.h5", "activation.toml"]
+    assert sorted(p.name for p in shared.iterdir()) == [path.name, "activation.toml"]
     conf = prepared_case(shared)
     prepare(conf, prepare=False)  # still the file of the first recipe
 
@@ -1128,7 +1168,7 @@ def test_a_failed_replace_on_rank_0_raises_everywhere(shared, monkeypatch):
         prepare(changed)
     MPI.COMM_WORLD.barrier()
     assert path.read_bytes() == before
-    assert sorted(p.name for p in shared.iterdir()) == ["activation.h5", "activation.toml"]
+    assert sorted(p.name for p in shared.iterdir()) == [path.name, "activation.toml"]
 
 
 def test_the_geometry_is_hashed_once(shared, monkeypatch):
@@ -1277,7 +1317,7 @@ def test_field_source_is_t_a_directly(shared, monkeypatch):
     (fired,), x = upstrokes(build_simulation(conf, prepare=False))
     assert_between(fired - (4.0 + x[:, 0] + 2 * x[:, 1]), 0.0, 2.0)
     MPI.COMM_WORLD.barrier()
-    assert not (shared / "activation.h5").exists()
+    assert prepared_files(shared) == []
 
 
 @pytest.mark.parametrize("missing", [np.inf, np.nan])
@@ -1606,6 +1646,23 @@ def test_given_names_win_over_the_detected_ones(shared):
     cell = build_cell_model(conf.cell, shared / "cache")
     geo = build_geometry(conf.geometry, MPI.COMM_WORLD)
     assert set(prescribed_parameters(conf, geo, cell, MPI.COMM_WORLD)) == {"stim_duration", "g_Na"}
+
+
+def test_a_start_parameter_of_its_own_does_not_take_the_known_period(shared, caplog):
+    """Review: with another stimulus's start, the period of the one beat knows by name
+    (stim_period) is not that stimulus's period, and is left alone."""
+    cell = build_cell_model(prescribed(shared).cell, shared / "cache")
+    geo = build_geometry(prescribed(shared).geometry, MPI.COMM_WORLD)
+    conf = prescribed(shared, start_parameter="stim_duration", period="20 ms")
+    with pytest.raises(
+        ConfigError,
+        match=r"period_parameter is required.*stim_duration.*stim_start",
+    ):
+        prescribed_parameters(conf, geo, cell, MPI.COMM_WORLD)
+    conf = prescribed(shared, start_parameter="stim_duration")
+    with caplog.at_level(logging.WARNING):
+        assert set(prescribed_parameters(conf, geo, cell, MPI.COMM_WORLD)) == {"stim_duration"}
+    assert "activation.period_parameter" in caplog.text
 
 
 @pytest.mark.parametrize(
